@@ -4,9 +4,12 @@
 //! feed build on [`source`]: one [`source::Indexer`] and one
 //! [`source::Fetcher`] per upstream.
 
+pub mod api;
 pub mod bundle;
 pub mod config;
 pub mod depot;
+pub mod net;
+pub mod page;
 pub mod plan;
 pub mod shelf;
 pub mod source;
