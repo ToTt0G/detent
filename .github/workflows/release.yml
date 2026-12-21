@@ -33,6 +33,7 @@ jobs:
   checks:
     name: Checks, deny, SBOM
     runs-on: ubuntu-24.04
+    timeout-minutes: 120
     permissions:
       contents: read
     steps:
@@ -65,6 +66,7 @@ jobs:
     name: Build, sign, pack (Windows)
     needs: checks
     runs-on: windows-2025
+    timeout-minutes: 120
     environment: release # protected: required reviewers, tag-only
     permissions:
       contents: read
@@ -78,6 +80,13 @@ jobs:
       - name: Toolchain (from rust-toolchain.toml)
         run: rustup show active-toolchain || rustup toolchain install
       # No build cache in release builds: nothing from earlier runs gets in.
+      # The Windows-only code (helper, wu, cli's helper path, update) is
+      # tested here before anything is built for release; `checks` runs on
+      # Linux, where that code is not compiled.
+      - name: Clippy and tests (Windows)
+        run: |
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          cargo test --workspace --exclude detent-app --locked
       - name: Build (fxc.exe from the runner's Windows SDK)
         run: cargo build --release --locked -p detent-app -p detent-cli -p detent-helper
       - name: Stage binaries
@@ -116,8 +125,13 @@ jobs:
       - name: Artifact Signing metadata for vpk (signs Update.exe and the MSI)
         if: vars.SIGNING_PROVIDER == 'azure'
         shell: bash
+        # Values through the environment, never spliced into the script.
+        env:
+          AZ_ENDPOINT: ${{ vars.AZURE_SIGNING_ENDPOINT }}
+          AZ_ACCOUNT: ${{ vars.AZURE_SIGNING_ACCOUNT }}
+          AZ_PROFILE: ${{ vars.AZURE_CERT_PROFILE }}
         run: |
-          jq -n --arg e "${{ vars.AZURE_SIGNING_ENDPOINT }}" --arg a "${{ vars.AZURE_SIGNING_ACCOUNT }}" --arg p "${{ vars.AZURE_CERT_PROFILE }}" \
+          jq -n --arg e "$AZ_ENDPOINT" --arg a "$AZ_ACCOUNT" --arg p "$AZ_PROFILE" \
             '{Endpoint:$e, CodeSigningAccountName:$a, CertificateProfileName:$p}' > "$RUNNER_TEMP/azure-signing.json"
           echo "VPK_AZURE_ARGS=--azure-sign-file $RUNNER_TEMP/azure-signing.json" >> "$GITHUB_ENV"
 
@@ -133,6 +147,9 @@ jobs:
           DOTNET_CLI_TELEMETRY_OPTOUT: "1"
         run: |
           notes=""
+          # A tag name only reaches this script through GITHUB_REF_NAME, and
+          # tags are matched against v*.*.*; still, only plain versions pass.
+          [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$ ]] || { echo "bad tag $GITHUB_REF_NAME"; exit 1; }
           if [ -f "docs/releases/${GITHUB_REF_NAME}.md" ]; then notes="--release-notes docs/releases/${GITHUB_REF_NAME}.md"; fi
           cargo xtask dist --bin-dir dist/windows --out dist/release $notes ${VPK_AZURE_ARGS:-}
           ls -l dist/release
