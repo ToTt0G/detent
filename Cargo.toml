@@ -11,6 +11,7 @@ members = [
     "xtask",
     "packaging/winres",
     "crates/update",
+    "crates/catalog",
 ]
 default-members = ["crates/core", "crates/ipc", "crates/sdio", "crates/cli"]
 
