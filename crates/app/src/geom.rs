@@ -683,7 +683,11 @@ pub(crate) fn lone_label(dims: &Dims, key: Key, mid: f32) -> LabelPos {
         key,
         side,
         x: dims.cx + side.sign() * (dims.d / 2.0 + 40.0),
-        y: (dims.cy + (mid * D2R).sin() * (dims.d / 2.0 + 14.0)).clamp(18.0, dims.sh - 66.0),
+        // Not `clamp`: it panics when the stage is shorter than 84 px (a
+        // window GPUI reports as 0 × 0 while minimized).
+        y: (dims.cy + (mid * D2R).sin() * (dims.d / 2.0 + 14.0))
+            .min(dims.sh - 66.0)
+            .max(18.0),
     }
 }
 
@@ -1279,6 +1283,17 @@ mod tests {
         assert_eq!(reveal_delay_ms(20, 30), 228);
         // floor(j / step) never passes 9, so the 400 ms cap is a backstop.
         assert_eq!(reveal_delay_ms(47, 48), 342);
+    }
+
+    #[test]
+    fn a_tiny_stage_never_panics() {
+        for (w, h) in [(0.0, 0.0), (1.0, 1.0), (760.0, 60.0)] {
+            let d = Dims::new(w, h);
+            for mid in [-90.0, 0.0, 90.0, 180.0] {
+                let p = lone_label(&d, Key::Driver(0), mid);
+                assert!(p.y.is_finite() && p.y >= 18.0);
+            }
+        }
     }
 
     #[test]
