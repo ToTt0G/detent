@@ -38,10 +38,10 @@ pub struct Cli {
     #[arg(long, global = true, value_enum, default_value_t = FakeTiming::Demo, hide = true)]
     pub fake_timing: FakeTiming,
 
-    /// Install through the helper's `--fake --test-unelevated` mode (its
-    /// own pipe, no UAC, fake installs) instead of the real helper. Devices
-    /// and updates still come from this PC (testing aid).
-    #[arg(long, global = true, hide = true, conflicts_with = "fake")]
+    /// With --fake: install, undo and read history through the helper's
+    /// `--fake --test-unelevated` mode (its own pipe, no UAC, fake installs)
+    /// instead of in-process fakes. Testing aid for the helper path.
+    #[arg(long, global = true, hide = true, requires = "fake")]
     pub test_helper: bool,
 
     #[command(subcommand)]
@@ -247,6 +247,16 @@ mod tests {
             Command::Mcp {
                 allow_install: true
             }
+        );
+    }
+
+    #[test]
+    fn test_helper_needs_fake() {
+        assert!(parse(&["--test-helper", "install", "--all"]).is_err());
+        assert!(
+            parse(&["--test-helper", "--fake", "install", "--all"])
+                .unwrap()
+                .test_helper
         );
     }
 

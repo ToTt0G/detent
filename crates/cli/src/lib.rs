@@ -64,8 +64,11 @@ impl std::fmt::Debug for Io<'_> {
 #[must_use]
 pub fn backend_for(cli: &Cli) -> Arc<dyn Backend> {
     match cli.fake {
+        Some(set) if cli.test_helper => {
+            Arc::new(FakeBackend::new(set, cli.fake_timing).with_test_helper())
+        }
         Some(set) => Arc::new(FakeBackend::new(set, cli.fake_timing)),
-        None => Arc::new(SystemBackend::new(cli.test_helper)),
+        None => Arc::new(SystemBackend),
     }
 }
 

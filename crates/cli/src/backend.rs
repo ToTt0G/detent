@@ -74,12 +74,16 @@ pub struct FakeBackend {
     sources: Vec<Arc<dyn Source>>,
     installer: Arc<FakeInstaller>,
     journal: Arc<Mutex<Journal>>,
+    /// Install, undo and read history through the helper's test mode
+    /// instead of in-process fakes.
+    test_helper: bool,
 }
 
 impl std::fmt::Debug for FakeBackend {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("FakeBackend")
             .field("set", &self.set)
+            .field("test_helper", &self.test_helper)
             .finish_non_exhaustive()
     }
 }
@@ -110,7 +114,18 @@ impl FakeBackend {
             sources,
             installer,
             journal: Arc::new(Mutex::new(journal)),
+            test_helper: false,
         }
+    }
+
+    /// Sends installs and rollbacks to the helper's `--fake
+    /// --test-unelevated` mode (which serves the same prototype data), so
+    /// the whole path through the pipe and the helper's window can be
+    /// tested on a real PC without admin rights or driver changes.
+    #[must_use]
+    pub fn with_test_helper(mut self) -> Self {
+        self.test_helper = true;
+        self
     }
 
     fn journal_lock(&self) -> Result<std::sync::MutexGuard<'_, Journal>, CliError> {
@@ -174,7 +189,10 @@ impl Backend for FakeBackend {
         Ok(self.sources.clone())
     }
 
-    fn runner(&self, _client: ClientKind) -> Result<Arc<dyn BatchRunner>, CliError> {
+    fn runner(&self, client: ClientKind) -> Result<Arc<dyn BatchRunner>, CliError> {
+        if self.test_helper {
+            return helper_runner(HelperMode::TestUnelevated, client);
+        }
         Ok(Arc::new(RecordingRunner {
             inner: LocalRunner::new(
                 self.sources.clone(),
@@ -187,14 +205,20 @@ impl Backend for FakeBackend {
     }
 
     fn journal(&self) -> Result<Journal, CliError> {
+        if self.test_helper {
+            return helper_journal(HelperMode::TestUnelevated);
+        }
         Ok(self.journal_lock()?.clone())
     }
 
     fn rollback<'a>(
         &'a self,
         target: &'a UndoTarget,
-        _client: ClientKind,
+        client: ClientKind,
     ) -> BoxFuture<'a, Result<RollbackOutcome, CliError>> {
+        if self.test_helper {
+            return helper_rollback(HelperMode::TestUnelevated, target, client);
+        }
         async move {
             let mut j = self.journal_lock()?;
             let before = bound_after(&j, target);
@@ -332,38 +356,42 @@ fn batch_record(
     })
 }
 
-// ------------------------------------------------------------------ system
+// ------------------------------------------------------------------ helper
 
-/// This PC.
-#[derive(Debug, Default)]
-pub struct SystemBackend {
-    /// Talk to the helper's `--fake --test-unelevated` mode (its own pipe,
-    /// started without UAC, fake installs) instead of the real helper.
-    /// Devices and updates still come from this PC. A testing aid.
-    pub test_helper: bool,
+/// Which helper installs and rollbacks go to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HelperMode {
+    /// The real, elevated `detent-helper.exe` (UAC once per session).
+    Real,
+    /// The helper's `--fake --test-unelevated` mode: its own pipe, no UAC,
+    /// fake installs, journal in `%TEMP%\detent-helper-fake`. Testing aid,
+    /// used with `--fake` data so the ids match.
+    TestUnelevated,
 }
 
-impl SystemBackend {
-    /// The real helper, or its test mode.
-    #[must_use]
-    pub fn new(test_helper: bool) -> Self {
-        Self { test_helper }
+/// `detent-helper.exe` next to this exe (the only place the client starts
+/// it from, and the helper only accepts clients from its own directory).
+#[cfg(windows)]
+fn helper_client(
+    mode: HelperMode,
+    client: ClientKind,
+) -> Result<detent_ipc::client::HelperClient, CliError> {
+    use detent_ipc::client::{HelperClient, PipeConnector};
+    let exe = std::env::current_exe()
+        .map_err(|e| CliError::unavailable(format!("Can't find detent.exe's folder: {e}")))?
+        .with_file_name("detent-helper.exe");
+    if !exe.is_file() {
+        return Err(CliError::unavailable(format!(
+            "Installing and undoing need {}, which is missing. Reinstall Detent",
+            exe.display()
+        )));
     }
-
-    /// A connection to the elevated helper (`detent-helper.exe` next to
-    /// this exe). Cheap: nothing connects until a batch or rollback starts;
-    /// then the helper starts with the session's one UAC prompt if needed.
-    #[cfg(windows)]
-    fn helper(&self, client: ClientKind) -> Result<detent_ipc::client::HelperClient, CliError> {
-        use detent_ipc::client::{HelperClient, PipeConnector};
-        let connector = if self.test_helper {
-            PipeConnector::test_unelevated()
-        } else {
-            PipeConnector::new()
-        }
-        .map_err(|e| CliError::unavailable(format!("Can't reach Detent's helper: {e}")))?;
-        Ok(HelperClient::new(Arc::new(connector), client))
+    let connector = match mode {
+        HelperMode::Real => PipeConnector::new(),
+        HelperMode::TestUnelevated => PipeConnector::test_unelevated(),
     }
+    .map_err(|e| CliError::unavailable(format!("Can't reach Detent's helper: {e}")))?;
+    Ok(HelperClient::new(Arc::new(connector), client))
 }
 
 /// Maps a helper-client error to the CLI's exit codes.
@@ -386,6 +414,94 @@ fn helper_error(e: &detent_ipc::client::ClientError) -> CliError {
     };
     CliError { exit, message }
 }
+
+/// The helper as a `BatchRunner`. Cheap: nothing connects until the batch
+/// starts; then the helper starts if needed and shows its confirmation window.
+#[cfg(windows)]
+fn helper_runner(mode: HelperMode, client: ClientKind) -> Result<Arc<dyn BatchRunner>, CliError> {
+    Ok(Arc::new(helper_client(mode, client)?))
+}
+
+#[cfg(not(windows))]
+fn helper_runner(_mode: HelperMode, _client: ClientKind) -> Result<Arc<dyn BatchRunner>, CliError> {
+    Err(not_windows())
+}
+
+/// Asks the helper to roll back one device (it confirms in its own window).
+#[cfg(windows)]
+fn helper_rollback(
+    mode: HelperMode,
+    target: &UndoTarget,
+    client: ClientKind,
+) -> BoxFuture<'static, Result<RollbackOutcome, CliError>> {
+    // The client blocks while the helper waits for the person: run it on its
+    // own thread and resolve a future when it's done.
+    let helper = match helper_client(mode, client) {
+        Ok(h) => h,
+        Err(e) => return futures::future::ready(Err(e)).boxed(),
+    };
+    let device = target.device.clone();
+    let (tx, rx) = futures::channel::oneshot::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(helper.rollback(device).map_err(|e| helper_error(&e)));
+    });
+    async move {
+        rx.await
+            .unwrap_or_else(|_| Err(CliError::error("The rollback stopped unexpectedly")))
+    }
+    .boxed()
+}
+
+#[cfg(not(windows))]
+fn helper_rollback(
+    _mode: HelperMode,
+    _target: &UndoTarget,
+    _client: ClientKind,
+) -> BoxFuture<'static, Result<RollbackOutcome, CliError>> {
+    futures::future::ready(Err(not_windows())).boxed()
+}
+
+/// The journal the helper writes: `%ProgramData%\Detent\journal.json`
+/// (admin-only writable, readable by users), or the test helper's copy.
+fn helper_journal(mode: HelperMode) -> Result<Journal, CliError> {
+    if !cfg!(windows) {
+        return Err(CliError::unavailable(
+            "Detent keeps its history only on Windows. Add --fake to try it with made-up data",
+        ));
+    }
+    let dir = match mode {
+        HelperMode::Real => {
+            std::path::Path::new(&std::env::var_os("ProgramData").ok_or_else(|| {
+                CliError::error("%ProgramData% is not set, so the history can't be found")
+            })?)
+            .join("Detent")
+        }
+        HelperMode::TestUnelevated => std::env::temp_dir().join("detent-helper-fake"),
+    };
+    let path = dir.join("journal.json");
+    let unreadable = |e: &dyn std::fmt::Display| {
+        CliError::error(format!("Can't read the history in {}: {e}", path.display()))
+    };
+    match std::fs::read_to_string(&path) {
+        Ok(s) => Journal::from_json(&s).map_err(|e| unreadable(&e)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Journal::default()),
+        Err(e) => Err(unreadable(&e)),
+    }
+}
+
+#[cfg(not(windows))]
+fn not_windows() -> CliError {
+    CliError::unavailable(
+        "Detent works with real drivers only on Windows. Add --fake to try it with made-up data",
+    )
+}
+
+// ------------------------------------------------------------------ system
+
+/// This PC: `detent-wu` for devices and updates, the real helper for
+/// installs and rollbacks, its journal for history.
+#[derive(Debug, Default)]
+pub struct SystemBackend;
 
 impl Backend for SystemBackend {
     fn label(&self) -> String {
@@ -414,85 +530,21 @@ impl Backend for SystemBackend {
         Err(not_windows())
     }
 
-    #[cfg(windows)]
     fn runner(&self, client: ClientKind) -> Result<Arc<dyn BatchRunner>, CliError> {
-        Ok(Arc::new(self.helper(client)?))
-    }
-
-    #[cfg(not(windows))]
-    fn runner(&self, _client: ClientKind) -> Result<Arc<dyn BatchRunner>, CliError> {
-        Err(not_windows())
+        helper_runner(HelperMode::Real, client)
     }
 
     fn journal(&self) -> Result<Journal, CliError> {
-        let path = journal_path()?;
-        match std::fs::read_to_string(&path) {
-            Ok(s) => Journal::from_json(&s).map_err(|e| {
-                CliError::error(format!("Can't read the history in {}: {e}", path.display()))
-            }),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Journal::default()),
-            Err(e) => Err(CliError::error(format!(
-                "Can't read the history in {}: {e}",
-                path.display()
-            ))),
-        }
+        helper_journal(HelperMode::Real)
     }
 
-    #[cfg(windows)]
     fn rollback<'a>(
         &'a self,
         target: &'a UndoTarget,
         client: ClientKind,
     ) -> BoxFuture<'a, Result<RollbackOutcome, CliError>> {
-        // The client blocks (and the helper waits for its confirmation
-        // window): run it on its own thread, resolve a future when done.
-        let helper = match self.helper(client) {
-            Ok(h) => h,
-            Err(e) => return futures::future::ready(Err(e)).boxed(),
-        };
-        let device = target.device.clone();
-        let (tx, rx) = futures::channel::oneshot::channel();
-        std::thread::spawn(move || {
-            let _ = tx.send(helper.rollback(device).map_err(|e| helper_error(&e)));
-        });
-        async move {
-            rx.await
-                .unwrap_or_else(|_| Err(CliError::error("The rollback stopped unexpectedly")))
-        }
-        .boxed()
+        helper_rollback(HelperMode::Real, target, client)
     }
-
-    #[cfg(not(windows))]
-    fn rollback<'a>(
-        &'a self,
-        _target: &'a UndoTarget,
-        _client: ClientKind,
-    ) -> BoxFuture<'a, Result<RollbackOutcome, CliError>> {
-        futures::future::ready(Err(not_windows())).boxed()
-    }
-}
-
-#[cfg(not(windows))]
-fn not_windows() -> CliError {
-    CliError::unavailable(
-        "Detent works with real drivers only on Windows. Add --fake to try it with made-up data",
-    )
-}
-
-/// `%ProgramData%\Detent\journal.json`, written by the helper (admin-only
-/// writable, readable by users).
-fn journal_path() -> Result<std::path::PathBuf, CliError> {
-    if !cfg!(windows) {
-        return Err(CliError::unavailable(
-            "Detent keeps its history only on Windows. Add --fake to try it with made-up data",
-        ));
-    }
-    let base = std::env::var_os("ProgramData").ok_or_else(|| {
-        CliError::error("%ProgramData% is not set, so the history can't be found")
-    })?;
-    Ok(std::path::Path::new(&base)
-        .join("Detent")
-        .join("journal.json"))
 }
 
 #[cfg(test)]
@@ -532,7 +584,7 @@ mod tests {
     #[cfg(not(windows))]
     #[test]
     fn system_backend_says_why_off_windows() {
-        let b = SystemBackend::default();
+        let b = SystemBackend;
         assert_eq!(b.label(), "windows");
         for e in [
             b.inventory().err(),
