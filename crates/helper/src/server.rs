@@ -46,9 +46,10 @@ use std::{
         mpsc::{self, SyncSender, TrySendError},
     },
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
+use detent_blocklist::Snapshot;
 use detent_core::{
     batch::{self, Selection, SkipSet},
     device::{Device, InstalledDriver, UntrustedText},
@@ -505,12 +506,14 @@ impl Helper {
         }
     }
 
-    fn resolver(&self) -> Resolver<'_> {
+    /// A resolver with `lists`: the helper's own blocklists, refreshed
+    /// first if stale.
+    fn resolver<'a>(&'a self, lists: &'a Snapshot) -> Resolver<'a> {
         Resolver {
             inventory: self.svc.inventory.as_ref(),
             sources: &self.svc.sources,
             lookups: &self.svc.lookups,
-            blocklist: &self.svc.blocklist,
+            blocklist: &lists.detent,
             policy: self.svc.policy,
         }
     }
@@ -543,8 +546,9 @@ impl Helper {
                 "Detent is already installing drivers on this PC (perhaps for another user).",
             )
         })?;
-        let resolved =
-            futures::executor::block_on(self.resolver().resolve(items)).map_err(|e| e.to_ipc())?;
+        let lists = self.svc.blocklists.current(SystemTime::now());
+        let resolved = futures::executor::block_on(self.resolver(&lists).resolve(items))
+            .map_err(|e| e.to_ipc())?;
         let ids = resolved
             .offers
             .iter()
@@ -581,7 +585,7 @@ impl Helper {
         let installer = Arc::new(CheckedInstaller {
             inner: self.svc.installer.clone(),
             devices: self.svc.devices.clone(),
-            blocklist: self.svc.blocklist.clone(),
+            blocklist: lists.detent.clone(),
             policy: self.svc.policy,
             journal: self.svc.journal.clone(),
             entry,
@@ -669,7 +673,8 @@ impl Helper {
         let to_enqueue = if new.is_empty() {
             Vec::new()
         } else {
-            let resolved = futures::executor::block_on(self.resolver().resolve(&new))
+            let lists = self.svc.blocklists.current(SystemTime::now());
+            let resolved = futures::executor::block_on(self.resolver(&lists).resolve(&new))
                 .map_err(|e| e.to_ipc())?;
             if let Some(o) = resolved.offers.iter().find(|o| {
                 existing.iter().any(|e| {

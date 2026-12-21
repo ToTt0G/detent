@@ -33,6 +33,8 @@ detent-depot-proto.workspace = true
 # App self-update: the elevated half (verify and apply a signed release).
 # `main` hands it its arguments first.
 detent-update.workspace = true
+# Detent's signed blocklist and Microsoft's vulnerable driver blocklist.
+detent-blocklist.workspace = true
 futures.workspace = true
 # The session user's settings file (pack folders only; see src/sources.rs).
 serde.workspace = true

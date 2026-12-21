@@ -13,6 +13,8 @@ detent-core.workspace = true
 detent-wu.workspace = true
 detent-sdio.workspace = true
 detent-catalog = { path = "../catalog" }
+# Detent's own blocklist, as the helper cached it, for the offers.
+detent-blocklist.workspace = true
 futures.workspace = true
 serde.workspace = true
 serde_json.workspace = true

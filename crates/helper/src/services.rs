@@ -21,6 +21,7 @@ use std::{
     },
 };
 
+use detent_blocklist::Store;
 use detent_core::{
     device::{Candidate, CandidateSource, Device, InstalledDriver},
     fake::{FakeConfig, FakeInstaller, FakeScenario},
@@ -99,9 +100,8 @@ pub struct Services {
     pub batch_lock: Arc<dyn BatchLock>,
     /// The install journal.
     pub journal: Arc<JournalStore>,
-    /// Blocked driver/device pairs. Empty until the signed blocklist is
-    /// fetched by the helper (follow-up; THREAT_MODEL T3).
-    pub blocklist: Blocklist,
+    /// Detent's and Microsoft's driver blocklists ([`crate::blocklists`]).
+    pub blocklists: Arc<Store>,
     /// Policy options: the helper's own, never the caller's.
     pub policy: PolicyOptions,
     /// Scheduler and restore-point options.
@@ -155,7 +155,7 @@ impl Services {
         let real = crate::sources::real(cfg);
         let devices: Arc<dyn DeviceReader> = Arc::new(WuDeviceReader);
         let ops: Arc<dyn PackageOps> = Arc::new(WindowsPackageOps);
-        let blocklist = Blocklist::default();
+        let blocklists = crate::blocklists::open(&cfg.data_dir);
         let policy = PolicyOptions::default();
         Self {
             inventory: Arc::new(detent_wu::DeviceInventory),
@@ -164,7 +164,7 @@ impl Services {
                     checks: real.checks,
                     ops: ops.clone(),
                     devices: devices.clone(),
-                    blocklist: blocklist.clone(),
+                    blocklists: blocklists.clone(),
                     policy,
                     staging: Some(cfg.staging.clone()),
                 },
@@ -177,7 +177,7 @@ impl Services {
             // Staging is emptied whenever the lock is released.
             batch_lock: Arc::new(ClearingLock::new(p.batch_lock, cfg.staging.clone())),
             journal: p.journal,
-            blocklist,
+            blocklists,
             policy,
             runner: RunnerOptions::default(),
             pack_folders: real.packs,
@@ -214,7 +214,7 @@ impl Services {
             facts: p.facts,
             batch_lock: p.batch_lock,
             journal: p.journal,
-            blocklist: Blocklist::default(),
+            blocklists: Arc::new(Store::fixed(Blocklist::default(), None)),
             policy: PolicyOptions::default(),
             runner: RunnerOptions::default(),
             pack_folders: Arc::new(MemoryPackFolders::default()),

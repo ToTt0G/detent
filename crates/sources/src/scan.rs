@@ -282,6 +282,22 @@ pub struct Offers {
     pub duplicates: Vec<CandidateId>,
 }
 
+/// Detent's own blocklist as the helper last fetched and verified it
+/// (`%ProgramData%\Detent\blocklist`, docs/BLOCKLIST.md), so blocked
+/// drivers are not offered. Empty when the list is off; the helper enforces
+/// it again either way.
+fn cached_blocklist() -> Blocklist {
+    std::env::var_os("ProgramData")
+        .map(|p| {
+            detent_blocklist::cached_detent_list(
+                &std::path::Path::new(&p)
+                    .join("Detent")
+                    .join(detent_blocklist::DIR),
+            )
+        })
+        .unwrap_or_default()
+}
+
 /// Merges and evaluates `found` for `devices` under `settings`.
 #[must_use]
 pub fn evaluate(devices: &[Device], found: &[Candidate], settings: &Settings) -> Offers {
@@ -291,12 +307,8 @@ pub fn evaluate(devices: &[Device], found: &[Candidate], settings: &Settings) ->
         .cloned()
         .collect();
     let (kept, duplicates) = detent_catalog::dedupe::prefer_trusted(wanted);
-    let mut evaluation = policy::evaluate_all(
-        devices,
-        kept,
-        &Blocklist::default(),
-        PolicyOptions::default(),
-    );
+    let mut evaluation =
+        policy::evaluate_all(devices, kept, &cached_blocklist(), PolicyOptions::default());
     let (ignored, offered) = evaluation
         .offered
         .into_iter()

@@ -24,11 +24,14 @@
 //!    comes from the signing certificate** (its EKUs), never from the
 //!    candidate.
 //! 5. **Policy again**, with the INF's version and date and the
-//!    certificate's signer in place of what the source claimed.
-//! 6. **Install** (`detent_wu::helper::install_package`): a function driver
+//!    certificate's signer in place of what the source claimed, and
+//!    Detent's own blocklist.
+//! 6. **Microsoft's vulnerable driver blocklist** against the package's
+//!    files and catalog ([`crate::blocklists::screen`]).
+//! 7. **Install** (`detent_wu::helper::install_package`): a function driver
 //!    with `SetupCopyOEMInfW` + `DiInstallDevice` on exactly this device; an
 //!    extension with `DiInstallDriverW` (see `detent_wu::package` for why).
-//! 7. **Read back**: the bound driver must be the package's version, or the
+//! 8. **Read back**: the bound driver must be the package's version, or the
 //!    item fails with what Windows kept.
 //!
 //! [`CheckedInstaller`](crate::checked::CheckedInstaller) wraps all of this
@@ -39,6 +42,7 @@ use std::{
     sync::Arc,
 };
 
+use detent_blocklist::Store;
 use detent_core::{
     device::{Candidate, CandidateSource, Device, EXTENSION_CLASS_GUID, SignerClass, SourceKind},
     ids::DeviceInstanceId,
@@ -127,8 +131,9 @@ pub struct PackageInstaller {
     pub ops: Arc<dyn PackageOps>,
     /// Reads the device before and after.
     pub devices: Arc<dyn DeviceReader>,
-    /// Blocked driver/device pairs.
-    pub blocklist: Blocklist,
+    /// The helper's blocklists: Detent's for policy, Microsoft's for the
+    /// package's files.
+    pub blocklists: Arc<Store>,
     /// Policy options.
     pub policy: PolicyOptions,
     /// Admin-only staging root; when set, every verified INF, catalog and
@@ -255,7 +260,7 @@ impl PackageInstaller {
         !matches!(c.source, CandidateSource::WindowsUpdate { .. })
     }
 
-    /// Checks and installs one staged package (module docs, steps 1–7).
+    /// Checks and installs one staged package (module docs, steps 1–8).
     ///
     /// # Errors
     /// The first check that fails, or Windows' install error.
@@ -317,12 +322,15 @@ impl PackageInstaller {
                 members.missing.join(", ")
             ));
         }
+        let mut files = members.members.clone();
+        files.push(members.catalog.clone());
         let signer = self
             .ops
             .verify_signature(members.catalog, members.members)
             .await?;
-        let (real, how) =
-            checked_candidate(&device, c, &pkg, signer, &self.blocklist, self.policy)?;
+        let lists = self.blocklists.current(std::time::SystemTime::now());
+        let (real, how) = checked_candidate(&device, c, &pkg, signer, &lists.detent, self.policy)?;
+        crate::blocklists::screen(self.blocklists.clone(), files).await?;
         let out = self
             .ops
             .install(pkg.inf.clone(), c.device.clone(), how)

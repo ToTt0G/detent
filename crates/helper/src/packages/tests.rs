@@ -139,6 +139,8 @@ struct Setup {
     signer: Result<SignerClass, Failure>,
     catalog: PathBuf,
     staging: Option<PathBuf>,
+    /// Microsoft's list, if any.
+    microsoft: Option<detent_blocklist::MsPolicy>,
 }
 
 impl Setup {
@@ -155,6 +157,7 @@ impl Setup {
             after,
             signer: Ok(SignerClass::Whql),
             staging: Some(PathBuf::from(r"C:\staging")),
+            microsoft: None,
         }
     }
 
@@ -169,7 +172,7 @@ impl Setup {
             checks: vec![Arc::new(Check(self.pkg))],
             ops: ops.clone(),
             devices: Arc::new(Reader(self.before)),
-            blocklist: Blocklist::default(),
+            blocklists: Arc::new(Store::fixed(Blocklist::default(), self.microsoft)),
             policy: PolicyOptions::default(),
             staging: self.staging,
         };
@@ -304,7 +307,7 @@ fn a_payload_for_another_candidate_is_refused() {
         checks: vec![Arc::new(Check(s.pkg))],
         ops,
         devices: Arc::new(Reader(s.before)),
-        blocklist: Blocklist::default(),
+        blocklists: Arc::new(Store::fixed(Blocklist::default(), None)),
         policy: PolicyOptions::default(),
         staging: s.staging,
     };
@@ -340,4 +343,24 @@ fn match_rank_comes_from_the_inf_not_the_candidate() {
     assert_eq!(e.kind, FailureKind::Policy);
     assert!(e.message.contains("matches"), "{}", e.message);
     assert!(done.is_empty());
+}
+
+#[test]
+fn files_that_cant_be_checked_against_microsofts_list_are_refused() {
+    let policy = r#"<SiPolicy xmlns="urn:schemas-microsoft-com:sipolicy"><FileRules>
+<Deny ID="ID_DENY_X" Hash="0102030405060708090A0B0C0D0E0F1011121314"/></FileRules></SiPolicy>"#;
+    let mut s = Setup::new();
+    s.microsoft = Some(detent_blocklist::MsPolicy::parse(policy.as_bytes()).unwrap());
+    // The package's files are not on this disk: they can't be shown to be
+    // off the list.
+    let (r, installed) = s.run(&candidate());
+    let e = r.unwrap_err();
+    assert_eq!(e.kind, FailureKind::Verification);
+    assert!(
+        e.message
+            .contains("Microsoft's vulnerable driver blocklist"),
+        "{}",
+        e.message
+    );
+    assert!(installed.is_empty());
 }

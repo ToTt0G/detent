@@ -12,6 +12,7 @@
 //! | [`resolve`] | request ids → candidates: re-scans the sources and re-runs policy; the caller's word counts for nothing |
 //! | [`checked`] | the `Installer` wrapper that re-checks policy right before **every** install and journals before/after |
 //! | [`packages`] | installs driver packages (packs, catalog, NVIDIA): re-verify, signature from the certificate, policy with the INF's facts, install, read back |
+//! | [`blocklists`] | Detent's signed list and Microsoft's vulnerable driver list: cached, refreshed, and checked against package files |
 //! | [`sources`] | the helper's own sources: no cache, admin-only staging, by-id lookups, the person's pack folders |
 //! | [`depot`] | the helper's own driver-server login (`depot.json`, admin-only) and its re-resolving source |
 //! | [`confirm`] | what the helper's own confirmation window says |
@@ -29,6 +30,7 @@
 
 pub mod args;
 pub mod backup;
+pub mod blocklists;
 pub mod checked;
 pub mod confirm;
 pub mod depot;
