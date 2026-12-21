@@ -11,6 +11,7 @@ publish.workspace = true
 [dependencies]
 detent-core.workspace = true
 futures.workspace = true
+serde.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.101", features = [
@@ -18,15 +19,18 @@ windows = { version = "0.101", features = [
     "Win32_Devices_DeviceAndDriverInstallation",
     "Win32_Devices_Properties",
     "Win32_System_Com",
+    "Win32_System_Diagnostics_Debug",
     "Win32_System_Ole",
     "Win32_System_Variant",
     "Win32_System_UpdateAgent",
     "Win32_System_Restore",
+    "Win32_System_SystemInformation",
     "Win32_System_Wmi",
 ] }
+# Needed by `#[implement]` for the WUA callback objects.
+windows-core = "0.101"
 
 [dev-dependencies]
-serde.workspace = true
 serde_json.workspace = true
 
 [lints]
