@@ -1,0 +1,143 @@
+//! The upstream registry: every source the depot can index, built from
+//! `depot.toml`.
+//!
+//! Each upstream lives in its own module (`sources/<upstream>.rs` or
+//! `sources/<upstream>/`) and implements [`Indexer`] and [`Fetcher`]
+//! (`crate::source`). To add one: a `mod` line below and one entry in
+//! [`upstreams`], built with [`Upstream::new`] (which applies the
+//! upstream's `enabled` and `store` switches and its schedule).
+
+use std::{fmt, sync::Arc, time::Duration};
+
+use detent_depot_proto::UpstreamKind;
+
+use crate::{
+    config::{Config, UpstreamSettings},
+    source::{Fetcher, Indexer},
+};
+
+// One line per upstream, kept in this order:
+// sdio      (engineer B)
+// catalog   (engineer C)
+// nvidia    (engineer C)
+// amd       (engineer C)
+// intel     (engineer C)
+// dell, hp, lenovo: not yet
+
+/// A day, the default refresh schedule.
+pub const DAILY: Duration = Duration::from_secs(24 * 3600);
+
+/// Torrent transfer figures for the status page.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct TorrentStats {
+    /// Current upload rate, bytes per second.
+    pub upload_bps: u64,
+    /// Current download rate, bytes per second.
+    pub download_bps: u64,
+    /// Connected peers.
+    pub peers: u32,
+    /// Packs downloading now.
+    pub downloading: u32,
+    /// Packs held for seeding.
+    pub seeding: u32,
+}
+
+/// An upstream that runs a torrent client reports its figures through this.
+pub trait TorrentStatsSource: Send + Sync {
+    /// The figures now.
+    fn torrent_stats(&self) -> TorrentStats;
+}
+
+/// One upstream, ready for the scheduler and the shelf.
+#[derive(Clone)]
+pub struct Upstream {
+    /// Which.
+    pub kind: UpstreamKind,
+    /// Its indexer.
+    pub indexer: Arc<dyn Indexer>,
+    /// Its fetcher.
+    pub fetcher: Arc<dyn Fetcher>,
+    /// Time between scheduled [`Indexer::refresh`] runs.
+    pub schedule: Duration,
+    /// Indexed at all (`depot.toml`).
+    pub enabled: bool,
+    /// Payloads may be stored on the shelf (`depot.toml`). An offer is
+    /// fetched only if this **and** its `PayloadRef::storable` are true.
+    pub store: bool,
+    /// Torrent figures, if this upstream runs a torrent client.
+    pub torrent: Option<Arc<dyn TorrentStatsSource>>,
+}
+
+impl fmt::Debug for Upstream {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Upstream")
+            .field("kind", &self.kind)
+            .field("schedule", &self.schedule)
+            .field("enabled", &self.enabled)
+            .field("store", &self.store)
+            .field("torrent", &self.torrent.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Upstream {
+    /// An upstream from one value that is both its indexer and its fetcher,
+    /// with `depot.toml`'s switches for it applied (`default_schedule` unless
+    /// the file sets `refresh_hours`).
+    pub fn new<T>(cfg: &Config, upstream: T, default_schedule: Duration) -> Self
+    where
+        T: Indexer + Fetcher + 'static,
+    {
+        let kind = Indexer::upstream(&upstream);
+        let both = Arc::new(upstream);
+        Self::from_parts(
+            cfg.upstream(kind),
+            kind,
+            both.clone(),
+            both,
+            default_schedule,
+        )
+    }
+
+    /// An upstream from a separate indexer and fetcher.
+    pub fn from_parts(
+        settings: UpstreamSettings,
+        kind: UpstreamKind,
+        indexer: Arc<dyn Indexer>,
+        fetcher: Arc<dyn Fetcher>,
+        default_schedule: Duration,
+    ) -> Self {
+        Self {
+            kind,
+            indexer,
+            fetcher,
+            schedule: settings.refresh.unwrap_or(default_schedule),
+            enabled: settings.enabled,
+            store: settings.store,
+            torrent: None,
+        }
+    }
+
+    /// Adds torrent figures for the status page.
+    #[must_use]
+    pub fn with_torrent(mut self, stats: Arc<dyn TorrentStatsSource>) -> Self {
+        self.torrent = Some(stats);
+        self
+    }
+}
+
+/// Every upstream this build has, with `cfg`'s switches applied. Disabled
+/// ones are included (the status page lists them) but never run.
+#[must_use]
+pub fn upstreams(cfg: &Config) -> Vec<Upstream> {
+    let _ = cfg; // Remove once an entry below uses `cfg`.
+    #[allow(unused_mut, reason = "upstream entries are added below")]
+    let mut out: Vec<Upstream> = Vec::new();
+    // sdio:    out.push(Upstream::new(cfg, sdio::…, DAILY).with_torrent(…));
+    // catalog: out.push(Upstream::new(cfg, catalog::CatalogUpstream::new(), DAILY));
+    // nvidia:  out.push(Upstream::new(cfg, nvidia::NvidiaUpstream::new(), …));
+    // amd:     out.push(Upstream::new(cfg, amd::AmdUpstream::new(), DAILY));
+    // intel:   out.push(Upstream::new(cfg, intel::IntelUpstream::new(…), DAILY));
+    // dell, hp, lenovo: not yet.
+    out
+}
