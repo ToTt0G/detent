@@ -1129,9 +1129,11 @@ version = "0.1.0"
 dependencies = [
  "detent-core",
  "detent-ipc",
- "detent-sdio",
  "detent-winres",
  "detent-wu",
+ "futures",
+ "thiserror",
+ "windows 0.101.0",
 ]
 
 [[package]]
