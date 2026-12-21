@@ -1,0 +1,41 @@
+[package]
+name = "detent-catalog"
+description = "Detent driver sources on the network: the Microsoft Update Catalog and NVIDIA's driver lookup"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+detent-core.workspace = true
+# INF parser, OS/arch matching and package verification are shared with the
+# driver-pack source, so all sources check an extracted driver the same way.
+detent-sdio.workspace = true
+futures.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+# HTML parsing of the catalog's pages (html5ever underneath): no regexes on HTML.
+scraper = { version = "0.29", default-features = false }
+# Same HTTP stack as detent-update: rustls with ring, the OS certificate
+# verifier (Windows' own chain building and revocation).
+ureq = { version = "3.4", default-features = false, features = ["rustls-no-provider", "platform-verifier"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+sha2 = "0.11"
+base64 = "0.22"
+# Cabinet (.cab) reading: MSZIP and LZX, which Microsoft's driver cabs use.
+cab = "0.6"
+# NVIDIA's installer is a 7-Zip self-extracting EXE: we extract, never run it.
+sevenz-rust2 = { version = "0.29", default-features = false }
+
+[dev-dependencies]
+sevenz-rust2 = { version = "0.29", default-features = false, features = ["compress"] }
+
+[[example]]
+name = "catalog-probe"
+path = "examples/catalog-probe.rs"
+
+[lints]
+workspace = true

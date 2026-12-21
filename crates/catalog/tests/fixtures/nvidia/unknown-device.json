@@ -1,0 +1,31 @@
+{
+ "MethodCalled": "<!-- methodcalled name=\"getDispDrvrByDevid\" date=\"2026-12-21T01:46:44+0000\" {\"dIDa\":[\"FFFF_10DE\"],\"osC\":\"10.0\",\"osB\":\"26100\",\"is6\":\"1\",\"lg\":\"1033\",\"iLp\":\"0\",\"prvMd\":\"0\",\"gcV\":\"3.28.0.417\",\"gIsB\":\"0\",\"dch\":\"1\",\"upCRD\":\"0\",\"isCRD\":\"0\",\"getLatest\":1,\"gfX\":\"1\"} ResponseStatus=\"NotFound 400\" , Failed to Parse response from isKnownDevice:FFFF | FFFF_10DE__ -->",
+ "ParsedParams": "<!-- pp --> MC:prodgfwslmem-spore.nzgvwo.cfg.apse1.cache.amazonaws.com:11211",
+ "GfeCampaignXmlContent": null,
+ "criteria": {
+  "overallState": "false",
+  "IsSupported": {
+   "state": "true",
+   "IsPrimary": 0,
+   "DeviceID": "null",
+   "Vendor": "null",
+   "SubSystemID": "null",
+   "SubVendorID": "null",
+   "SystemIsLaptopFlag": 0,
+   "DCfourPartsState": "null",
+   "overallStateDchNotEnabled": null,
+   "overallStateDchEnabled": null,
+   "isDCForced": "0",
+   "isgfXForced": "1"
+  },
+  "IsDispDriverNewer": {
+   "state": "true",
+   "installedDispDriverVersion": null,
+   "latestDispDriverVersion": "null",
+   "newFeaturePreviewOlderVersion": null
+  },
+  "IsDeviceOsBlackListed": []
+ },
+ "DriverAttributes": [],
+ "DriverAttributesBeta": []
+}

@@ -1,0 +1,161 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! The same driver is often offered by more than one source: Windows Update
+//! and the catalog serve the very same packages, and NVIDIA's driver is
+//! usually in the catalog too. Windows trusts its own channel most, so we
+//! keep **Windows Update over the catalog over NVIDIA** for the same device
+//! and the same driver, and drop the others before policy sees them.
+//!
+//! Callers (app, cli) run [`prefer_trusted`] on the merged scan results,
+//! before `policy::evaluate_all`. Driver-pack candidates are left alone
+//! (policy already ranks them separately).
+
+use detent_core::{Candidate, CandidateId, device::SourceKind};
+
+use crate::nvidia::version::NvVersion;
+
+/// Lower is preferred.
+fn preference(k: SourceKind) -> Option<u8> {
+    match k {
+        SourceKind::WindowsUpdate => Some(0),
+        SourceKind::Catalog => Some(1),
+        SourceKind::Nvidia => Some(2),
+        SourceKind::Pack => None,
+    }
+}
+
+/// Whether `a` and `b` are the same driver for the same device.
+fn same_driver(a: &Candidate, b: &Candidate) -> bool {
+    if a.device != b.device {
+        return false;
+    }
+    match (a.version, b.version) {
+        (Some(x), Some(y)) if x == y => return true,
+        (Some(x), Some(y)) => {
+            // NVIDIA versions derived from display versions: compare those.
+            let nvidia =
+                a.source.kind() == SourceKind::Nvidia || b.source.kind() == SourceKind::Nvidia;
+            return nvidia
+                && NvVersion::from_windows(x).is_some()
+                && NvVersion::from_windows(x) == NvVersion::from_windows(y);
+        }
+        _ => {}
+    }
+    // Windows Update often has no version (unparseable title): the same
+    // DriverVer date from the same provider is the same driver.
+    a.date.is_some()
+        && a.date == b.date
+        && matches!((&a.provider, &b.provider), (Some(p), Some(q)) if p.eq_ignore_ascii_case(q))
+}
+
+/// Drops catalog and NVIDIA candidates another, more trusted source offers
+/// too. Returns the kept candidates (in input order) and the ids dropped.
+#[must_use]
+pub fn prefer_trusted(candidates: Vec<Candidate>) -> (Vec<Candidate>, Vec<CandidateId>) {
+    let drop: Vec<bool> = candidates
+        .iter()
+        .map(|c| {
+            let Some(mine) = preference(c.source.kind()).filter(|&p| p > 0) else {
+                return false;
+            };
+            candidates
+                .iter()
+                .any(|o| preference(o.source.kind()).is_some_and(|p| p < mine) && same_driver(c, o))
+        })
+        .collect();
+    let mut kept = Vec::new();
+    let mut dropped = Vec::new();
+    for (c, d) in candidates.into_iter().zip(drop) {
+        if d {
+            dropped.push(c.id);
+        } else {
+            kept.push(c);
+        }
+    }
+    (kept, dropped)
+}
+
+#[cfg(test)]
+mod tests {
+    use detent_core::{
+        CandidateSource, DeviceInstanceId, HardwareId, SignerClass, UntrustedText, UpdateId,
+        version::DriverDate,
+    };
+
+    use super::*;
+
+    fn cand(
+        source: CandidateSource,
+        version: Option<&str>,
+        date: Option<(u16, u8, u8)>,
+    ) -> Candidate {
+        Candidate {
+            id: source.candidate_id(),
+            device: DeviceInstanceId::new(r"PCI\VEN_10DE&DEV_1C03\1").unwrap(),
+            source,
+            version: version.map(|v| v.parse().unwrap()),
+            date: date.map(|(y, m, d)| DriverDate::new(y, m, d).unwrap()),
+            provider: Some("NVIDIA".into()),
+            size_bytes: 0,
+            signer: SignerClass::Whql,
+            match_rank: None,
+            class_guid: None,
+            title: UntrustedText::new("t"),
+            reboot_likely: false,
+        }
+    }
+
+    fn wu() -> CandidateSource {
+        CandidateSource::WindowsUpdate {
+            update_id: UpdateId::new("11111111-1111-1111-1111-111111111111").unwrap(),
+            revision: 1,
+        }
+    }
+
+    fn cat() -> CandidateSource {
+        CandidateSource::Catalog {
+            update_id: UpdateId::new("22222222-2222-2222-2222-222222222222").unwrap(),
+            hardware_id: HardwareId::new(r"PCI\VEN_10DE&DEV_1C03").unwrap(),
+        }
+    }
+
+    fn nv() -> CandidateSource {
+        CandidateSource::Nvidia {
+            download_id: 1,
+            studio: false,
+            hardware_id: HardwareId::new(r"PCI\VEN_10DE&DEV_1C03").unwrap(),
+        }
+    }
+
+    #[test]
+    fn windows_update_wins_then_catalog() {
+        let (kept, dropped) = prefer_trusted(vec![
+            cand(nv(), Some("32.0.15.8278"), Some((2026, 9, 30))),
+            cand(cat(), Some("32.0.15.8278"), Some((2026, 9, 18))),
+            cand(wu(), None, Some((2026, 9, 18))),
+        ]);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].source.kind(), SourceKind::WindowsUpdate);
+        assert_eq!(dropped.len(), 2);
+    }
+
+    #[test]
+    fn nvidia_prefix_mismatch_still_same_driver() {
+        let (kept, _) = prefer_trusted(vec![
+            cand(nv(), Some("32.0.16.2147"), None),
+            cand(cat(), Some("33.0.16.2147"), None),
+        ]);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].source.kind(), SourceKind::Catalog);
+    }
+
+    #[test]
+    fn different_drivers_are_kept() {
+        let (kept, dropped) = prefer_trusted(vec![
+            cand(cat(), Some("32.0.15.8278"), None),
+            cand(wu(), Some("32.0.15.8163"), Some((2025, 10, 14))),
+        ]);
+        assert_eq!(kept.len(), 2);
+        assert!(dropped.is_empty());
+    }
+}
