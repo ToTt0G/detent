@@ -4,11 +4,11 @@
 # screenshots need a visible window):
 #
 #   mkdir C:\detent-test\app -Force; cd C:\detent-test\app
-#   scp t3dev@basement-server:/srv/t3/repos/detent/dist/windows/app/* .
+#   scp you@build-host:detent/dist/windows/app/* .
 #   powershell -ExecutionPolicy Bypass -File .\app.ps1
 #
 # Screenshots of each --state (light and dark) go to .\out\. Copy them back:
-#   scp .\out\* t3dev@basement-server:/srv/t3/repos/detent/dist/windows/app/results/
+#   scp .\out\* you@build-host:detent/dist/windows/app/results/
 
 $ErrorActionPreference = 'Stop'
 # Keep this file ASCII-only: Windows PowerShell 5.1 reads BOM-less files as cp1252.

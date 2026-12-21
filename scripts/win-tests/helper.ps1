@@ -6,7 +6,7 @@
 #
 # Setup (from a NON-elevated PowerShell, in an interactive desktop session):
 #   mkdir C:\detent-test\helper -Force
-#   scp t3dev@basement-server:/srv/t3/repos/detent/dist/windows/helper/* C:\detent-test\helper\
+#   scp you@build-host:detent/dist/windows/helper/* C:\detent-test\helper\
 #   powershell -ExecutionPolicy Bypass -File C:\detent-test\helper\helper.ps1
 #
 # Prints PASS/FAIL per check; the exit code is the number of failures.

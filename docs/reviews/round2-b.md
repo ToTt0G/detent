@@ -5,7 +5,7 @@ Scope: `crates/wu`, `crates/sdio`, `crates/catalog`, `crates/sources`,
 `scripts/win-tests/helper*.ps1`), `.github/workflows/`, `docs/CLI.md`,
 `docs/BUILDING.md`, `docs/SOURCES.md`. Base: `3dd1eac` (main, 2026-12-21).
 Fresh independent review of every file in scope, verification of all round-1
-fixes in `docs/reviews/round1-opus.md`, and closure of open round-1 items
+fixes in `docs/reviews/round1-a.md`, and closure of open round-1 items
 **M18**, **L20**, **L22**, **L23**, **L14** plus the catalog attestation
 verification follow-up to core policy `36f666b`.
 
@@ -116,7 +116,7 @@ Round-1 L24 items (OEM-targeted catalog packages, NVIDIA notebook SUBSYS-only IN
 
 ## Round-1 fixes re-checked
 
-Every fix from `docs/reviews/round1-opus.md` in these crates was audited directly against the current source:
+Every fix from `docs/reviews/round1-a.md` in these crates was audited directly against the current source:
 
 | Round-1 ID | Verdict |
 | --- | --- |

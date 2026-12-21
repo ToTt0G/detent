@@ -21,7 +21,7 @@ in Detent's own window. Cancel at any prompt and nothing is installed.
 
 ```powershell
 mkdir C:\detent-test\first-install -Force
-scp t3dev@basement-server:/srv/t3/repos/detent/dist/windows/first-install/* C:\detent-test\first-install\
+scp you@build-host:detent/dist/windows/first-install/* C:\detent-test\first-install\
 cd C:\detent-test\first-install
 ```
 

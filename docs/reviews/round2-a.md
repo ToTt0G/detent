@@ -1,8 +1,8 @@
-# Round 2 review: helper, ipc, update, core (Opus)
+# Round 2 review: helper, ipc, update, core (reviewer A)
 
 Scope: `crates/helper`, `crates/ipc`, `crates/update`, `crates/core`, and
 `docs/THREAT_MODEL.md`, starting at `3dd1eac`. This was a fresh review. It
-also re-checked every round-1 fix in these crates (Gemini: `4c68b5e`,
+also re-checked every round-1 fix in these crates (reviewer B: `4c68b5e`,
 `36d85ff`, `c46df5b`, `a7366d8`, `ffa902d`) and closed the open round-1 items
 M15, M16, L18 and M17.
 
@@ -18,7 +18,7 @@ builds the same as before.
 | Medium | 5 | 5 | 0 |
 | Low | 17 | 5 | 12 |
 
-Of these, 3 are regressions from round-1 fixes (R1–R3). Gemini's other round-1
+Of these, 3 are regressions from round-1 fixes (R1–R3). Reviewer B's other round-1
 fixes in these crates hold up, both on reading the code and in the Windows
 test runs below.
 
@@ -137,7 +137,7 @@ Round-1 M6 nit: the facility mask is `0x1FFF` rather than `0x7FF`. That is harml
 
 ## Windows test results (user's Windows 11 PC, non-elevated, no installs)
 
-Binaries were built from committed HEAD in a clean worktree (`dist/windows/review2-opus`). Logs are in `dist/windows/review2-opus/results-early/` and `results-final/`.
+Binaries were built from committed HEAD in a clean worktree (`dist/windows/review2-a`). Logs are in `dist/windows/review2-a/results-early/` and `results-final/`.
 
 | Suite | Early run (round-1 code, `3dd1eac`) | Final run (`040fb89`) |
 | --- | --- | --- |

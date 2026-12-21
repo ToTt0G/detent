@@ -1,6 +1,6 @@
 # Building Detent
 
-We develop on Linux (`basement-server`) and test on a real Windows 11 PC that
+We develop on Linux and test on a real Windows 11 PC that
 has no Visual Studio. So the normal path is: **cross-compile on Linux to
 `x86_64-pc-windows-msvc` with cargo-xwin, copy the .exe files to the PC**.
 
@@ -14,7 +14,7 @@ cargo test -p detent-core -p detent-ipc
 On the Windows PC:
 
 ```powershell
-scp t3dev@basement-server:/srv/t3/repos/detent/dist/windows/* .
+scp you@build-host:detent/dist/windows/* .
 .\detent.exe updates          # this PC: every source in the settings file
 .\detent-app.exe              # this PC (add --fake for made-up data)
 ```
@@ -143,7 +143,7 @@ Several engineers share this checkout. Cargo takes a lock on the target
 directory, so give each person (or agent) their own:
 
 ```sh
-export CARGO_TARGET_DIR=/srv/t3/repos/detent/target-$USER-wu   # e.g. target-wu, target-app
+export CARGO_TARGET_DIR=$PWD/target-$USER-wu   # e.g. target-wu, target-app
 ```
 
 `target-*/` is gitignored. `scripts/build-windows.sh` honours

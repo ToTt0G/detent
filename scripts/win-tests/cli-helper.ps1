@@ -5,11 +5,11 @@
 # helper's confirmation window through UI Automation, as a person would.
 #
 #   mkdir C:\detent-test\cli-helper -Force; cd C:\detent-test\cli-helper
-#   scp t3dev@basement-server:/srv/t3/repos/detent/dist/windows/cli/with-helper/* .
+#   scp you@build-host:detent/dist/windows/cli/with-helper/* .
 #   powershell -ExecutionPolicy Bypass -File .\cli-helper.ps1
 #
 # Copy results back with:
-#   scp .\out\* t3dev@basement-server:/srv/t3/repos/detent/dist/windows/cli/results-helper/
+#   scp .\out\* you@build-host:detent/dist/windows/cli/results-helper/
 
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [Text.Encoding]::UTF8   # keep this file ASCII-only

@@ -46,4 +46,4 @@ done
 ( cd "$out" && sha256sum detent-app.exe detent.exe detent-helper.exe > SHA256SUMS )
 ls -l "$out"
 echo
-echo "On the Windows PC:  scp t3dev@basement-server:$out/* ."
+echo "On the Windows PC:  scp you@build-host:$out/* ."

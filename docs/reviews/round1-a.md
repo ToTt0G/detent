@@ -195,12 +195,12 @@ Medium, not fixed (and not in the table, because they are parity choices):
   - `fetch-fxc.py` checks SHA-256 against Microsoft's manifest.
   - `urlopen` has no timeout (cosmetic for a developer tool).
 
-## Cross-review: Gemini's findings in this scope
+## Cross-review: Reviewer B's findings in this scope
 
-Gemini (`docs/reviews/round1-gemini.md`) reported five findings in these
+Reviewer B (`docs/reviews/round1-b.md`) reported five findings in these
 crates. I checked each against the code:
 
-| # | Gemini's rating | Finding | Where | Verdict and status |
+| # | Reviewer B's rating | Finding | Where | Verdict and status |
 |---|---|---|---|---|
 | X1 | High | The driver signature check never checked revocation, passed a NULL window, and read `CTL_USAGE` without size or null checks | `crates/wu/src/package.rs:176-266` | **Real; I rate it Medium.** Certificates in Windows' Disallowed store fail chain building anyway, and with `WTD_UI_NONE` no UI was shown. Fixed `8ea13e0`: revocation is checked for the whole chain except the root. When Windows can't tell (offline, CRL server down: `0x800B010E`, `0x80092013`, `0x80092012`), the check repeats without revocation, as PnP's own install check does. That happens once per package, so files don't each wait on the network. A revoked certificate (`0x80092010`, `0x800B010C`) fails. `INVALID_HANDLE_VALUE` is passed as the window. `ekus()` checks the size, caps the count to the buffer and skips null pointers. Checked on the real PC (online, non-elevated): 5 WHQL packages pass. NVIDIA, with 198 files, takes 10 s, which is hashing. A vendor-signed Arduino catalog is refused (`0x800B0109`) and a Windows 7/8-era Wacom catalog too (`0x47F`, wrong OS; its message now says so, `5e2cf36`). No revocation errors |
 | X2 | High | `source_files` skips `[SourceDisksFiles.ntamd64]` and OS-decorated sections; `package_members` follows links for the INF and catalog | `crates/wu/src/inf.rs:351`, `:405-419` | **Sections: not a bug.** Windows reads only `[SourceDisksFiles]` and `[SourceDisksFiles.<arch>]` (`.amd64` on x64). NT and OS-version decorations apply to Models and DDInstall sections, not to source media. Windows also checks every file it copies against the catalog during install. Reading extra sections would refuse valid packages that list other products' files there. **Links: real.** Fixed `b54b273`: the INF, its catalog and every folder on the way must be plain (no symlink or junction). Unix test |
@@ -208,7 +208,7 @@ crates. I checked each against the code:
 | X4 | Medium | sdio `resolve` checked only the last component for links | `crates/sdio/src/verify.rs:185-204` | **Real** (our extractors write no links, so it only matters if someone else can write to the staging folder). Fixed `8a1d1c6`: each folder on the way must be a real folder. Unix test |
 | X5 | Low | `create_restore_point` reported Created when the WMI query failed | `crates/wu/src/privileged.rs:219-231` | **Partly real.** When WMI failed *before* BEGIN, a point reused from earlier that day (same description) counted as Created. Fixed `c291489`: Created only when the point is known to be new. Unknown means Skipped with a reason. If WMI fails only afterwards and the sequence number is new, the point is still Created. The logic moved to `parse::judge_restore_point`, tested on Linux |
 
-Also: Gemini's scheduler change (`ffa902d`, display drivers after network)
+Also: Reviewer B's scheduler change (`ffa902d`, display drivers after network)
 changed the CLI's golden install order. The goldens were regenerated
 (`f143bd1`) after I checked that the only difference is that order.
 
@@ -217,7 +217,7 @@ changed the CLI's golden install order. The goldens were regenerated
 1. **CI is red on Windows because of the app:** clippy `needless_return` at
    `crates/app/src/backend.rs:175` (owned by the UI engineer). With
    `c44ba23` the other Windows checks now run and report despite it.
-2. **Helper (Gemini):** M15 (check the bound driver after a WU install), M16
+2. **Helper (reviewer B):** M15 (check the bound driver after a WU install), M16
    (refuse an undo when the bound driver is no longer the journal's `after`),
    L18 (verify the `oemNN.inf` before uninstalling it).
 3. **Core policy:** M17 (installed `Whql` vs candidate `Attestation`).

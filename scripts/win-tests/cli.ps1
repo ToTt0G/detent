@@ -6,12 +6,12 @@
 # back, changes no settings, needs no admin rights. Run in a normal PowerShell:
 #
 #   mkdir C:\detent-test\cli -Force; cd C:\detent-test\cli
-#   scp t3dev@basement-server:/srv/t3/repos/detent/dist/windows/cli/* .
+#   scp you@build-host:detent/dist/windows/cli/* .
 #   powershell -ExecutionPolicy Bypass -File .\cli.ps1
 #
 # Outputs go to .\out\ (device names, ids and driver versions of this PC; no
 # personal files). Copy them back with:
-#   scp .\out\* t3dev@basement-server:/srv/t3/repos/detent/dist/windows/cli/results/
+#   scp .\out\* you@build-host:detent/dist/windows/cli/results/
 
 $ErrorActionPreference = 'Stop'
 # detent writes UTF-8 (e.g. an arrow in "566.36 -> 581.42"); decode it as such.

@@ -157,7 +157,7 @@ On the Windows PC (no admin, installs nothing):
 
 ```powershell
 mkdir C:\detent-test\pkg; cd C:\detent-test\pkg
-scp t3dev@basement-server:/srv/t3/repos/detent/dist/windows/pkg/* .
+scp you@build-host:detent/dist/windows/pkg/* .
 powershell -ExecutionPolicy Bypass -File .\pkg.ps1 -Version 0.1.0
 ```
 

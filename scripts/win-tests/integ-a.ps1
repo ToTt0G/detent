@@ -15,7 +15,7 @@
 #
 # Setup (NON-elevated PowerShell, interactive desktop):
 #   mkdir C:\detent-test\integ-a -Force
-#   scp t3dev@basement-server:/srv/t3/repos/detent/dist/windows/integ-a/* C:\detent-test\integ-a\
+#   scp you@build-host:detent/dist/windows/integ-a/* C:\detent-test\integ-a\
 #   powershell -ExecutionPolicy Bypass -File C:\detent-test\integ-a\integ-a.ps1
 # Results: C:\detent-test\integ-a\out\ (copy back with scp).
 

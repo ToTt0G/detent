@@ -5,13 +5,13 @@
 # changes no settings, needs no admin rights. Run in a normal PowerShell:
 #
 #   mkdir C:\detent-test\wu -Force; cd C:\detent-test\wu
-#   scp t3dev@basement-server:/srv/t3/repos/detent/dist/windows/wu/* .
-#   scp t3dev@basement-server:/srv/t3/repos/detent/scripts/win-tests/wu.ps1 .
+#   scp you@build-host:detent/dist/windows/wu/* .
+#   scp you@build-host:detent/scripts/win-tests/wu.ps1 .
 #   powershell -ExecutionPolicy Bypass -File .\wu.ps1
 #
 # Outputs go to .\out\ (probe JSON: device names, ids and driver versions of
 # this PC; no personal files). Copy them back with:
-#   scp .\out\* t3dev@basement-server:/srv/t3/repos/detent/dist/windows/wu/results/
+#   scp .\out\* you@build-host:detent/dist/windows/wu/results/
 
 $ErrorActionPreference = 'Stop'
 Set-Location $PSScriptRoot

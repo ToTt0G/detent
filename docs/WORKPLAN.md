@@ -16,7 +16,7 @@ Read first: [PLAN.md](PLAN.md) (architecture), [THREAT_MODEL.md](THREAT_MODEL.md
   -p detent-ipc`, and tell the others in the commit message. Breaking changes to
   `source.rs`, `runner.rs` or the ipc messages need agreement first (the ipc
   golden test will fail on purpose).
-- **Own target dir:** `export CARGO_TARGET_DIR=/srv/t3/repos/detent/target-<area>`
+- **Own target dir:** `export CARGO_TARGET_DIR=$PWD/target-<area>`
   (see BUILDING.md); remove it when you finish.
 - **Small commits on `main`**, no AI attribution, no pushes (no remote yet).
 - `Cargo.lock` is shared: if you add a dependency, commit the lock change on its
@@ -171,14 +171,14 @@ signing and provenance. Check Artifact Signing eligibility / SignPath first.
 The PC has no Visual Studio; it only runs binaries.
 
 ```sh
-# on basement-server
+# on the Linux build machine
 scripts/build-windows.sh            # -> dist/windows/
 ```
 
 ```powershell
 # on the Windows PC (PowerShell)
 mkdir C:\detent-test; cd C:\detent-test
-scp t3dev@basement-server:/srv/t3/repos/detent/dist/windows/* .
+scp you@build-host:detent/dist/windows/* .
 Get-FileHash *.exe -Algorithm SHA256   # compare with SHA256SUMS
 .\detent.exe updates
 .\detent-app.exe
