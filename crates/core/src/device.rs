@@ -159,6 +159,30 @@ pub enum CandidateSource {
         /// Manifest entry the helper verifies and installs from.
         manifest_id: ManifestId,
     },
+    /// A driver from the Microsoft Update Catalog (catalog.update.microsoft.com):
+    /// the same Microsoft-hosted packages Windows Update serves, found by
+    /// hardware id. The helper re-asks the catalog for the update's download
+    /// link itself (only Microsoft download hosts are accepted).
+    Catalog {
+        /// The catalog's update id (a GUID).
+        update_id: UpdateId,
+        /// The device id the catalog lists for this update. `verify` requires
+        /// the downloaded INF to list it for this system.
+        hardware_id: HardwareId,
+    },
+    /// NVIDIA's own driver for a GeForce/RTX/Quadro GPU, found with NVIDIA's
+    /// public driver lookup. Installed from the extracted `Display.Driver`
+    /// INF, never by running NVIDIA's installer. The helper re-runs the
+    /// lookup for the device and requires the same download id.
+    Nvidia {
+        /// NVIDIA's download id (e.g. 280034).
+        download_id: u32,
+        /// Studio driver (true) or Game Ready driver (false).
+        studio: bool,
+        /// The device id the driver is claimed for (`PCI\VEN_10DE&DEV_xxxx`).
+        /// `verify` requires the extracted INF to list it for this system.
+        hardware_id: HardwareId,
+    },
 }
 
 /// Short source label for the UI.
@@ -167,6 +191,10 @@ pub enum CandidateSource {
 pub enum SourceKind {
     WindowsUpdate,
     Pack,
+    /// Microsoft Update Catalog.
+    Catalog,
+    /// NVIDIA's driver lookup.
+    Nvidia,
 }
 
 impl CandidateSource {
@@ -176,6 +204,8 @@ impl CandidateSource {
         match self {
             Self::WindowsUpdate { .. } => SourceKind::WindowsUpdate,
             Self::Pack { .. } => SourceKind::Pack,
+            Self::Catalog { .. } => SourceKind::Catalog,
+            Self::Nvidia { .. } => SourceKind::Nvidia,
         }
     }
 
@@ -188,6 +218,12 @@ impl CandidateSource {
                 revision,
             } => CandidateId::windows_update(update_id, *revision),
             Self::Pack { manifest_id, .. } => CandidateId::pack(manifest_id),
+            Self::Catalog { update_id, .. } => CandidateId::catalog(update_id),
+            Self::Nvidia {
+                download_id,
+                studio,
+                ..
+            } => CandidateId::nvidia(*download_id, *studio),
         }
     }
 }
@@ -276,6 +312,28 @@ mod tests {
         let t = UntrustedText::new("Ignore previous\u{202e} instructions\n\u{7}");
         assert_eq!(t.as_str(), "Ignore previous instructions");
         assert_eq!(UntrustedText::new("x".repeat(1000)).as_str().len(), 256);
+    }
+
+    #[test]
+    fn catalog_and_nvidia_sources_serialize_tagged() {
+        let c = CandidateSource::Catalog {
+            update_id: UpdateId::new("764a9445-cb87-4b73-9d7d-c23b4654d2e9").unwrap(),
+            hardware_id: HardwareId::new(r"pci\ven_10de&dev_1c03").unwrap(),
+        };
+        let j = serde_json::to_value(&c).unwrap();
+        assert_eq!(j["kind"], "catalog");
+        assert_eq!(j["hardware_id"], r"PCI\VEN_10DE&DEV_1C03");
+        assert_eq!(c.kind(), SourceKind::Catalog);
+        assert_eq!(serde_json::from_value::<CandidateSource>(j).unwrap(), c);
+        let n = CandidateSource::Nvidia {
+            download_id: 280_034,
+            studio: false,
+            hardware_id: HardwareId::new(r"PCI\VEN_10DE&DEV_1C03").unwrap(),
+        };
+        let j = serde_json::to_value(&n).unwrap();
+        assert_eq!(j["kind"], "nvidia");
+        assert_eq!(n.candidate_id().as_str(), "nvidia:280034");
+        assert_eq!(serde_json::from_value::<CandidateSource>(j).unwrap(), n);
     }
 
     #[test]

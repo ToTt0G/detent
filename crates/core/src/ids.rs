@@ -186,7 +186,9 @@ string_id!(
     validate_token
 );
 string_id!(
-    /// Stable id for an offered driver: `wu:<update-guid>:<rev>` or `pack:<manifest-id>`.
+    /// Stable id for an offered driver: `wu:<update-guid>:<rev>`,
+    /// `pack:<manifest-id>`, `catalog:<update-guid>` or
+    /// `nvidia:<download-id>` (`nvidia-studio:<download-id>` for Studio drivers).
     CandidateId,
     "candidate id",
     validate_candidate_id
@@ -209,6 +211,19 @@ impl CandidateId {
     #[must_use]
     pub fn pack(manifest: &ManifestId) -> Self {
         Self(format!("pack:{manifest}"))
+    }
+
+    /// The id of a Microsoft Update Catalog candidate.
+    #[must_use]
+    pub fn catalog(update: &UpdateId) -> Self {
+        Self(format!("catalog:{update}"))
+    }
+
+    /// The id of an NVIDIA driver-lookup candidate.
+    #[must_use]
+    pub fn nvidia(download_id: u32, studio: bool) -> Self {
+        let kind = if studio { "nvidia-studio" } else { "nvidia" };
+        Self(format!("{kind}:{download_id}"))
     }
 }
 
@@ -263,6 +278,20 @@ mod tests {
         assert!(ok.is_ok());
         let bad: Result<ManifestId, _> = serde_json::from_str("\"C:\\\\x\"");
         assert!(bad.is_err());
+    }
+
+    #[test]
+    fn new_source_candidate_ids_validate() {
+        let u = UpdateId::new("764A9445-CB87-4B73-9D7D-C23B4654D2E9").unwrap();
+        let c = CandidateId::catalog(&u);
+        assert_eq!(c.as_str(), "catalog:764a9445-cb87-4b73-9d7d-c23b4654d2e9");
+        assert!(CandidateId::new(c.as_str()).is_ok());
+        assert_eq!(CandidateId::nvidia(280_034, false).as_str(), "nvidia:280034");
+        assert_eq!(
+            CandidateId::nvidia(280_034, true).as_str(),
+            "nvidia-studio:280034"
+        );
+        assert!(CandidateId::new(CandidateId::nvidia(1, true).as_str()).is_ok());
     }
 
     #[test]
