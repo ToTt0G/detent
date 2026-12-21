@@ -1,0 +1,193 @@
+# Where Detent finds drivers
+
+Detent asks several **sources** for drivers and lets one policy (in
+`detent-core`) decide what to offer. Every source implements the same seam,
+`Source::{scan, download, verify}` (`crates/core/src/source.rs`), and every
+driver, whatever its source, is installed by the elevated helper the same
+way: restore point, `pnputil`-style INF install, journal, rollback.
+
+Detent never hosts or redistributes drivers. Each source points at the
+vendor's or Microsoft's own downloads, and the files come straight from
+there to the user's PC.
+
+| Source | Crate | Covers | Files come from | Default |
+|---|---|---|---|---|
+| Windows Update | `detent-wu` | Everything Microsoft distributes to this PC | Windows Update (WUA) | on |
+| Microsoft Update Catalog | `detent-catalog` (`mucat`) | Drivers Microsoft publishes but doesn't push to this PC (OEM-specific, optional, older-OS products, ...) | `*.download.windowsupdate.com` | integration pending |
+| NVIDIA | `detent-catalog` (`nvidia`) | GeForce/RTX/Quadro GPUs: NVIDIA's newest Game Ready (or Studio) DCH driver | `us.download.nvidia.com` | integration pending |
+| Driver packs | `detent-sdio` | Snappy Driver Installer Origin packs **the user already has** | the user's disk | off |
+
+When two sources offer the same driver for a device, Detent keeps the one
+Windows trusts most: **Windows Update, then the catalog, then NVIDIA**
+(`detent_catalog::dedupe::prefer_trusted`, run on the merged scan before
+policy). Policy then picks at most one driver per device and never offers one
+older than what is installed (see `crates/core/src/policy.rs`).
+
+## Windows Update (`detent-wu`)
+
+- **Scan:** the Windows Update Agent (`IUpdateSearcher`, `Type='Driver' and
+  IsInstalled=0`). Windows Update matches drivers to the PC itself.
+- **Download / install:** through WUA by update id. Packages are signed by
+  Microsoft; WUA checks them.
+- **Trust:** the highest. Windows Update is Microsoft's own channel and the
+  one Windows itself prefers.
+
+## Microsoft Update Catalog (`detent-catalog::mucat`)
+
+The catalog (catalog.update.microsoft.com) is the public web front end of
+the packages Windows Update distributes. Windows Update only offers a PC the
+drivers targeted at it; the catalog also has the rest (an OEM's package for
+the same chip, a driver published for another Windows release, optional
+drivers). There is no official API: Detent uses the same three requests the
+catalog's own web page makes (as do the MSCatalog PowerShell module and
+UpdateCatalogParser).
+
+1. **Search** `Search.aspx?q=<hardware id>` (GET). The device's ids are tried
+   most specific first (`PCI\VEN_&DEV_&SUBSYS_&REV_`, then shorter), at most
+   three searches per device; class-code and generic ids are never searched.
+   The first results page (25 updates, newest first) is used.
+2. **Details** `ScopedViewInline.aspx?updateid=<guid>` (GET): architecture,
+   products, the INF's `DriverVer` version and date, provider, and the exact
+   hardware ids the update is published for. Search matches loosely (an
+   NVIDIA device id finds hundreds of laptop-maker packages), so an update
+   counts only if:
+   - its hardware-id list contains one of the **device's own ids** (the match
+     rank comes from where that id sits in the device's list);
+   - its architecture is the PC's (x64);
+   - one of its products is a Windows 10/11 client product that covers the
+     PC's build (`Windows 11 Client, version 24H2 and later` covers 26100 and
+     up; server, Windows 7/8 and unknown products never count). Among
+     duplicates the most specific product wins.
+   At most eight details pages per device; the newest version that matches
+   becomes the device's one catalog candidate.
+3. **Download links** `DownloadDialog.aspx` (POST `updateIDs=[...]`): the
+   `.cab` URL and its SHA-256. Asked **fresh at download time** and never
+   cached. A candidate carries only `CandidateSource::Catalog { update_id,
+   hardware_id }`: the helper asks the catalog for the link itself and never
+   uses a URL or path from the caller.
+
+**Download:** HTTPS only, and only from `download.windowsupdate.com` and its
+subdomains (or `*.dl.delivery.mp.microsoft.com`), redirects included (each
+hop is checked); an `http://` link on those hosts is fetched over `https://`.
+At most 4 GiB. Partial downloads resume (`Range` + `If-Range` on the
+server's ETag). The file's SHA-256 must equal the one the catalog published.
+The cab is extracted into the helper's staging folder with path and size
+checks (no `..`, absolute paths, device names or alternate data streams).
+
+**Verify:** the extracted package is re-read, not trusted:
+- an INF in it must list the claimed hardware id on a model line for this OS
+  and architecture;
+- its `DriverVer` version must equal the catalog's, its date the catalog's
+  ± 1 day (the catalog shows dates in its own time zone), its provider the
+  catalog's (ignoring case);
+- the INF must name a catalog (`.cat`) for x64 that is in the package and
+  whose `OSAttr` covers this Windows version;
+- the `.cat`'s certificate must carry the WHQL usage (Windows Hardware Driver
+  Verification), not only the attestation one.
+These checks reuse the driver-pack source's INF parser and verifier
+(`detent_sdio::verify`). Then the helper runs `WinVerifyTrust` on the `.cat`
+and checks that the INF's files hash into it: that is what proves the
+signature.
+
+**Signer:** claimed as WHQL (like Windows Update's own drivers); `verify`
+fails if the catalog file says attestation only.
+
+**Etiquette:** a plain `Detent/<version> (+https://github.com/detent-app/detent)`
+user agent, no cookies, nothing about the PC but the hardware id being
+searched; at most two requests in flight with 250 ms between starts; at most
+800 requests per scan. Searches are cached for a day and details for a month
+under `%LOCALAPPDATA%\Detent\cache\catalog` (the catalog sends no
+ETag/Last-Modified, so the cache uses fixed lifetimes). The elevated helper
+does not use this cache: the user can write it.
+
+**Failure:** if the catalog can't be reached or its pages stop parsing, the
+scan reports **one** soft failure for this source and stops asking; other
+sources carry on.
+
+## NVIDIA (`detent-catalog::nvidia`)
+
+For NVIDIA display adapters (`PCI\VEN_10DE`, setup class Display).
+
+- **Lookup:** the service NVIDIA's own app uses,
+  `gfwsl.geforce.com/.../GFEClientContent_NG.getDispDrvrByDevid`, asked with
+  the GPU's PCI device id, the Windows build, 64-bit, DCH, and Game Ready or
+  Studio (Game Ready by default; `NvidiaConfig::studio`). One request per
+  GPU, cached for a day. TinyNvidiaUpdateChecker (MIT) and NVCleanstall use
+  NVIDIA's website lookup (`lookupValueSearch.aspx` / `AjaxDriverService`),
+  which works from the GPU's marketing name; asking by device id needs no
+  name matching. An unknown device id is "no driver", not an error. Only
+  WHQL, DCH, non-beta drivers become candidates.
+- **Versions:** NVIDIA's display version `582.78` is the last five digits of
+  the Windows driver version `32.0.15.8278`. Display → Windows borrows the
+  leading parts from the installed NVIDIA driver (so the two compare like
+  their display versions), or uses `32.0.15.x` for the 560–599 releases
+  when no NVIDIA driver is installed; otherwise the version is left unknown
+  (policy then can only replace a generic driver). Windows → display is
+  exact.
+- **Package:** NVIDIA's installer EXE from `us.download.nvidia.com` (the only
+  allowed host). **Detent never runs it.** It is a 7-Zip self-extracting
+  archive; Detent finds the archive inside (signature + header CRC), and
+  extracts only the `Display.Driver` folder. The helper installs that
+  folder's INF (`nv_dispi.inf` for GeForce desktops) through the same path
+  as every other driver, so it is journaled and can be rolled back. NVIDIA's
+  other components (HD Audio driver, PhysX, the NVIDIA app) are **not**
+  installed or updated; the DCH driver's control panel comes from the
+  Microsoft Store as usual.
+- **Re-resolution:** a candidate carries only `CandidateSource::Nvidia {
+  download_id, studio, hardware_id }`. At download time the source asks NVIDIA
+  again for that device and requires the same download id; if NVIDIA has
+  published a newer driver in between, the download fails with "scan again".
+- **Verify:** an INF in `Display.Driver` must list `PCI\VEN_10DE&DEV_xxxx`
+  for this system; its `DriverVer` version must spell the display version and
+  be at least the version the candidate was offered with; its date must be no
+  later than NVIDIA's release date and at most 120 days before it; provider
+  `NVIDIA`; the `.cat` it names must be in the folder, cover this Windows, and
+  carry the WHQL usage. NVIDIA publishes no hash for the EXE: integrity rests
+  on the catalog signature the helper checks with `WinVerifyTrust`.
+- **Notebooks:** `Target::laptop` asks for the notebook package; a desktop
+  package for a notebook GPU fails `verify` (its INF doesn't list the GPU).
+
+### Swapping a GPU driver
+
+Replacing the display driver blanks the screen for a few seconds, can crash
+programs that use the GPU (games, video players, browsers' GPU process, and
+Detent's own window: PLAN S1, the window re-attaches to the helper), and
+sometimes needs a restart. The helper installs GPU drivers last and one at a
+time; the UI should tell the user to close games first. Rollback uses the
+journal like any other driver.
+
+## Driver packs (`detent-sdio`)
+
+Snappy Driver Installer Origin packs (`DP_*.7z` plus SDIO's indexes) that
+the user already has on disk. Detent matches them with a port of SDIO's own
+matcher, extracts only the chosen driver's folder, and verifies the INF and
+catalog as above. Detent does not download packs (PLAN §6), and pack drivers
+are only offered for devices without a working driver unless the user opts
+in, and never for storage controllers.
+
+## Legal notes
+
+- Detent only **points to** official downloads (Microsoft's Windows Update
+  servers, NVIDIA's download server). It does not mirror, repackage or
+  redistribute driver files; the user's PC downloads them directly.
+- Detent uses the catalog's and NVIDIA's public web endpoints the way their
+  own web pages and apps do, at a gentle rate, with an honest user agent. If
+  either service asks clients like Detent to stop, or the endpoints go away,
+  that source is turned off; nothing else depends on it.
+- Driver licences are the vendor's and apply as they would to a manual
+  download. Skipping NVIDIA's installer skips the screen where it shows its
+  licence, so the UI should link NVIDIA's licence before an NVIDIA install
+  (follow-up for the app/cli).
+- Hardware ids and the Windows build are the only facts about the PC sent to
+  these services, and only as part of the lookup itself.
+
+## Later: an index server
+
+Scanning the catalog page by page is slow (tens of seconds for a PC) and
+breaks if Microsoft changes the page layout. A later option is a small
+**index**: hardware id → the official URL, size and SHA-256 of the best
+package per Windows build, built from the same public sources on a server
+and signed like the app's update feed (minisign). Clients would fetch one
+signed file instead of crawling, still download from the vendor's own
+servers, and still verify everything above locally; the index would only be
+a faster way to find the URL, never a source of files or of trust.
