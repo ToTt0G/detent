@@ -43,7 +43,7 @@ use super::{
     oem::{self, Models, child, child_text, children},
 };
 use crate::{
-    bundle::write_bundle,
+    bundle::write_bundle_infs,
     source::{
         Bundle, Ctx, Fetcher, IndexBatch, IndexedOffer, Indexer, OsRange, PayloadRef, SourceError,
     },
@@ -424,14 +424,14 @@ fn bundle_from(
     loc: Locator,
 ) -> Result<Bundle, SourceError> {
     let arch = oem::offer_arch(offer);
-    let inf = oem::pick_inf_for_arch(dir, &offer.hardware_ids, arch)?.ok_or_else(|| {
+    let infs = oem::pick_infs_for_arch(dir, &offer.hardware_ids, arch)?.ok_or_else(|| {
         SourceError::BadData(format!(
             "no INF in Lenovo's package lists the offer's devices for {arch}"
         ))
     })?;
-    write_bundle(
+    write_bundle_infs(
         &ctx.shelf_dir,
-        &inf,
+        &infs,
         &offer.offer_id,
         UpstreamKind::Lenovo,
         Provenance {

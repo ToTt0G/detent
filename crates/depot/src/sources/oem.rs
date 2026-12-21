@@ -8,9 +8,10 @@
 //!   day ([`MODEL_TTL_SECS`]). [`Indexer::refresh`](crate::source::Indexer::refresh)
 //!   re-reads every model named in the last [`FORGET_AFTER_DAYS`] days, so a
 //!   new driver is found without the PC reporting again.
-//! - [`pick_inf_for_arch`]: one OEM package often holds the same driver for
-//!   several architectures; the bundle is cut from the INF that lists the
-//!   offer's ids **and** has models for the offer's architecture.
+//! - [`pick_infs_for_arch`]: one OEM package often holds the same driver for
+//!   several architectures, and an INF per device family; the bundle holds
+//!   every INF that lists the offer's ids **and** has models for the
+//!   offer's architecture, the best first.
 //! - [`download_checked`]: a payload download, refused unless its size and
 //!   SHA-256 are the ones the vendor's catalog published.
 //! - Small parsers for what all three catalogs carry: UTF-16 XML, loose
@@ -330,18 +331,33 @@ fn arch_fit(inf: &detent_wu::inf::Inf, arch: &str) -> u8 {
 /// the ids (or, failing that, ids they start with), one with models for
 /// `arch`, then the one listing the most ids, then the first by path.
 /// `None` if no INF lists any or none suits `arch`.
+#[cfg(test)]
 pub(crate) fn pick_inf_for_arch(
     dir: &Path,
     hwids: &[HardwareId],
     arch: &str,
 ) -> Result<Option<PathBuf>, SourceError> {
+    Ok(pick_infs_for_arch(dir, hwids, arch)?.and_then(|v| v.into_iter().next()))
+}
+
+/// Every INF of the package extracted into `dir` that lists any of
+/// `hwids` (or, failing that, ids they start with) and suits `arch`, best
+/// first: models for `arch`, then the most ids, then by path. A package often has an INF
+/// per device family, and an offer for the package lists all their ids;
+/// [`crate::bundle::write_bundle_infs`] bundles them together. `None` if
+/// there is none.
+pub(crate) fn pick_infs_for_arch(
+    dir: &Path,
+    hwids: &[HardwareId],
+    arch: &str,
+) -> Result<Option<Vec<PathBuf>>, SourceError> {
     let ids: Vec<&str> = hwids.iter().map(HardwareId::as_str).collect();
     let mut found = detent_catalog::package::infs_listing(dir, &ids).map_err(from_catalog)?;
     if found.is_empty() {
         found = detent_catalog::package::infs_listing_prefixes(dir, &ids).map_err(from_catalog)?;
     }
-    let mut best: Option<((u8, usize), PathBuf)> = None;
-    for (rel, n) in found {
+    let mut fits: Vec<((u8, usize), usize, PathBuf)> = Vec::new();
+    for (i, (rel, n)) in found.into_iter().enumerate() {
         let rel = detent_catalog::extract::safe_relative(&rel)
             .ok_or_else(|| SourceError::BadData(format!("unsafe INF path {rel:?}")))?;
         let path = dir.join(rel);
@@ -350,15 +366,14 @@ pub(crate) fn pick_inf_for_arch(
             &detent_wu::inf::Inf::parse(&detent_wu::inf::decode(&bytes)),
             arch,
         );
-        if fit == 0 {
-            continue;
-        }
-        // `found` is sorted by path: keep the first of the best.
-        if best.as_ref().is_none_or(|(b, _)| (fit, n) > *b) {
-            best = Some(((fit, n), path));
+        if fit > 0 {
+            fits.push(((fit, n), i, path));
         }
     }
-    Ok(best.map(|(_, p)| p))
+    // Best fit and most ids first; `found` is sorted by path, so ties keep
+    // that order.
+    fits.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    Ok((!fits.is_empty()).then(|| fits.into_iter().map(|(_, _, p)| p).collect()))
 }
 
 /// Reads at most `max` bytes of `path`; more is an error.

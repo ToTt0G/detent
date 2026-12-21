@@ -48,7 +48,7 @@ use super::{
     oem,
 };
 use crate::{
-    bundle::write_bundle,
+    bundle::{write_bundle, write_bundle_infs},
     source::{Bundle, Ctx, OsRange, SourceError},
 };
 
@@ -540,14 +540,14 @@ pub(crate) fn slice_for_ids(
     let dir = scratch.path().join("x");
     unpack(&file, &dir, cancel).map_err(SourceError::BadData)?;
     fs::remove_file(&file)?;
-    let inf = oem::pick_inf_for_arch(&dir, hwids, arch)?.ok_or_else(|| {
+    let infs = oem::pick_infs_for_arch(&dir, hwids, arch)?.ok_or_else(|| {
         SourceError::BadData(format!(
             "no INF in the package lists the offer's devices for {arch}"
         ))
     })?;
-    write_bundle(
+    write_bundle_infs(
         &ctx.shelf_dir,
-        &inf,
+        &infs,
         offer_id,
         upstream,
         Provenance {

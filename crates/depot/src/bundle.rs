@@ -75,63 +75,84 @@ pub fn write_bundle(
     upstream: UpstreamKind,
     provenance: Provenance,
 ) -> Result<Bundle, SourceError> {
-    let root = inf_path
-        .parent()
-        .ok_or_else(|| bad("the INF has no folder"))?;
-    let inf_name = inf_path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .ok_or_else(|| bad("the INF's file name is not valid UTF-8"))?
-        .to_owned();
-    let meta = std::fs::symlink_metadata(inf_path)?;
-    if !meta.is_file() || meta.len() > MAX_INF_BYTES {
-        return Err(bad(format!("{inf_name} is not a usable INF file")));
-    }
-    let inf = Inf::parse(&decode(&std::fs::read(inf_path)?));
+    write_bundle_infs(
+        shelf,
+        &[inf_path.to_path_buf()],
+        offer_id,
+        upstream,
+        provenance,
+    )
+}
 
-    let tree = Tree::scan(root)?;
-    let refs = references(&inf)?;
+/// Writes one bundle holding several INFs of one package (a vendor package
+/// with an INF per device family) and the files each names. `infs[0]` is
+/// the manifest's `inf` and must be usable; another INF that names no
+/// catalog in the package is left out. Paths in the zip are relative to the
+/// INFs' common folder; the manifest lists every INF in `infs` when there
+/// is more than one.
+pub fn write_bundle_infs(
+    shelf: &Path,
+    infs: &[PathBuf],
+    offer_id: &str,
+    upstream: UpstreamKind,
+    provenance: Provenance,
+) -> Result<Bundle, SourceError> {
+    let first = infs.first().ok_or_else(|| bad("no INF to bundle"))?;
+    let mut root = first
+        .parent()
+        .ok_or_else(|| bad("the INF has no folder"))?
+        .to_path_buf();
+    for p in &infs[1..] {
+        while !p.starts_with(&root) {
+            root = root
+                .parent()
+                .ok_or_else(|| bad("the INFs share no folder"))?
+                .to_path_buf();
+        }
+    }
+    let tree = Tree::scan(&root)?;
     // Zip name → (path on disk, size). Keyed by the zip name; names that
     // differ only in case are one Windows file.
     let mut files: BTreeMap<String, (PathBuf, u64)> = BTreeMap::new();
     let mut seen_lower: HashMap<String, String> = HashMap::new();
-    let mut add = |name: String, path: PathBuf, size: u64| -> Result<(), SourceError> {
-        let lower = name.to_ascii_lowercase();
-        if lower == BUNDLE_MANIFEST {
-            return Err(bad(format!(
-                "the package has a file named {BUNDLE_MANIFEST}"
-            )));
-        }
-        if seen_lower.insert(lower, name.clone()).is_none() {
-            if files.len() >= MAX_BUNDLE_FILES {
-                return Err(bad(format!("more than {MAX_BUNDLE_FILES} files")));
+    let mut names: Vec<String> = Vec::new();
+    for (i, inf_path) in infs.iter().enumerate() {
+        match inf_files(&root, &tree, inf_path) {
+            Ok((name, list)) => {
+                if names.iter().any(|n| n.eq_ignore_ascii_case(&name)) {
+                    continue;
+                }
+                for (zip, path, size) in list {
+                    let lower = zip.to_ascii_lowercase();
+                    if lower == BUNDLE_MANIFEST {
+                        return Err(bad(format!(
+                            "the package has a file named {BUNDLE_MANIFEST}"
+                        )));
+                    }
+                    if seen_lower.insert(lower, zip.clone()).is_none() {
+                        if files.len() >= MAX_BUNDLE_FILES {
+                            return Err(bad(format!("more than {MAX_BUNDLE_FILES} files")));
+                        }
+                        files.insert(zip, (path, size));
+                    }
+                }
+                names.push(name);
             }
-            files.insert(name, (path, size));
+            Err(e) if i == 0 => return Err(e),
+            Err(e) => tracing::warn!("{offer_id}: left out {}: {e}", inf_path.display()),
         }
-        Ok(())
-    };
-    add(inf_name.clone(), inf_path.to_path_buf(), meta.len())?;
-    let mut catalogs = 0usize;
-    for (rel, is_catalog) in refs {
-        if let Some((name, path, size)) = tree.find(&rel) {
-            catalogs += usize::from(is_catalog);
-            add(name, path, size)?;
-        }
-    }
-    if catalogs == 0 {
-        return Err(bad(format!(
-            "{inf_name}: no catalog (.cat) it names is in the package"
-        )));
     }
     let total: u64 = files.values().map(|(_, s)| *s).sum();
     if total > MAX_BUNDLE_BYTES {
         return Err(bad(format!("{total} bytes is over the bundle limit")));
     }
 
+    let inf = names[0].clone();
     let manifest = BundleManifest {
         offer_id: offer_id.to_owned(),
         upstream,
-        inf: inf_name,
+        inf,
+        infs: if names.len() > 1 { names } else { Vec::new() },
         provenance,
     };
     std::fs::create_dir_all(shelf)?;
@@ -156,6 +177,53 @@ pub fn write_bundle(
         size_bytes,
         path,
     })
+}
+
+/// An INF's zip name, and (zip name, path, size) of it and each file it names.
+type InfFiles = (String, Vec<(String, PathBuf, u64)>);
+
+/// The INF at `inf_path` (below `root`, scanned as `tree`) and every file
+/// it names that the package has: (the INF's zip name, (zip name, path,
+/// size) of each file, the INF first). An error if it names no catalog.
+fn inf_files(root: &Path, tree: &Tree, inf_path: &Path) -> Result<InfFiles, SourceError> {
+    let shown = inf_path.display().to_string();
+    let meta = std::fs::symlink_metadata(inf_path)?;
+    if !meta.is_file() || meta.len() > MAX_INF_BYTES {
+        return Err(bad(format!("{shown} is not a usable INF file")));
+    }
+    // The INF's folder below the root, as zip path components.
+    let folder: Rel = inf_path
+        .parent()
+        .and_then(|p| p.strip_prefix(root).ok())
+        .ok_or_else(|| bad(format!("{shown} is outside the package")))?
+        .components()
+        .map(|c| c.as_os_str().to_str().map(str::to_owned))
+        .collect::<Option<_>>()
+        .ok_or_else(|| bad(format!("{shown}: a folder name is not valid UTF-8")))?;
+    let file = inf_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| bad("the INF's file name is not valid UTF-8"))?;
+    let mut name_parts = folder.clone();
+    name_parts.push(file.to_owned());
+    let name = name_parts.join("/");
+    let inf = Inf::parse(&decode(&std::fs::read(inf_path)?));
+    let mut out = vec![(name.clone(), inf_path.to_path_buf(), meta.len())];
+    let mut catalogs = 0usize;
+    for (rel, is_catalog) in references(&inf)? {
+        let mut full = folder.clone();
+        full.extend(rel);
+        if let Some((zip, path, size)) = tree.find(&full) {
+            catalogs += usize::from(is_catalog);
+            out.push((zip, path, size));
+        }
+    }
+    if catalogs == 0 {
+        return Err(bad(format!(
+            "{name}: no catalog (.cat) it names is in the package"
+        )));
+    }
+    Ok((name, out))
 }
 
 /// A package-relative path a directive names, as safe components.
@@ -609,6 +677,64 @@ Disk=\"Disk\"\r
         assert_eq!(m.offer_id, "sdio:x/acme.inf");
         // Only the finished bundle is left on the shelf.
         assert_eq!(std::fs::read_dir(&shelf).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn one_bundle_holds_a_packages_infs() {
+        let inf = |cat: &str, sys: &str| {
+            format!(
+                "[Version]\r\nSignature=\"$WINDOWS NT$\"\r\nCatalogFile={cat}\r\n\
+                 DriverVer=03/04/2025,2.0.0.0\r\n[SourceDisksNames]\r\n1=Disk\r\n\
+                 [SourceDisksFiles]\r\n{sys}=1\r\n"
+            )
+        };
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("pkg");
+        put(&root, "audio/a.inf", inf("a.cat", "a.sys").as_bytes());
+        put(&root, "audio/a.cat", b"a");
+        put(&root, "audio/a.sys", b"a");
+        put(&root, "net/x64/b.inf", inf("b.cat", "b.sys").as_bytes());
+        put(&root, "net/x64/b.cat", b"b");
+        put(&root, "net/x64/b.sys", b"b");
+        // Names a catalog the package lacks: left out.
+        put(&root, "odd/c.inf", inf("missing.cat", "c.sys").as_bytes());
+        put(&root, "odd/c.sys", b"c");
+        let shelf = d.path().join("shelf");
+        let infs = [
+            root.join("audio/a.inf"),
+            root.join("net/x64/b.inf"),
+            root.join("odd/c.inf"),
+        ];
+        let b = write_bundle_infs(&shelf, &infs, "hp:sp1", UpstreamKind::Hp, prov()).unwrap();
+        assert_eq!(
+            names(&b),
+            [
+                "audio/a.cat",
+                "audio/a.inf",
+                "audio/a.sys",
+                "net/x64/b.cat",
+                "net/x64/b.inf",
+                "net/x64/b.sys",
+                "detent-bundle.json",
+            ]
+        );
+        let mut z = zip::ZipArchive::new(File::open(&b.path).unwrap()).unwrap();
+        let m: BundleManifest =
+            serde_json::from_reader(z.by_name(BUNDLE_MANIFEST).unwrap()).unwrap();
+        assert_eq!(m.inf, "audio/a.inf");
+        assert_eq!(m.infs, ["audio/a.inf", "net/x64/b.inf"]);
+        assert_eq!(
+            inf_facts(&b.path).unwrap().version,
+            Some("2.0.0.0".parse().unwrap())
+        );
+        // The first INF must be usable.
+        assert!(write_bundle_infs(&shelf, &infs[2..], "hp:sp1", UpstreamKind::Hp, prov()).is_err());
+        // One INF: no `infs` list in the manifest.
+        let one = write_bundle(&shelf, &infs[1], "hp:sp1", UpstreamKind::Hp, prov()).unwrap();
+        let mut z = zip::ZipArchive::new(File::open(&one.path).unwrap()).unwrap();
+        let mut raw = String::new();
+        std::io::Read::read_to_string(&mut z.by_name(BUNDLE_MANIFEST).unwrap(), &mut raw).unwrap();
+        assert!(!raw.contains("infs"), "{raw}");
     }
 
     #[test]
