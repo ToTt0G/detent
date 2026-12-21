@@ -8,6 +8,7 @@ pub mod api;
 pub mod bundle;
 pub mod config;
 pub mod depot;
+pub mod guard;
 pub mod net;
 pub mod page;
 pub mod plan;

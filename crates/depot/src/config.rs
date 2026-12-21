@@ -1,27 +1,8 @@
 //! `depot.toml`: the depot's settings, read from its data folder.
 //!
 //! Every key is optional; a missing file means all defaults. Unknown keys
-//! are an error, so a typo is reported instead of silently ignored.
-//!
-//! ```toml
-//! name = "Home depot"
-//! # bind = "100.101.102.103"   # default: this machine's Tailscale address, else 127.0.0.1
-//! port = 8740
-//! # url = "https://depot.tailnet-name.ts.net"   # for pairing links; default http://<bind>:<port>
-//! allow_any_address = false    # true to allow binding 0.0.0.0 / ::
-//! shelf_quota_gb = 100
-//! bundle_grace_days = 14
-//!
-//! [torrent]
-//! upload_limit_kib = 1024      # KiB/s
-//! seed_hours = 24
-//! seed_ratio = 1.0
-//! peer_port = 8741
-//!
-//! [upstreams.intel]
-//! enabled = true
-//! store = false                # Intel's terms forbid copies; PCs download from Intel
-//! ```
+//! are an error, so a typo is reported instead of silently ignored. At
+//! first start the server writes [`TEMPLATE`], every key commented out.
 
 use std::{
     collections::HashMap,
@@ -35,6 +16,43 @@ use serde::{Deserialize, Serialize};
 
 /// The settings file's name inside the data folder.
 pub const CONFIG_FILE: &str = "depot.toml";
+
+/// The `depot.toml` written at first start: every setting at its default,
+/// commented out.
+pub const TEMPLATE: &str = r#"# Detent depot settings. Every key is optional; these are the defaults.
+# Restart the depot after a change.
+
+# name = "Detent depot"
+# bind = "127.0.0.1"          # default: this machine's Tailscale address, else 127.0.0.1
+# port = 8740
+# url = "https://<your-domain>"   # what PCs use, for pairing links; default http://<bind>:<port>
+# allow_any_address = false   # true to listen on 0.0.0.0 / :: (e.g. in a container)
+# Behind a reverse proxy: the proxies' addresses, and the header that
+# carries the client's address through them (default X-Forwarded-For).
+# trusted_proxies = ["172.16.0.0/12"]
+# client_ip_header = "CF-Connecting-IP"
+# shelf_quota_gb = 100
+# bundle_grace_days = 14
+
+# [torrent]
+# upload_limit_kib = 1024     # KiB/s
+# seed_hours = 24
+# seed_ratio = 1.0
+# peer_port = 8741
+
+# Upstreams: sdio, catalog, nvidia, amd, intel, dell, hp, lenovo.
+#
+# Some vendors' terms (Intel's, for example) don't allow copies of their
+# downloads on another server; NVIDIA's allow one private copy. A depot is
+# meant for your own private use. Storing is on by default, and whether to
+# keep it on is your call: set `store = false` for an upstream to only list
+# its drivers (PCs then download them from the vendor).
+#
+# [upstreams.intel]
+# enabled = true
+# store = true
+# refresh_hours = 24
+"#;
 
 /// Every upstream, in the order the status page lists them.
 pub const ALL_UPSTREAMS: [UpstreamKind; 8] = [
@@ -65,9 +83,16 @@ pub struct Config {
     /// The URL PCs reach the depot at, for pairing links (e.g. a
     /// `tailscale serve` HTTPS name). Default: `http://<bind address>:<port>`.
     pub url: Option<String>,
-    /// Allow binding an unspecified address (`0.0.0.0` or `::`). Off: the
-    /// depot must not be reachable from everywhere.
+    /// Allow binding an unspecified address (`0.0.0.0` or `::`), as in a
+    /// container behind a reverse proxy. Off by default, so a bare-metal
+    /// depot is not reachable from everywhere by accident.
     pub allow_any_address: bool,
+    /// Reverse proxies (addresses or ranges) whose forwarding header is
+    /// believed for the client's address (rate limits, logs).
+    pub trusted_proxies: Vec<String>,
+    /// The header a trusted proxy puts the client's address in. `None`:
+    /// `X-Forwarded-For`.
+    pub client_ip_header: Option<String>,
     /// Shelf size limit, in GB (10^9 bytes).
     pub shelf_quota_gb: u64,
     /// Days an unpinned bundle stays on the shelf.
@@ -87,6 +112,8 @@ impl Default for Config {
             port: DEFAULT_PORT,
             url: None,
             allow_any_address: false,
+            trusted_proxies: Vec::new(),
+            client_ip_header: None,
             shelf_quota_gb: 100,
             bundle_grace_days: 14,
             torrent: TorrentConfig::default(),
@@ -184,7 +211,24 @@ pub enum ConfigError {
 }
 
 impl Config {
-    /// Reads `<data_dir>/depot.toml` (defaults if it does not exist).
+    /// Writes [`TEMPLATE`] as `<data_dir>/depot.toml` if there is none.
+    /// Returns whether it did.
+    pub fn write_template(data_dir: &Path) -> std::io::Result<bool> {
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(data_dir.join(CONFIG_FILE))
+        {
+            Ok(mut f) => {
+                std::io::Write::write_all(&mut f, TEMPLATE.as_bytes())?;
+                Ok(true)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Reads `<data_dir>/depot.toml` (all defaults if there is none).
     pub fn load(data_dir: &Path) -> Result<Self, ConfigError> {
         let path = data_dir.join(CONFIG_FILE);
         let mut cfg = match std::fs::read_to_string(&path) {
@@ -226,7 +270,32 @@ impl Config {
         if self.upstreams.values().any(|u| u.refresh_hours == Some(0)) {
             return bad("refresh_hours must be at least 1");
         }
+        if let Err(e) = self.proxies() {
+            return Err(ConfigError::Invalid(e));
+        }
         Ok(())
+    }
+
+    /// [`Self::trusted_proxies`] and [`Self::client_ip_header`], parsed.
+    pub fn proxies(&self) -> Result<crate::guard::Proxies, String> {
+        let trusted = self
+            .trusted_proxies
+            .iter()
+            .map(|c| c.parse())
+            .collect::<Result<Vec<_>, String>>()
+            .map_err(|e| format!("trusted_proxies: {e}"))?;
+        let header = self
+            .client_ip_header
+            .as_deref()
+            .map(str::trim)
+            .filter(|h| !h.is_empty())
+            .map(|h| {
+                axum::http::HeaderName::from_bytes(h.as_bytes())
+                    .map(|n| n.as_str().to_owned())
+                    .map_err(|_| format!("client_ip_header: {h:?} is not a header name"))
+            })
+            .transpose()?;
+        Ok(crate::guard::Proxies { trusted, header })
     }
 
     /// The shelf quota in bytes.
@@ -242,14 +311,14 @@ impl Config {
     }
 
     /// `upstream`'s effective switches: what `depot.toml` says, else the
-    /// default (every upstream on; Intel's payloads not stored, because
-    /// Intel's terms forbid copying them to another server).
+    /// default (every upstream on, its payloads stored; see [`TEMPLATE`]
+    /// on vendors' terms).
     #[must_use]
     pub fn upstream(&self, upstream: UpstreamKind) -> UpstreamSettings {
         let u = self.upstreams.get(&upstream).cloned().unwrap_or_default();
         UpstreamSettings {
             enabled: u.enabled.unwrap_or(true),
-            store: u.store.unwrap_or(upstream != UpstreamKind::Intel),
+            store: u.store.unwrap_or(true),
             refresh: u.refresh_hours.map(|h| Duration::from_secs(h * 3600)),
         }
     }
@@ -321,7 +390,9 @@ mod tests {
         assert!(!c.allow_any_address);
         assert!(c.upstream(UpstreamKind::Sdio).store);
         assert!(c.upstream(UpstreamKind::Intel).enabled);
-        assert!(!c.upstream(UpstreamKind::Intel).store);
+        assert!(c.upstream(UpstreamKind::Intel).store);
+        // The template is all comments: the same defaults.
+        assert_eq!(Config::parse(TEMPLATE).unwrap(), Config::default());
     }
 
     #[test]
@@ -330,7 +401,7 @@ mod tests {
             "name = \"Home\"\nbind = \"127.0.0.1\"\nport = 9000\n\
              [torrent]\npeer_port = 7000\n\
              [upstreams.sdio]\nenabled = false\n\
-             [upstreams.intel]\nstore = true\nrefresh_hours = 6\n",
+             [upstreams.intel]\nstore = false\nrefresh_hours = 6\n",
         )
         .unwrap();
         assert_eq!(c.name, "Home");
@@ -340,7 +411,7 @@ mod tests {
         assert_eq!(c.torrent.seed_ratio, 1.0);
         assert!(!c.upstream(UpstreamKind::Sdio).enabled);
         let intel = c.upstream(UpstreamKind::Intel);
-        assert!(intel.store && intel.enabled);
+        assert!(!intel.store && intel.enabled);
         assert_eq!(intel.refresh, Some(Duration::from_secs(6 * 3600)));
     }
 

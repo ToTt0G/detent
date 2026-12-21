@@ -46,7 +46,7 @@ use crate::{
     shelf,
     source::{Ctx, IndexBatch, IndexedOffer, bundle_path},
     sources::{TorrentStats, Upstream},
-    store::{Db, DbError, SubscriberRow, sha256_hex},
+    store::{Db, DbError, OfferRow, SubscriberRow, sha256_hex},
 };
 
 /// Concurrent fetches per upstream.
@@ -63,14 +63,22 @@ pub const PAIR_CODE_TTL_SECS: i64 = 600;
 pub const PAIR_CODE_LEN: usize = 8;
 /// Pairing code alphabet: no 0/O, 1/I/L, U/V.
 pub const PAIR_ALPHABET: &[u8] = b"ABCDEFGHJKMNPQRSTWXYZ23456789";
-/// Failed pairing attempts allowed per [`PAIR_WINDOW_SECS`].
+/// Failed pairing attempts allowed per [`PAIR_WINDOW_SECS`], from all
+/// clients together; then pairing locks for [`PAIR_WINDOW_SECS`], twice as
+/// long each time after, up to an hour. (The HTTP layer also limits each
+/// client address.)
 pub const PAIR_FAILURES_ALLOWED: u32 = 20;
+/// Long-polls (`GET /v1/updates` with a wait) one device may have open.
+pub const MAX_POLLS_PER_DEVICE: usize = 4;
 /// The pairing limiter's window.
 pub const PAIR_WINDOW_SECS: i64 = 600;
 /// Most offers kept from one index batch.
 pub const MAX_BATCH_OFFERS: usize = 2_000_000;
 /// Most hardware ids kept per offer.
 pub const MAX_OFFER_HWIDS: usize = 4_096;
+/// Offers serialized at a time, and written per transaction when added
+/// in place.
+const INDEX_CHUNK: usize = 500;
 
 /// Now, in Unix seconds.
 #[must_use]
@@ -170,10 +178,22 @@ pub struct PageStatus {
     pub torrent: Option<TorrentStats>,
 }
 
-#[derive(Debug, Default)]
-struct PairLimiter {
-    window_start: i64,
-    failures: u32,
+/// Holds one of a device's long-poll slots.
+struct PollSlot<'a> {
+    polls: &'a Mutex<HashMap<String, usize>>,
+    id: String,
+}
+
+impl Drop for PollSlot<'_> {
+    fn drop(&mut self) {
+        let mut p = lock(self.polls);
+        if let Some(n) = p.get_mut(&self.id) {
+            *n -= 1;
+            if *n == 0 {
+                p.remove(&self.id);
+            }
+        }
+    }
 }
 
 struct Inner {
@@ -191,7 +211,8 @@ struct Inner {
     in_flight: Mutex<HashSet<String>>,
     pinned: Mutex<HashSet<String>>,
     shelf: Mutex<ShelfState>,
-    pair_limiter: Mutex<PairLimiter>,
+    pair_limiter: crate::guard::Limiter<()>,
+    polls: Mutex<HashMap<String, usize>>,
     temp_seq: AtomicU64,
 }
 
@@ -283,7 +304,13 @@ impl Depot {
             in_flight: Mutex::default(),
             pinned: Mutex::default(),
             shelf: Mutex::default(),
-            pair_limiter: Mutex::default(),
+            pair_limiter: crate::guard::Limiter::new(
+                PAIR_FAILURES_ALLOWED,
+                PAIR_WINDOW_SECS,
+                PAIR_WINDOW_SECS,
+                3600,
+            ),
+            polls: Mutex::default(),
             temp_seq: AtomicU64::new(0),
         })))
     }
@@ -458,17 +485,94 @@ impl Depot {
         }
         let n = offers.len();
         let replace = batch.replace_all;
-        self.0
-            .db
-            .call(move |s| s.put_offers(kind, &offers, replace))
+        let (written, removed) = self
+            .write_index(kind, offers, replace)
             .await
             .map_err(|e| e.to_string())?;
         tracing::info!(
-            "{}: stored {n} offers{}",
+            "{}: {n} offers{}: {written} new or changed, {removed} removed",
             upstream_name(kind),
             if replace { " (full index)" } else { "" }
         );
         Ok(())
+    }
+
+    /// Writes `offers` to `kind`'s index. `replace_all`: a new index file
+    /// is built off the database lock and swapped in; else the offers are
+    /// added in place, in transactions of [`INDEX_CHUNK`]. Serializing runs
+    /// off the lock either way. Returns (new or changed, removed).
+    async fn write_index(
+        &self,
+        kind: UpstreamKind,
+        offers: Vec<IndexedOffer>,
+        replace_all: bool,
+    ) -> Result<(usize, usize), DepotError> {
+        let existing = self.0.db.call(move |s| s.offer_hashes(kind)).await?;
+        if replace_all {
+            let next = self.0.db.call(move |s| Ok(s.next_index_path(kind))).await?;
+            let (built, changed, removed) = tokio::task::spawn_blocking(move || {
+                let mut b = crate::store::IndexBuilder::create(&next)?;
+                let mut changed = 0;
+                let mut seen: HashSet<String> = HashSet::with_capacity(offers.len());
+                let mut it = offers.into_iter();
+                loop {
+                    let chunk: Vec<IndexedOffer> = it.by_ref().take(INDEX_CHUNK).collect();
+                    if chunk.is_empty() {
+                        break;
+                    }
+                    let rows = chunk
+                        .iter()
+                        .map(OfferRow::new)
+                        .collect::<Result<Vec<_>, _>>()?;
+                    for r in &rows {
+                        if existing.get(&r.offer_id) != Some(&r.hash) {
+                            changed += 1;
+                        }
+                        seen.insert(r.offer_id.clone());
+                    }
+                    b.add(&rows)?;
+                }
+                let removed = existing.keys().filter(|k| !seen.contains(*k)).count();
+                Ok::<_, DbError>((b.finish()?, changed, removed))
+            })
+            .await
+            .map_err(|e| DepotError::Internal(e.to_string()))??;
+            let old = self.0.db.call(move |s| s.swap_index(kind, &built)).await?;
+            let _ =
+                tokio::task::spawn_blocking(move || crate::store::remove_index_file(&old)).await;
+            return Ok((changed, removed));
+        }
+        let existing = Arc::new(existing);
+        let mut written = 0;
+        let mut it = offers.into_iter();
+        loop {
+            let chunk: Vec<IndexedOffer> = it.by_ref().take(INDEX_CHUNK).collect();
+            if chunk.is_empty() {
+                break;
+            }
+            let ex = Arc::clone(&existing);
+            let rows = tokio::task::spawn_blocking(move || {
+                let mut rows = Vec::new();
+                for o in &chunk {
+                    let r = OfferRow::new(o)?;
+                    if ex.get(&r.offer_id) != Some(&r.hash) {
+                        rows.push(r);
+                    }
+                }
+                Ok::<_, DbError>(rows)
+            })
+            .await
+            .map_err(|e| DepotError::Internal(e.to_string()))??;
+            if rows.is_empty() {
+                continue;
+            }
+            written += rows.len();
+            self.0
+                .db
+                .call(move |s| s.put_offer_rows(kind, &rows))
+                .await?;
+        }
+        Ok((written, 0))
     }
 
     /// Runs every enabled upstream's on-demand lookup for `inv`, then
@@ -755,6 +859,22 @@ impl Depot {
     /// [`MAX_WAIT_SECS`]) for it to move.
     pub async fn updates(&self, id: &str, after: u64, wait: u32) -> DepotResult<UpdatesResponse> {
         let wait = Duration::from_secs(u64::from(wait.min(MAX_WAIT_SECS)));
+        let _slot = if wait.is_zero() {
+            None
+        } else {
+            let mut p = lock(&self.0.polls);
+            let n = p.entry(id.to_owned()).or_default();
+            if *n >= MAX_POLLS_PER_DEVICE {
+                return Err(DepotError::TooMany(format!(
+                    "this device already has {MAX_POLLS_PER_DEVICE} long-polls open"
+                )));
+            }
+            *n += 1;
+            Some(PollSlot {
+                polls: &self.0.polls,
+                id: id.to_owned(),
+            })
+        };
         let deadline = tokio::time::Instant::now() + wait;
         let mut rx = self.0.feed.subscribe();
         let generation = loop {
@@ -795,6 +915,15 @@ impl Depot {
             ready,
             pending,
             new_since,
+        })
+    }
+
+    /// Starts indexing `kind` now (the status page). False: not in this
+    /// build.
+    pub fn reindex_now(&self, kind: UpstreamKind) -> bool {
+        self.0.reindex.get(&kind).is_some_and(|n| {
+            n.notify_one();
+            true
         })
     }
 
@@ -1108,24 +1237,15 @@ impl Depot {
     /// `POST /v1/pair`.
     pub async fn pair(&self, req: PairRequest) -> DepotResult<PairResponse> {
         let t = now();
-        {
-            let mut l = lock(&self.0.pair_limiter);
-            if t - l.window_start >= PAIR_WINDOW_SECS {
-                *l = PairLimiter {
-                    window_start: t,
-                    failures: 0,
-                };
-            }
-            if l.failures >= PAIR_FAILURES_ALLOWED {
-                return Err(DepotError::TooMany(
-                    "too many wrong codes; try again in a few minutes".into(),
-                ));
-            }
+        if self.0.pair_limiter.check(&(), t).is_err() {
+            return Err(DepotError::TooMany(
+                "too many wrong codes; try again later".into(),
+            ));
         }
         let hash = sha256_hex(Self::normalize_code(&req.code).as_bytes());
         let ok = self.0.db.call(move |s| s.take_pair_code(&hash, t)).await?;
         if !ok {
-            lock(&self.0.pair_limiter).failures += 1;
+            self.0.pair_limiter.hit(&(), t);
             return Err(DepotError::Unauthorized(
                 "this pairing code is wrong, used or expired".into(),
             ));
@@ -1269,6 +1389,7 @@ mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
     use crate::testing::{FakeUpstream, inventory, test_depot};
+    use detent_core::ids::{DeviceInstanceId, HardwareId};
 
     #[test]
     fn backoff_grows_to_a_day() {
@@ -1352,7 +1473,7 @@ mod tests {
             let id = id.clone();
             tokio::spawn(async move { depot.updates(&id, 0, 30).await })
         };
-        fake.wait_fetches(1).await;
+        wait_bundles(&depot, &fake, 1).await;
         depot.replan_all().await.unwrap();
         let u = waiter.await.unwrap().unwrap();
         assert_eq!(u.generation, 1);
@@ -1461,6 +1582,193 @@ mod tests {
         assert!(
             matches!(&m.offers[0].payload, Payload::Unavailable { reason } if reason.contains("boom"))
         );
+    }
+
+    #[tokio::test]
+    async fn long_polls_per_device_are_capped() {
+        let (depot, _dir) = test_depot(FakeUpstream::new()).await;
+        let id = depot.pair(pair_req(&depot).await).await.unwrap().device_id;
+        let polls: Vec<_> = (0..MAX_POLLS_PER_DEVICE)
+            .map(|_| {
+                let (depot, id) = (depot.clone(), id.clone());
+                tokio::spawn(async move { depot.updates(&id, 0, 30).await })
+            })
+            .collect();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(matches!(
+            depot.updates(&id, 0, 30).await,
+            Err(DepotError::TooMany(_))
+        ));
+        // A poll without a wait is not counted.
+        assert!(depot.updates(&id, 0, 0).await.is_ok());
+        for p in &polls {
+            p.abort();
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(lock(&depot.0.polls).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_refresh_writes_changes_and_removes_what_is_gone() {
+        let (depot, _dir) = test_depot(FakeUpstream::new()).await;
+        let mk = |n: u32| {
+            let mut o = crate::testing::fixture_offer(n, "2026-01-01");
+            o.offer_id = format!("sdio:pack/{n}.inf");
+            o
+        };
+        let r = depot
+            .write_index(UpstreamKind::Sdio, (0..5).map(mk).collect(), true)
+            .await
+            .unwrap();
+        assert_eq!(r, (5, 0));
+        // 0..3 unchanged, 3 changed, 4 gone, 5 new.
+        let mut next: Vec<_> = (0..4).map(mk).collect();
+        next[3].title = "changed".into();
+        next.push(mk(5));
+        let r = depot
+            .write_index(UpstreamKind::Sdio, next, true)
+            .await
+            .unwrap();
+        assert_eq!(r, (2, 1));
+        let ids: BTreeSet<String> = depot
+            .db()
+            .call(|s| s.offer_hashes(UpstreamKind::Sdio))
+            .await
+            .unwrap()
+            .into_keys()
+            .collect();
+        assert_eq!(ids.len(), 5);
+        assert!(!ids.contains("sdio:pack/4.inf"));
+        let o = depot
+            .db()
+            .call(|s| s.offer("sdio:pack/3.inf"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(o.title, "changed");
+        let found = depot
+            .db()
+            .call(|s| s.offers_for_hwids(&[crate::testing::HWID.to_owned()].into()))
+            .await
+            .unwrap();
+        assert_eq!(found.len(), 5);
+    }
+
+    /// SDIO's size: about 50 000 offers listing 2.4 million hardware ids,
+    /// in a file database. Run with
+    /// `cargo test -p detent-depot --lib sdio_scale -- --ignored --nocapture`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "slow: a scale check"]
+    async fn sdio_scale() {
+        use std::time::Instant;
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = Config {
+            data_dir: dir.path().to_path_buf(),
+            ..Config::default()
+        };
+        let db = Db::new(crate::store::Store::open(&cfg.db_path()).unwrap());
+        let depot = Depot::new(cfg.clone(), db, vec![]).await.unwrap();
+        let hwid = |n: u32| {
+            format!(
+                "PCI\\VEN_{:04X}&DEV_{:04X}&SUBSYS_{:08X}",
+                n % 977,
+                n % 65521,
+                n
+            )
+        };
+        let generic = |n: u32| format!("PCI\\CC_{:04X}", n % 50);
+        let offers = move |rev: u32| -> Vec<IndexedOffer> {
+            (0..49_600u32)
+                .map(|i| {
+                    let mut o = crate::testing::fixture_offer(1, "2026-01-01");
+                    o.offer_id =
+                        format!("sdio:DP_Net_SDIO01_2612{}/drivers/net/x64/n{i}.inf", i % 10);
+                    o.title = format!("Device {i}");
+                    // 48 specific ids from a pool of 400 000; 2% of the
+                    // offers also list a generic class id (50 of them).
+                    o.hardware_ids = (0..48)
+                        .map(|k| hwid((i * 48 + k) % 400_000))
+                        .chain((i % 50 == 7).then(|| generic(i / 50)))
+                        .map(|h| HardwareId::new(h).unwrap())
+                        .collect();
+                    // A new pack revision changes 2% of the offers.
+                    if i % 50 == 0 {
+                        o.score_hint = Some(rev);
+                    }
+                    o
+                })
+                .collect()
+        };
+        // Probe the API's view of the database while the index is written.
+        let worst = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let probe = {
+            let db = depot.db().clone();
+            let worst = Arc::clone(&worst);
+            tokio::spawn(async move {
+                loop {
+                    let t = Instant::now();
+                    db.call(|s| s.generation("probe")).await.unwrap();
+                    let ms = u64::try_from(t.elapsed().as_millis()).unwrap();
+                    worst.fetch_max(ms, std::sync::atomic::Ordering::Relaxed);
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+        };
+        for (label, rev) in [("first import", 1), ("unchanged", 1), ("2% changed", 2)] {
+            let o = tokio::task::spawn_blocking(move || offers(rev))
+                .await
+                .unwrap();
+            let t = Instant::now();
+            let r = depot
+                .write_index(UpstreamKind::Sdio, o, true)
+                .await
+                .unwrap();
+            println!(
+                "{label}: {r:?} in {:.1?}; longest API wait {} ms",
+                t.elapsed(),
+                worst.swap(0, std::sync::atomic::Ordering::Relaxed)
+            );
+        }
+        probe.abort();
+        let index = std::fs::metadata(cfg.data_dir.join("index").join("sdio.sqlite"))
+            .unwrap()
+            .len();
+        println!("SDIO index file: {} MB", index / 1_000_000);
+        // A PC with 200 devices, 4 specific and 2 generic ids each.
+        let mut inv = inventory();
+        let template = inv.devices[0].clone();
+        inv.devices = (0..200u32)
+            .map(|d| {
+                let mut dev = template.clone();
+                dev.instance_id = DeviceInstanceId::new(format!("PCI\\X\\{d}")).unwrap();
+                dev.hardware_ids = (0..4)
+                    .map(|k| HardwareId::new(hwid(d * 2000 + k)).unwrap())
+                    .collect();
+                dev.compatible_ids = vec![
+                    HardwareId::new(generic(d)).unwrap(),
+                    HardwareId::new(generic(d + 1)).unwrap(),
+                ];
+                dev
+            })
+            .collect();
+        let ids = plan::inventory_ids(&inv);
+        let t = Instant::now();
+        let found = depot
+            .db()
+            .call(move |s| s.offers_for_hwids(&ids))
+            .await
+            .unwrap();
+        println!("lookup: {} offers in {:.1?}", found.len(), t.elapsed());
+        let t = Instant::now();
+        let p = plan::plan(&inv, &found, |_| true, |_| true);
+        println!("plan: {} picks in {:.1?}", p.len(), t.elapsed());
+        let t = Instant::now();
+        depot.compute_plan(Arc::new(inv)).await.unwrap();
+        println!("compute_plan: {:.1?}", t.elapsed());
+        let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+        if let Some(l) = status.lines().find(|l| l.starts_with("VmHWM")) {
+            println!("peak memory: {l}");
+        }
     }
 
     #[tokio::test]

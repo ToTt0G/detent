@@ -135,6 +135,9 @@ td.n,th.n{text-align:right}
 .bar{height:6px;background:var(--line);border-radius:3px;overflow:hidden;margin:10px 0 6px}
 .bar i{display:block;height:100%;background:var(--ok)}
 button{font:600 14px var(--sans);background:var(--ink);color:var(--plate);border:0;border-radius:999px;padding:10px 18px;cursor:pointer}
+button.quiet{background:none;color:var(--mute);border:1px solid var(--line);padding:4px 12px;font-size:13px}
+form{margin:0}.acts{display:flex;gap:10px;align-items:center}
+input[type=password]{font:15px ui-monospace,monospace;width:100%;padding:10px 12px;border:1px solid var(--line);border-radius:10px;background:#fff;margin:6px 0 14px}
 .pair{display:flex;gap:24px;align-items:center;flex-wrap:wrap}
 .pair>div{flex:1;min-width:260px}
 .pair svg{width:184px;height:184px;border-radius:8px}
@@ -142,9 +145,23 @@ button{font:600 14px var(--sans);background:var(--ink);color:var(--plate);border
 .link{font:13px ui-monospace,monospace;word-break:break-all;color:var(--mute)}
 "#;
 
-/// Renders the page.
+/// A form posting to `action` with the session's CSRF token, `fields`
+/// (already escaped) and a button.
+fn form(action: &str, csrf: &str, fields: &str, button: &str, class: &str) -> String {
+    format!(
+        "<form method=post action={action}><input type=hidden name=csrf value=\"{csrf}\">{fields}\
+         <button class=\"{class}\">{button}</button></form>",
+        csrf = esc(csrf),
+    )
+}
+
+fn hidden(name: &str, value: &str) -> String {
+    format!("<input type=hidden name={name} value=\"{}\">", esc(value))
+}
+
+/// Renders the page for a signed-in session whose CSRF token is `csrf`.
 #[must_use]
-pub fn render(s: &PageStatus, shown: Option<&ShownCode>) -> String {
+pub fn render(s: &PageStatus, shown: Option<&ShownCode>, csrf: &str) -> String {
     let t = now();
     let st = &s.status;
     let mut h = String::new();
@@ -154,10 +171,11 @@ pub fn render(s: &PageStatus, shown: Option<&ShownCode>) -> String {
          <meta name=viewport content=\"width=device-width,initial-scale=1\">\
          <meta name=referrer content=no-referrer>\
          <title>{name} · Detent depot</title><style>{STYLE}</style></head><body><main>\
-         <header><h1>{name}<small>v{ver}</small></h1>\
-         <form method=post action=/pair><button>Pair a PC</button></form></header>",
+         <header><h1>{name}<small>v{ver}</small></h1><div class=acts>{out}{pair}</div></header>",
         name = esc(&st.name),
         ver = esc(&st.version),
+        out = form("/logout", csrf, "", "Sign out", "quiet"),
+        pair = form("/pair", csrf, "", "Pair a PC", ""),
     );
 
     if let Some(c) = shown {
@@ -176,9 +194,11 @@ pub fn render(s: &PageStatus, shown: Option<&ShownCode>) -> String {
     }
 
     // Upstreams.
-    h.push_str("<section><h2>Sources</h2><table><tr><th>Source<th class=n>Offers<th>Indexed</tr>");
+    h.push_str(
+        "<section><h2>Sources</h2><table><tr><th>Source<th class=n>Offers<th>Indexed<th></tr>",
+    );
     if st.upstreams.is_empty() {
-        h.push_str("<tr><td colspan=3 class=mute>No sources in this build.</tr>");
+        h.push_str("<tr><td colspan=4 class=mute>No sources in this build.</tr>");
     }
     for u in &st.upstreams {
         let indexed = u.last_indexed.as_deref().map_or_else(
@@ -195,8 +215,19 @@ pub fn render(s: &PageStatus, shown: Option<&ShownCode>) -> String {
         };
         let _ = write!(
             h,
-            "<tr><td>{name} {state}{err}<td class=n>{offers}<td class=mute>{indexed}</tr>",
+            "<tr><td>{name} {state}{err}<td class=n>{offers}<td class=mute>{indexed}<td class=n>{act}</tr>",
             name = upstream_name(u.upstream),
+            act = if u.enabled {
+                form(
+                    "/reindex",
+                    csrf,
+                    &hidden("upstream", upstream_name(u.upstream)),
+                    "Index now",
+                    "quiet",
+                )
+            } else {
+                String::new()
+            },
             err = u
                 .last_error
                 .as_deref()
@@ -210,19 +241,26 @@ pub fn render(s: &PageStatus, shown: Option<&ShownCode>) -> String {
     h.push_str("</table></section>");
 
     // Subscribers.
-    h.push_str("<section><h2>PCs</h2><table><tr><th>Name<th>Last seen<th class=n>Ready<th class=n>Fetching</tr>");
+    h.push_str("<section><h2>PCs</h2><table><tr><th>Name<th>Last seen<th class=n>Ready<th class=n>Fetching<th></tr>");
     if s.subscribers.is_empty() {
-        h.push_str("<tr><td colspan=4 class=mute>None paired yet.</tr>");
+        h.push_str("<tr><td colspan=5 class=mute>None paired yet.</tr>");
     }
     for p in &s.subscribers {
         let _ = write!(
             h,
-            "<tr><td>{name} <span class=mute>{id}</span><td class=mute>{seen}<td class=\"n ok\">{ready}<td class=n>{pending}</tr>",
+            "<tr><td>{name} <span class=mute>{id}</span><td class=mute>{seen}<td class=\"n ok\">{ready}<td class=n>{pending}<td class=n>{act}</tr>",
             name = esc(&p.name),
             id = esc(&p.id),
             seen = ago(p.last_seen, t),
             ready = p.ready,
             pending = p.pending,
+            act = form(
+                "/devices/revoke",
+                csrf,
+                &hidden("id", &p.id),
+                "Revoke",
+                "quiet"
+            ),
         );
     }
     h.push_str("</table></section>");
@@ -259,13 +297,14 @@ pub fn render(s: &PageStatus, shown: Option<&ShownCode>) -> String {
     if let Some(tr) = &s.torrent {
         let _ = write!(
             h,
-            "<section><h2>Torrent</h2><table><tr><th>Up<th>Down<th class=n>Peers<th class=n>Downloading<th class=n>Seeding</tr>\
-             <tr><td>{up}/s<td>{down}/s<td class=n>{peers}<td class=n>{dl}<td class=n>{seed}</tr></table></section>",
+            "<section><h2>Torrent</h2><table><tr><th>Up<th>Down<th class=n>Peers<th class=n>Downloading<th class=n>Seeding<th class=n>Packs on disk</tr>\
+             <tr><td>{up}/s<td>{down}/s<td class=n>{peers}<td class=n>{dl}<td class=n>{seed}<td class=n>{held}</tr></table></section>",
             up = bytes(tr.upload_bps),
             down = bytes(tr.download_bps),
             peers = tr.peers,
             dl = tr.downloading,
             seed = tr.seeding,
+            held = bytes(tr.bytes_held),
         );
     }
     let _ = write!(
@@ -276,14 +315,20 @@ pub fn render(s: &PageStatus, shown: Option<&ShownCode>) -> String {
     h
 }
 
-/// The page for a request without the admin token.
+/// The sign-in page, with an optional message (already plain text).
 #[must_use]
-pub fn locked() -> String {
+pub fn login(message: Option<&str>) -> String {
     format!(
-        "<!doctype html><html lang=en><head><meta charset=utf-8><title>Detent depot</title>\
-         <style>{STYLE}</style></head><body><main><section><h2>Detent depot</h2>\
-         <p>This page needs the admin link. On the server, run \
-         <code>detent-depot status</code> and open the link it prints.</p></section></main></body></html>"
+        "<!doctype html><html lang=en><head><meta charset=utf-8>\
+         <meta name=viewport content=\"width=device-width,initial-scale=1\">\
+         <meta name=referrer content=no-referrer><title>Detent depot</title>\
+         <style>{STYLE}</style></head><body><main style=\"max-width:460px\"><section><h2>Detent depot</h2>\
+         {msg}<form method=post action=/login><label for=t>Admin token</label>\
+         <input id=t type=password name=token autocomplete=current-password required autofocus>\
+         <button>Sign in</button></form>\
+         <p class=mute style=\"font-size:13px;margin-bottom:0\">On the server, \
+         <code>detent-depot admin-token</code> shows it.</p></section></main></body></html>",
+        msg = message.map_or_else(String::new, |m| format!("<p class=bad>{}</p>", esc(m))),
     )
 }
 
@@ -349,11 +394,15 @@ mod tests {
             },
             link: pair_link("http://127.0.0.1:8740", "ABCD-EFGH"),
         };
-        let html = render(&s, Some(&shown));
+        let html = render(&s, Some(&shown), "c\"srf");
+        assert!(html.contains("name=csrf value=\"c&quot;srf\""));
+        assert!(html.contains("action=/devices/revoke"));
         assert!(!html.contains("<script>x"));
         assert!(!html.contains("<img src=x>"));
         assert!(!html.contains("Home <b>"));
         assert!(html.contains("ABCD-EFGH"));
         assert!(html.contains("<svg"));
+        let l = login(Some("<b>no</b>"));
+        assert!(l.contains("&lt;b&gt;no") && l.contains("type=password"));
     }
 }

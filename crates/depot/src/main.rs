@@ -7,13 +7,14 @@
 
 #![allow(clippy::print_stdout, reason = "a command-line tool")]
 
-use std::{net::IpAddr, path::PathBuf, process::ExitCode, sync::Arc};
+use std::{net::IpAddr, path::PathBuf, process::ExitCode};
 
 use clap::{Parser, Subcommand};
 use detent_depot::{
     api::{self, AppState},
     config::{ALL_UPSTREAMS, Config, parse_upstream, upstream_name},
     depot::{Depot, new_pair_code, now, rfc3339},
+    guard::AdminToken,
     net, page, sources,
     store::{Db, Store},
 };
@@ -54,6 +55,21 @@ enum Command {
         /// The URL PCs use, for pairing links.
         #[arg(long, env = "DETENT_DEPOT_URL")]
         url: Option<String>,
+        /// Reverse proxies whose client-address header is believed,
+        /// comma-separated addresses or ranges (e.g. `172.16.0.0/12`).
+        #[arg(long, env = "DETENT_DEPOT_TRUSTED_PROXIES", value_delimiter = ',')]
+        trusted_proxies: Vec<String>,
+        /// The header those proxies put the client's address in (default
+        /// `X-Forwarded-For`; e.g. `CF-Connecting-IP`).
+        #[arg(long, env = "DETENT_DEPOT_CLIENT_IP_HEADER")]
+        client_ip_header: Option<String>,
+    },
+    /// Prints the status page's admin token; `--rotate` replaces it (and
+    /// signs every browser out).
+    AdminToken {
+        /// Make a new token.
+        #[arg(long)]
+        rotate: bool,
     },
     /// Prints a one-time pairing code and link (valid 10 minutes).
     Pair {
@@ -66,7 +82,7 @@ enum Command {
         #[command(subcommand)]
         command: DevicesCommand,
     },
-    /// Upstreams, PCs, the shelf, and the status page's admin link.
+    /// Upstreams, PCs, the shelf, and where the status page is.
     Status {
         /// The URL PCs use (default: as `serve` would advertise).
         #[arg(long, env = "DETENT_DEPOT_URL")]
@@ -135,6 +151,8 @@ fn run(cli: Cli) -> Res<()> {
             port,
             allow_any_address,
             url,
+            trusted_proxies,
+            client_ip_header,
         } => {
             if bind.is_some() {
                 cfg.bind = bind;
@@ -146,7 +164,39 @@ fn run(cli: Cli) -> Res<()> {
             if url.is_some() {
                 cfg.url = url;
             }
+            let trusted: Vec<String> = trusted_proxies
+                .into_iter()
+                .map(|c| c.trim().to_owned())
+                .filter(|c| !c.is_empty())
+                .collect();
+            if !trusted.is_empty() {
+                cfg.trusted_proxies = trusted;
+            }
+            if client_ip_header.is_some() {
+                cfg.client_ip_header = client_ip_header;
+            }
+            if Config::write_template(&cfg.data_dir).map_err(|e| format!("depot.toml: {e}"))? {
+                eprintln!(
+                    "Wrote {} with every setting commented out.",
+                    cfg.data_dir
+                        .join(detent_depot::config::CONFIG_FILE)
+                        .display()
+                );
+            }
             serve(cfg)
+        }
+        Command::AdminToken { rotate } => {
+            let admin = AdminToken::new(&cfg.data_dir);
+            let token = if rotate {
+                admin.rotate().map_err(|e| e.to_string())?
+            } else {
+                admin.load_or_create().map_err(|e| e.to_string())?.0
+            };
+            println!("{token}");
+            if rotate {
+                eprintln!("New admin token; browsers signed in with the old one are signed out.");
+            }
+            Ok(())
         }
         Command::Pair { url } => {
             let base = advertised_url(&cfg, url)?;
@@ -232,10 +282,8 @@ fn run(cli: Cli) -> Res<()> {
                 page::bytes(used),
                 page::bytes(cfg.shelf_quota_bytes())
             );
-            let (token, _) =
-                api::load_or_create_admin_token(&cfg.data_dir).map_err(|e| e.to_string())?;
             println!();
-            println!("Status page (admin link, keep it private): {base}/?admin={token}");
+            println!("Status page: {base}/ (sign in with `detent-depot admin-token`)");
             Ok(())
         }
         Command::Reindex { upstream } => {
@@ -290,11 +338,16 @@ fn serve(cfg: Config) -> Res<()> {
         if ups.is_empty() {
             tracing::warn!("this build has no sources yet");
         }
-        let (admin, created) =
-            api::load_or_create_admin_token(&cfg.data_dir).map_err(|e| format!("admin token: {e}"))?;
+        let proxies = cfg.proxies()?;
+        let (admin, created) = AdminToken::new(&cfg.data_dir)
+            .load_or_create()
+            .map_err(|e| format!("admin token: {e}"))?;
         if created {
-            tracing::info!("status page (admin link, shown once; `detent-depot status` shows it again): {base}/?admin={admin}");
+            // Printed once, at first start; `detent-depot admin-token`
+            // shows it again.
+            eprintln!("Admin token for the status page at {base}/ (shown once):\n{admin}");
         }
+        drop(admin);
         let port = cfg.port;
         let depot = Depot::new(cfg, db, ups).await.map_err(|e| e.to_string())?;
         depot.start();
@@ -302,13 +355,8 @@ fn serve(cfg: Config) -> Res<()> {
             .await
             .map_err(|e| format!("listening on {}: {e}", net::base_url(ip, port)))?;
         tracing::info!("listening on {}", net::base_url(ip, port));
-        let state = AppState {
-            depot,
-            admin_token: Arc::new(admin),
-            base_url: Arc::new(base),
-        };
-        axum::serve(listener, api::router(state))
-            .with_graceful_shutdown(shutdown())
+        let state = AppState::new(depot, base, proxies);
+        api::serve(listener, state, shutdown())
             .await
             .map_err(|e| e.to_string())
     })

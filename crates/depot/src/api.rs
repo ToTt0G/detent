@@ -1,94 +1,87 @@
 //! The HTTP API (`detent_depot_proto`'s table) and the status page.
 //!
-//! **PCs** authenticate every request but `POST /v1/pair` with
-//! `Authorization: Bearer <token>`. Errors are [`ApiError`] JSON.
+//! Nothing is anonymous, so a depot can face the internet behind HTTPS
+//! without becoming a public mirror:
 //!
-//! **The status page** (`GET /`, and `POST /pair`, which makes a pairing
-//! code) is for the person who runs the depot. It is served only on the
-//! depot's own listener, which binds the Tailscale or loopback address
-//! (see [`crate::net`]), and it needs the **admin token**: a random token
-//! made at first start and kept in `<data>/admin-token` (mode 0600). Open
-//! `/?admin=<token>` once (`detent-depot status` prints that link): the
-//! depot sets it as an `HttpOnly`, `SameSite=Strict` cookie and redirects
-//! to `/`, so the token leaves the address bar. `POST /pair` also requires
-//! a same-origin request (the `Origin` header, when sent, must match
-//! `Host`), so another site cannot make codes through the browser. PC
-//! tokens never open the page and the admin token never works as a PC
-//! token.
+//! - **PCs** send `Authorization: Bearer <device token>` on every request
+//!   but `POST /v1/pair`, bundles included. Errors are [`ApiError`] JSON.
+//!   Pairing takes a one-time code (10 minutes); each client address gets
+//!   [`PAIR_TRIES`] tries a minute, then a lockout that doubles, and all
+//!   clients together get [`crate::depot::PAIR_FAILURES_ALLOWED`] wrong
+//!   codes per ten minutes.
+//! - **The status page** (`GET /`) and its actions (pair a PC, reindex,
+//!   revoke a PC, sign out) need a sign-in with the **admin token**
+//!   (`<data>/admin-token`, printed once at first start, shown again or
+//!   replaced by `detent-depot admin-token [--rotate]`). Signing in sets an
+//!   `HttpOnly`, `SameSite=Strict` session cookie (`Secure` when the
+//!   depot's URL is HTTPS) for [`crate::guard::SESSION_SECS`]; rotating the
+//!   token ends every session. Sign-in has the same per-address and global
+//!   limits as pairing. Every form carries the session's CSRF token, and a
+//!   browser's `Origin` must be this site. The token never goes in a URL.
+//!
+//! Client addresses (for limits and logs) come from the peer, or from a
+//! trusted reverse proxy's header ([`crate::guard::Proxies`]). Every
+//! request has [`REQUEST_TIMEOUT`] to produce its response (a long-poll
+//! waits at most `MAX_WAIT_SECS`); bundle bodies then stream for as long as
+//! they take. Bodies are capped ([`MAX_INVENTORY_BODY`], else 64 KiB) and
+//! each device may hold [`crate::depot::MAX_POLLS_PER_DEVICE`] long-polls.
 
-use std::{io::Write as _, path::Path, sync::Arc};
+use std::{
+    net::{IpAddr, Ipv4Addr, SocketAddr},
+    sync::Arc,
+    time::Duration,
+};
 
 use axum::{
     Json, Router,
     body::Body,
     extract::{
-        DefaultBodyLimit, FromRequestParts, Path as UrlPath, Query, Request, State,
-        rejection::JsonRejection,
+        ConnectInfo, DefaultBodyLimit, Form, FromRequestParts, Path as UrlPath, Query, Request,
+        State,
+        rejection::{FormRejection, JsonRejection},
     },
     http::{HeaderMap, HeaderValue, StatusCode, header, request::Parts},
+    middleware::{self, Next},
     response::{Html, IntoResponse, Redirect, Response},
     routing::{delete, get, post},
 };
 use detent_depot_proto::{
-    ApiError, DepotStatus, Inventory, InventoryAck, MatchResponse, Offer, PairRequest,
-    PairResponse, UpdatesResponse,
+    ApiError, DepotStatus, Inventory, InventoryAck, MAX_WAIT_SECS, MatchResponse, Offer,
+    PairRequest, PairResponse, UpdatesResponse,
 };
 use serde::Deserialize;
 use tower::ServiceExt as _;
 use tower_http::services::ServeFile;
 
 use crate::{
-    depot::{Depot, DepotError},
+    config::parse_upstream,
+    depot::{Depot, DepotError, now},
+    guard::{AdminToken, Limiter, Proxies, Session, Sessions, same},
     page::{self, ShownCode},
 };
 
-/// The admin token's file in the data folder.
-pub const ADMIN_TOKEN_FILE: &str = "admin-token";
-/// The admin cookie's name.
-pub const ADMIN_COOKIE: &str = "detent_depot_admin";
+/// The session cookie's name.
+pub const SESSION_COOKIE: &str = "detent_depot_session";
 /// Largest inventory body.
 pub const MAX_INVENTORY_BODY: usize = 8 * 1024 * 1024;
+/// Pairing tries (and wrong admin tokens) per client address per minute.
+pub const PAIR_TRIES: u32 = 5;
+/// Time a request has to produce its response.
+pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(MAX_WAIT_SECS as u64 + 30);
 
-/// Reads `<data>/admin-token`, making it (mode 0600) if it does not exist.
-/// Returns the token and whether it was just made.
-pub fn load_or_create_admin_token(data_dir: &Path) -> std::io::Result<(String, bool)> {
-    let path = data_dir.join(ADMIN_TOKEN_FILE);
-    match std::fs::read_to_string(&path) {
-        Ok(s) if is_token(s.trim()) => return Ok((s.trim().to_owned(), false)),
-        Ok(_) => {
-            return Err(std::io::Error::other(format!(
-                "{} is not a valid admin token; delete it to make a new one",
-                path.display()
-            )));
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e),
-    }
-    let token = hex::encode(rand::random::<[u8; 32]>());
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let mut f = opts.open(&path)?;
-    writeln!(f, "{token}")?;
-    f.sync_all()?;
-    Ok((token, true))
-}
-
-fn is_token(s: &str) -> bool {
-    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
-}
-
-/// Equality in time independent of where the strings differ.
-fn same(a: &str, b: &str) -> bool {
-    a.len() == b.len()
-        && a.bytes()
-            .zip(b.bytes())
-            .fold(0u8, |acc, (x, y)| acc | (x ^ y))
-            == 0
+/// The status page's sign-in state.
+#[derive(Debug)]
+pub struct Admin {
+    token: AdminToken,
+    sessions: Sessions,
+    /// Wrong admin tokens per client address.
+    login_ip: Limiter<IpAddr>,
+    /// Wrong admin tokens from everyone.
+    login_all: Limiter<()>,
+    /// Pairing tries per client address.
+    pair_ip: Limiter<IpAddr>,
+    /// Session cookies are `Secure` (the depot's URL is HTTPS).
+    secure: bool,
 }
 
 /// Shared state of the HTTP handlers.
@@ -96,10 +89,33 @@ fn same(a: &str, b: &str) -> bool {
 pub struct AppState {
     /// The depot.
     pub depot: Depot,
-    /// The admin token.
-    pub admin_token: Arc<String>,
+    /// Sign-in state.
+    pub admin: Arc<Admin>,
     /// The URL PCs reach the depot at (for pairing links).
     pub base_url: Arc<String>,
+    /// Which peers are reverse proxies.
+    pub proxies: Arc<Proxies>,
+}
+
+impl AppState {
+    /// State for `depot`, reached at `base_url`.
+    #[must_use]
+    pub fn new(depot: Depot, base_url: String, proxies: Proxies) -> Self {
+        let token = AdminToken::new(&depot.config().data_dir);
+        Self {
+            admin: Arc::new(Admin {
+                token,
+                sessions: Sessions::default(),
+                login_ip: Limiter::new(PAIR_TRIES, 60, 60, 3600),
+                login_all: Limiter::new(20, 600, 600, 3600),
+                pair_ip: Limiter::new(PAIR_TRIES, 60, 60, 3600),
+                secure: base_url.starts_with("https://"),
+            }),
+            depot,
+            base_url: Arc::new(base_url),
+            proxies: Arc::new(proxies),
+        }
+    }
 }
 
 /// An error reply.
@@ -177,6 +193,58 @@ impl FromRequestParts<AppState> for Subscriber {
     }
 }
 
+/// The client's address (see [`Proxies::client`]).
+#[derive(Debug, Clone, Copy)]
+pub struct ClientIp(pub IpAddr);
+
+impl FromRequestParts<AppState> for ClientIp {
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &AppState,
+    ) -> Result<Self, std::convert::Infallible> {
+        let peer = parts
+            .extensions
+            .get::<ConnectInfo<SocketAddr>>()
+            .map_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED), |c| c.0.ip());
+        Ok(Self(state.proxies.client(peer, &parts.headers)))
+    }
+}
+
+/// Serves `state` on `listener` until `shutdown` finishes.
+pub async fn serve(
+    listener: tokio::net::TcpListener,
+    state: AppState,
+    shutdown: impl std::future::Future<Output = ()> + Send + 'static,
+) -> std::io::Result<()> {
+    axum::serve(
+        listener,
+        router(state).into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown)
+    .await
+}
+
+/// A timeout for every request, and `nosniff` on every response.
+async fn every_request(req: Request, next: Next) -> Response {
+    match tokio::time::timeout(REQUEST_TIMEOUT, next.run(req)).await {
+        Ok(mut r) => {
+            r.headers_mut().insert(
+                header::X_CONTENT_TYPE_OPTIONS,
+                HeaderValue::from_static("nosniff"),
+            );
+            r
+        }
+        Err(_) => ApiFail::new(
+            StatusCode::REQUEST_TIMEOUT,
+            "timeout",
+            "the request took too long",
+        )
+        .into_response(),
+    }
+}
+
 /// The routes.
 pub fn router(state: AppState) -> Router {
     Router::new()
@@ -190,21 +258,47 @@ pub fn router(state: AppState) -> Router {
             post(match_).layer(DefaultBodyLimit::max(MAX_INVENTORY_BODY)),
         )
         .route("/v1/updates", get(updates))
-        .route("/v1/offers/{offer_id}", get(offer))
+        // Offer ids may hold `/` (SDIO): clients percent-encode the id as
+        // one segment; a raw `/` works too.
+        .route("/v1/offers/{*offer_id}", get(offer))
         .route("/v1/bundles/{sha256}", get(bundle))
         .route("/v1/status", get(status))
         .route("/v1/device", delete(unsubscribe))
         .route("/", get(index))
+        .route("/login", post(login))
+        .route("/logout", post(logout))
         .route("/pair", post(admin_pair))
+        .route("/reindex", post(admin_reindex))
+        .route("/devices/revoke", post(admin_revoke))
         .layer(DefaultBodyLimit::max(64 * 1024))
+        .layer(middleware::from_fn(every_request))
         .with_state(state)
 }
 
 async fn pair(
     State(st): State<AppState>,
+    ClientIp(ip): ClientIp,
     body: Result<Json<PairRequest>, JsonRejection>,
 ) -> ApiResult<Json<PairResponse>> {
-    Ok(Json(st.depot.pair(body?.0).await?))
+    let t = now();
+    if let Err(wait) = st.admin.pair_ip.check(&ip, t) {
+        return Err(ApiFail::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too_many",
+            format!("too many pairing tries; wait {} min", (wait + 59) / 60),
+        ));
+    }
+    st.admin.pair_ip.hit(&ip, t);
+    match st.depot.pair(body?.0).await {
+        Ok(r) => {
+            st.admin.pair_ip.clear(&ip);
+            Ok(Json(r))
+        }
+        Err(e) => {
+            tracing::warn!("pairing from {ip} failed: {e}");
+            Err(e.into())
+        }
+    }
 }
 
 async fn inventory(
@@ -306,11 +400,12 @@ fn cookie(headers: &HeaderMap, name: &str) -> Option<String> {
         .map(|(_, v)| v.trim().to_owned())
 }
 
-fn is_admin(headers: &HeaderMap, st: &AppState) -> bool {
-    cookie(headers, ADMIN_COOKIE)
-        .as_deref()
-        .or_else(|| bearer(headers))
-        .is_some_and(|t| same(t, &st.admin_token))
+/// The signed-in session the request's cookie names: (its id, it).
+fn session(headers: &HeaderMap, st: &AppState) -> Option<(String, Session)> {
+    let id = cookie(headers, SESSION_COOKIE)?;
+    let token = st.admin.token.read().ok()?;
+    let s = st.admin.sessions.get(&id, &token, now())?;
+    Some((id, s))
 }
 
 /// When the browser says where a request comes from, it must be this site.
@@ -338,10 +433,7 @@ fn html(status: StatusCode, body: String) -> Response {
              form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
         ),
     );
-    h.insert(
-        header::X_CONTENT_TYPE_OPTIONS,
-        HeaderValue::from_static("nosniff"),
-    );
+    h.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     h.insert(
         header::REFERRER_POLICY,
@@ -350,47 +442,165 @@ fn html(status: StatusCode, body: String) -> Response {
     r
 }
 
-#[derive(Debug, Deserialize)]
-struct IndexQuery {
-    admin: Option<String>,
+fn see_other(to: &'static str) -> Response {
+    let mut r = Redirect::to(to).into_response();
+    r.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    r
 }
 
-async fn index(
-    State(st): State<AppState>,
-    headers: HeaderMap,
-    Query(q): Query<IndexQuery>,
-) -> Response {
-    if let Some(t) = q.admin {
-        if !same(t.trim(), &st.admin_token) {
-            return html(StatusCode::UNAUTHORIZED, page::locked());
-        }
-        let mut r = Redirect::to("/").into_response();
-        let c = format!(
-            "{ADMIN_COOKIE}={}; Path=/; HttpOnly; SameSite=Strict; Max-Age=2592000",
-            st.admin_token
-        );
-        if let Ok(v) = HeaderValue::from_str(&c) {
-            r.headers_mut().insert(header::SET_COOKIE, v);
-        }
-        r.headers_mut().insert(
-            header::REFERRER_POLICY,
-            HeaderValue::from_static("no-referrer"),
-        );
-        return r;
-    }
-    if !is_admin(&headers, &st) {
-        return html(StatusCode::UNAUTHORIZED, page::locked());
-    }
+fn session_cookie(st: &AppState, value: &str, max_age: i64) -> HeaderValue {
+    let secure = if st.admin.secure { "; Secure" } else { "" };
+    HeaderValue::from_str(&format!(
+        "{SESSION_COOKIE}={value}; Path=/; HttpOnly; SameSite=Strict; Max-Age={max_age}{secure}"
+    ))
+    .unwrap_or_else(|_| HeaderValue::from_static("invalid=1"))
+}
+
+async fn index(State(st): State<AppState>, headers: HeaderMap) -> Response {
+    let Some((_, s)) = session(&headers, &st) else {
+        return html(StatusCode::OK, page::login(None));
+    };
     match st.depot.page_status().await {
-        Ok(s) => html(StatusCode::OK, page::render(&s, None)),
+        Ok(p) => html(StatusCode::OK, page::render(&p, None, &s.csrf)),
         Err(e) => ApiFail::from(e).into_response(),
     }
 }
 
-async fn admin_pair(State(st): State<AppState>, headers: HeaderMap) -> Response {
-    if !is_admin(&headers, &st) || !same_origin(&headers) {
-        return html(StatusCode::UNAUTHORIZED, page::locked());
+#[derive(Debug, Deserialize)]
+struct LoginForm {
+    token: String,
+}
+
+async fn login(
+    State(st): State<AppState>,
+    ClientIp(ip): ClientIp,
+    headers: HeaderMap,
+    form: Result<Form<LoginForm>, FormRejection>,
+) -> Response {
+    if !same_origin(&headers) {
+        return html(
+            StatusCode::FORBIDDEN,
+            page::login(Some("Sign in from this page.")),
+        );
     }
+    let t = now();
+    if let Err(wait) = st
+        .admin
+        .login_ip
+        .check(&ip, t)
+        .and(st.admin.login_all.check(&(), t))
+    {
+        let m = format!(
+            "Too many wrong tokens. Try again in {} min.",
+            (wait + 59) / 60
+        );
+        return html(StatusCode::TOO_MANY_REQUESTS, page::login(Some(&m)));
+    }
+    let Ok(Form(form)) = form else {
+        return html(
+            StatusCode::BAD_REQUEST,
+            page::login(Some("Enter the admin token.")),
+        );
+    };
+    let current = match st.admin.token.read() {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::error!("admin token: {e}");
+            return html(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                page::login(Some("The depot cannot read its admin token; see its log.")),
+            );
+        }
+    };
+    if !same(&form.token.trim().to_ascii_lowercase(), &current) {
+        st.admin.login_ip.hit(&ip, t);
+        st.admin.login_all.hit(&(), t);
+        tracing::warn!("wrong admin token from {ip}");
+        return html(
+            StatusCode::UNAUTHORIZED,
+            page::login(Some("That is not this depot's admin token.")),
+        );
+    }
+    st.admin.login_ip.clear(&ip);
+    let (id, _) = st.admin.sessions.create(&current, t);
+    tracing::info!("signed in from {ip}");
+    let mut r = see_other("/");
+    r.headers_mut().insert(
+        header::SET_COOKIE,
+        session_cookie(&st, &id, crate::guard::SESSION_SECS),
+    );
+    r
+}
+
+#[derive(Debug, Deserialize)]
+struct CsrfForm {
+    csrf: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct ReindexForm {
+    csrf: String,
+    upstream: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct RevokeForm {
+    csrf: String,
+    id: String,
+}
+
+/// A signed-in, same-site form post with the session's CSRF token.
+fn authorize(
+    st: &AppState,
+    headers: &HeaderMap,
+    csrf: &str,
+) -> Result<(String, Session), Response> {
+    let forbidden = || html(StatusCode::FORBIDDEN, page::login(Some("Sign in again.")));
+    if !same_origin(headers) {
+        return Err(forbidden());
+    }
+    let (id, s) = session(headers, st).ok_or_else(forbidden)?;
+    if !same(csrf, &s.csrf) {
+        return Err(forbidden());
+    }
+    Ok((id, s))
+}
+
+fn bad_form() -> Response {
+    html(
+        StatusCode::BAD_REQUEST,
+        page::login(Some("That form was incomplete.")),
+    )
+}
+
+async fn logout(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    form: Result<Form<CsrfForm>, FormRejection>,
+) -> Response {
+    let Ok(Form(f)) = form else { return bad_form() };
+    let (id, _) = match authorize(&st, &headers, &f.csrf) {
+        Ok(x) => x,
+        Err(r) => return r,
+    };
+    st.admin.sessions.remove(&id);
+    let mut r = see_other("/");
+    r.headers_mut()
+        .insert(header::SET_COOKIE, session_cookie(&st, "", 0));
+    r
+}
+
+async fn admin_pair(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    form: Result<Form<CsrfForm>, FormRejection>,
+) -> Response {
+    let Ok(Form(f)) = form else { return bad_form() };
+    let (_, s) = match authorize(&st, &headers, &f.csrf) {
+        Ok(x) => x,
+        Err(r) => return r,
+    };
     let shown = match st.depot.create_pair_code().await {
         Ok(code) => ShownCode {
             link: page::pair_link(&st.base_url, &code.code),
@@ -399,7 +609,37 @@ async fn admin_pair(State(st): State<AppState>, headers: HeaderMap) -> Response 
         Err(e) => return ApiFail::from(e).into_response(),
     };
     match st.depot.page_status().await {
-        Ok(s) => html(StatusCode::OK, page::render(&s, Some(&shown))),
+        Ok(p) => html(StatusCode::OK, page::render(&p, Some(&shown), &s.csrf)),
+        Err(e) => ApiFail::from(e).into_response(),
+    }
+}
+
+async fn admin_reindex(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    form: Result<Form<ReindexForm>, FormRejection>,
+) -> Response {
+    let Ok(Form(f)) = form else { return bad_form() };
+    if let Err(r) = authorize(&st, &headers, &f.csrf) {
+        return r;
+    }
+    match parse_upstream(&f.upstream) {
+        Some(k) if st.depot.reindex_now(k) => see_other("/"),
+        _ => bad_form(),
+    }
+}
+
+async fn admin_revoke(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    form: Result<Form<RevokeForm>, FormRejection>,
+) -> Response {
+    let Ok(Form(f)) = form else { return bad_form() };
+    if let Err(r) = authorize(&st, &headers, &f.csrf) {
+        return r;
+    }
+    match st.depot.remove_subscriber(&f.id).await {
+        Ok(_) => see_other("/"),
         Err(e) => ApiFail::from(e).into_response(),
     }
 }
@@ -415,35 +655,64 @@ mod tests {
     struct Server {
         base: String,
         admin: String,
+        depot: Depot,
         _dir: tempfile::TempDir,
         fake: FakeUpstream,
     }
 
     async fn server() -> Server {
-        let fake = FakeUpstream::new();
+        server_with(FakeUpstream::new()).await
+    }
+
+    async fn server_with(fake: FakeUpstream) -> Server {
         let (depot, dir) = test_depot(fake.clone()).await;
         depot.refresh_upstream(UpstreamKind::Sdio).await.unwrap();
         depot.start();
-        let (admin, created) = load_or_create_admin_token(&depot.config().data_dir).unwrap();
+        let (admin, created) = AdminToken::new(&depot.config().data_dir)
+            .load_or_create()
+            .unwrap();
         assert!(created);
-        assert_eq!(
-            load_or_create_admin_token(&depot.config().data_dir).unwrap(),
-            (admin.clone(), false)
-        );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
-        let state = AppState {
-            depot,
-            admin_token: Arc::new(admin.clone()),
-            base_url: Arc::new(base.clone()),
-        };
-        tokio::spawn(async move { axum::serve(listener, router(state)).await });
+        let state = AppState::new(depot.clone(), base.clone(), Proxies::default());
+        tokio::spawn(serve(listener, state, std::future::pending()));
         Server {
             base,
             admin,
+            depot,
             _dir: dir,
             fake,
         }
+    }
+
+    /// Signs in: returns the session cookie (`name=value`) and the page's
+    /// CSRF token.
+    fn sign_in(a: &ureq::Agent, base: &str, token: &str) -> (String, String) {
+        let r = a
+            .post(format!("{base}/login"))
+            .send_form([("token", token)])
+            .unwrap();
+        assert_eq!(r.status(), 303);
+        let set = r.headers()["set-cookie"].to_str().unwrap().to_owned();
+        assert!(set.contains("HttpOnly") && set.contains("SameSite=Strict"));
+        assert!(!set.contains("Secure"), "http:// depot");
+        let c = set.split(';').next().unwrap().to_owned();
+        let mut r = a
+            .get(format!("{base}/"))
+            .header("Cookie", &c)
+            .call()
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        let page = r.body_mut().read_to_string().unwrap();
+        let csrf = page
+            .split("name=csrf value=\"")
+            .nth(1)
+            .unwrap()
+            .split('"')
+            .next()
+            .unwrap()
+            .to_owned();
+        (c, csrf)
     }
 
     fn agent() -> ureq::Agent {
@@ -463,28 +732,47 @@ mod tests {
     async fn end_to_end_pair_inventory_updates_download() {
         let s = server().await;
         let (base, admin) = (s.base.clone(), s.admin.clone());
-        // The admin makes a pairing code through the page.
+        // The admin signs in and makes a pairing code on the page.
         let page = blocking({
             let (base, admin) = (base.clone(), admin.clone());
             move || {
                 let a = agent();
-                let r = a.get(format!("{base}/?admin={admin}")).call().unwrap();
-                assert_eq!(r.status(), 303);
-                let cookie = r.headers()["set-cookie"].to_str().unwrap().to_owned();
-                assert!(cookie.contains("HttpOnly") && cookie.contains("SameSite=Strict"));
-                let c = cookie.split(';').next().unwrap().to_owned();
-                // Cross-site POSTs are refused.
+                // Signed out: the sign-in page; a token in the URL does nothing.
+                let mut r = a.get(format!("{base}/?admin={admin}")).call().unwrap();
+                assert_eq!(r.status(), 200);
+                assert!(r.headers().get("set-cookie").is_none());
+                assert_eq!(r.headers()["x-frame-options"], "DENY");
+                assert!(
+                    r.body_mut()
+                        .read_to_string()
+                        .unwrap()
+                        .contains("action=/login")
+                );
+                // A wrong token.
+                let r = a
+                    .post(format!("{base}/login"))
+                    .send_form([("token", "0".repeat(64).as_str())])
+                    .unwrap();
+                assert_eq!(r.status(), 401);
+                let (c, csrf) = sign_in(&a, &base, &admin);
+                // Cross-site posts and posts without the CSRF token are refused.
                 let r = a
                     .post(format!("{base}/pair"))
                     .header("Cookie", &c)
                     .header("Origin", "http://evil.example")
-                    .send_empty()
+                    .send_form([("csrf", csrf.as_str())])
                     .unwrap();
-                assert_eq!(r.status(), 401);
+                assert_eq!(r.status(), 403);
+                let r = a
+                    .post(format!("{base}/pair"))
+                    .header("Cookie", &c)
+                    .send_form([("csrf", "nope")])
+                    .unwrap();
+                assert_eq!(r.status(), 403);
                 let mut r = a
                     .post(format!("{base}/pair"))
                     .header("Cookie", &c)
-                    .send_empty()
+                    .send_form([("csrf", csrf.as_str())])
                     .unwrap();
                 assert_eq!(r.status(), 200);
                 r.body_mut().read_to_string().unwrap()
@@ -570,7 +858,8 @@ mod tests {
         .await;
         fetched.wait_fetches(1).await;
 
-        // Auth: no token, a wrong token, the admin token: all refused.
+        // Auth: no token, a wrong token, the admin token: all refused (also
+        // for bundles: nothing is served anonymously).
         let base3 = base.clone();
         blocking(move || {
             let a = agent();
@@ -584,19 +873,18 @@ mod tests {
                 let e: ApiError = r.body_mut().read_json().unwrap();
                 assert_eq!(e.code, "bad_token");
             }
-            // The page without the admin cookie is locked; a PC token does not open it.
-            let r = a
+            // A PC token does not open the page.
+            let mut r = a
                 .get(format!("{base3}/"))
                 .header("Authorization", format!("Bearer {token}"))
                 .call()
                 .unwrap();
-            assert_eq!(r.status(), 401);
-            let r = a
-                .get(format!("{base3}/"))
-                .header("Cookie", format!("{ADMIN_COOKIE}={admin}"))
-                .call()
-                .unwrap();
-            assert_eq!(r.status(), 200);
+            assert!(
+                r.body_mut()
+                    .read_to_string()
+                    .unwrap()
+                    .contains("action=/login")
+            );
             // Bad JSON is a 400 with an ApiError.
             let mut r = a
                 .post(format!("{base3}/v1/inventory"))
@@ -626,24 +914,141 @@ mod tests {
         .await;
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sessions_end_on_sign_out_and_rotation() {
+        let s = server().await;
+        let (base, admin, dir) = (
+            s.base.clone(),
+            s.admin.clone(),
+            s.depot.config().data_dir.clone(),
+        );
+        blocking(move || {
+            let a = agent();
+            let (c, csrf) = sign_in(&a, &base, &admin);
+            let r = a
+                .post(format!("{base}/logout"))
+                .header("Cookie", &c)
+                .send_form([("csrf", csrf.as_str())])
+                .unwrap();
+            assert_eq!(r.status(), 303);
+            let mut r = a
+                .get(format!("{base}/"))
+                .header("Cookie", &c)
+                .call()
+                .unwrap();
+            assert!(
+                r.body_mut()
+                    .read_to_string()
+                    .unwrap()
+                    .contains("action=/login")
+            );
+            let (c, csrf) = sign_in(&a, &base, &admin);
+            let new = AdminToken::new(&dir).rotate().unwrap();
+            let r = a
+                .post(format!("{base}/pair"))
+                .header("Cookie", &c)
+                .send_form([("csrf", csrf.as_str())])
+                .unwrap();
+            assert_eq!(r.status(), 403);
+            sign_in(&a, &base, &new);
+        })
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn guessing_locks_out() {
+        let s = server().await;
+        let base = s.base.clone();
+        blocking(move || {
+            let a = agent();
+            for i in 0..=PAIR_TRIES {
+                let r = a
+                    .post(format!("{base}/v1/pair"))
+                    .send_json(PairRequest {
+                        code: "WRONGWRO".into(),
+                        device_name: "x".into(),
+                        client_version: "1".into(),
+                    })
+                    .unwrap();
+                let want = if i < PAIR_TRIES { 401 } else { 429 };
+                assert_eq!(r.status(), want, "try {i}");
+            }
+            for i in 0..=PAIR_TRIES {
+                let r = a
+                    .post(format!("{base}/login"))
+                    .send_form([("token", "0".repeat(64).as_str())])
+                    .unwrap();
+                let want = if i < PAIR_TRIES { 401 } else { 429 };
+                assert_eq!(r.status(), want, "login {i}");
+            }
+        })
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn offer_ids_with_slashes() {
+        let fake = FakeUpstream::new();
+        let mut o = crate::testing::fixture_offer(2, "2026-01-01");
+        o.offer_id = "sdio:DP_WLAN_26123/x64/wifi.inf".into();
+        fake.set_offers(vec![o]);
+        let s = server_with(fake).await;
+        let code = s.depot.create_pair_code().await.unwrap().code;
+        let base = s.base.clone();
+        blocking(move || {
+            let a = agent();
+            let mut r = a
+                .post(format!("{base}/v1/pair"))
+                .send_json(PairRequest {
+                    code,
+                    device_name: "pc".into(),
+                    client_version: "1".into(),
+                })
+                .unwrap();
+            let auth = format!(
+                "Bearer {}",
+                r.body_mut().read_json::<PairResponse>().unwrap().token
+            );
+            let r = a
+                .post(format!("{base}/v1/inventory"))
+                .header("Authorization", &auth)
+                .send_json(inventory())
+                .unwrap();
+            assert_eq!(r.status(), 200);
+            for path in [
+                "sdio%3ADP_WLAN_26123%2Fx64%2Fwifi.inf",
+                "sdio:DP_WLAN_26123/x64/wifi.inf",
+            ] {
+                let mut r = a
+                    .get(format!("{base}/v1/offers/{path}"))
+                    .header("Authorization", &auth)
+                    .call()
+                    .unwrap();
+                assert_eq!(r.status(), 200, "{path}");
+                let o: Offer = r.body_mut().read_json().unwrap();
+                assert_eq!(o.offer_id, "sdio:DP_WLAN_26123/x64/wifi.inf");
+            }
+        })
+        .await;
+    }
+
     #[test]
     fn cookies_and_origins() {
         let mut h = HeaderMap::new();
         h.insert(
             header::COOKIE,
-            HeaderValue::from_static("a=1; detent_depot_admin=xyz"),
+            HeaderValue::from_static("a=1; detent_depot_session=xyz"),
         );
-        assert_eq!(cookie(&h, ADMIN_COOKIE).as_deref(), Some("xyz"));
-        h.insert(header::HOST, HeaderValue::from_static("100.64.0.1:8740"));
+        assert_eq!(cookie(&h, SESSION_COOKIE).as_deref(), Some("xyz"));
+        h.insert(header::HOST, HeaderValue::from_static("depot.example"));
         assert!(same_origin(&h));
         h.insert(
             header::ORIGIN,
-            HeaderValue::from_static("http://100.64.0.1:8740"),
+            HeaderValue::from_static("https://depot.example"),
         );
         assert!(same_origin(&h));
         h.insert(
             header::ORIGIN,
-            HeaderValue::from_static("http://100.64.0.1:8740.evil"),
+            HeaderValue::from_static("https://depot.example.evil"),
         );
         assert!(!same_origin(&h));
         assert!(same("abc", "abc") && !same("abc", "abd") && !same("abc", "ab"));
