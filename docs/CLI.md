@@ -20,8 +20,9 @@ number of drivers, e.g. `--fake=300`).
 **Drivers change only when a person confirms.** `install` and `undo` are
 requests to Detent's elevated helper, which shows its own window listing the
 exact drivers. A script or agent can't click that window (it belongs to an
-elevated process; Windows blocks input from unelevated ones). Every other
-command is read-only.
+elevated process; Windows blocks input from unelevated ones). The helper,
+`detent-helper.exe`, must sit next to `detent.exe`; it starts on first use
+(one UAC prompt per session). Every other command is read-only.
 
 ## Commands
 
@@ -61,7 +62,9 @@ to stdout (`Done. 4 installed, 1 failed.`, `Restart to finish.`).
 
 Rolls back every device changed by history entry `<entry>`, newest first
 (default: the most recent entry with anything left to undo). A rollback is
-itself an entry, so `undo` again undoes the undo.
+itself an entry, so `undo` again undoes the undo. The helper confirms each
+device in its own window, so undoing a batch of three asks three times;
+cancelling one stops the rest.
 
 ### `detent history`
 
@@ -78,7 +81,7 @@ from Windows and whether a restore point exists.
 | 3 | `partial_failure` | The batch ran but at least one driver failed, or an undo step failed |
 | 4 | `declined` | Nothing was installed because the batch never started (Cancel in Detent's window, UAC refused, the helper refused to start it), or everything was cancelled |
 | 5 | `not_found` | Unknown update id, history entry, or nothing to undo |
-| 6 | `unavailable` | Not possible here (not Windows, helper not reachable from this build) |
+| 6 | `unavailable` | Not possible here (not Windows, `detent-helper.exe` missing or failed to start) |
 
 These numbers are part of the contract and won't change.
 
@@ -260,6 +263,11 @@ To try it without touching drivers, add `"--fake"` to the arguments.
 - `get_device` only knows an update after `list_updates` ran in the same MCP
   session.
 - The fake backend's devices don't change after an install (its history does).
+- `undo` asks once per device (see above).
+- Driver packs (`detent-sdio`) aren't offered by the CLI yet: Windows Update
+  only.
+- MCP `install_updates` reports the result when the batch ends; it sends no
+  progress notifications yet.
 
 ## For contributors
 
@@ -269,3 +277,10 @@ To try it without touching drivers, add `"--fake"` to the arguments.
   `UPDATE_GOLDEN=1 cargo test -p detent-cli --test golden`, then review the
   diff of `schema/` and `tests/golden/`. Removing, renaming or retyping a
   field needs `SCHEMA_VERSION` bumped.
+- Hidden testing aid: `--fake --test-helper` sends installs, rollbacks and
+  history to the helper's `--fake --test-unelevated` mode (no UAC, fake
+  installs, journal in `%TEMP%\detent-helper-fake`), so the whole path
+  through the pipe and the confirmation window runs on a real PC without
+  admin. [`scripts/win-tests/cli-helper.ps1`](../scripts/win-tests/cli-helper.ps1)
+  drives it, clicking the window through UI Automation (possible only
+  because the test helper is unelevated).
