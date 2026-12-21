@@ -205,6 +205,8 @@ pub struct Offer {
     pub release: Release,
     feed: Vec<u8>,
     signature: String,
+    /// The signed timestamp of `feed`, verified by [`Updater::check`].
+    timestamp: u64,
 }
 
 impl Offer {
@@ -306,6 +308,7 @@ impl Updater {
                     release,
                     feed: feed_bytes,
                     signature: sig,
+                    timestamp: facts.timestamp,
                 }),
             },
         )
@@ -347,8 +350,10 @@ impl Updater {
         drop(out);
 
         // Same checks the helper repeats elevated, so a bad package is
-        // caught before the UAC prompt.
-        let min_ts = State::load(&self.cfg.state_path()).newest_feed;
+        // caught before the UAC prompt. The feed is the one `check` verified
+        // against the newest feed seen then; a newer feed recorded since (a
+        // background check) must not make this one look like a replay.
+        let min_ts = offer.timestamp;
         let scratch = dir.join("pe");
         let verified = apply::verify_bundle_with_keys(
             &package,
