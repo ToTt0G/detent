@@ -1711,8 +1711,10 @@ version = "0.1.0"
 dependencies = [
  "detent-catalog",
  "detent-core",
+ "detent-depot-proto",
  "detent-ipc",
  "detent-sdio",
+ "detent-sources",
  "detent-update",
  "detent-winres",
  "detent-wu",
