@@ -147,8 +147,10 @@ changes **and** the new bundles are ready.
   `CandidateSource::Depot { offer_id, bundle_sha256, hardware_id, upstream }`
   (`bundle_sha256` is empty while the offer is pending; the download waits
   for it).
-  - **Scan:** `POST /v1/match` with the inventory returns offers, so the PC
-    gets the depot's answer even when it has no plan yet.
+  - **Scan:** `POST /v1/inventory` leaves the inventory with the depot (a
+    new or changed one starts its lookups), then `POST /v1/match` returns
+    offers from what the depot knows now. What the lookups find joins the
+    next scan, so the first scan after pairing can miss some drivers.
   - **Download:** fetches the bundle, then checks its SHA-256.
   - **Verify:** uses the same package checks as driver packs.
 - **Which sources the PC uses** once a depot is paired:

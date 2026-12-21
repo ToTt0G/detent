@@ -205,7 +205,8 @@ fn offers_map_to_candidates_and_the_rest_is_dropped() {
         }
     ));
     assert_eq!(found[1].size_bytes, 0);
-    // The inventory went out with the device.
+    // The inventory was left with the depot, then matched.
+    assert_eq!(m.state().inventories.len(), 1);
     assert!(m.state().requests.contains(&"POST /v1/match".into()));
 }
 

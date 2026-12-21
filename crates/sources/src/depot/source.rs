@@ -1,8 +1,9 @@
 //! [`DepotSource`]: drivers from the person's depot, as a core `Source`.
 //!
-//! - **Scan:** builds the inventory ([`super::inventory`]) and asks
-//!   `POST /v1/match`, so the PC gets the depot's answer even before the
-//!   depot has a plan for it. Each offer becomes a candidate
+//! - **Scan:** builds the inventory ([`super::inventory`]), leaves it with
+//!   the depot (`POST /v1/inventory`: a new or changed one starts the
+//!   depot's lookups for this PC, whose finds join a later scan) and asks
+//!   `POST /v1/match`. Each offer becomes a candidate
 //!   ([`candidate_for`]): titles and providers as `UntrustedText`, offers
 //!   for devices or ids this PC doesn't have are dropped, `Pending` offers
 //!   are candidates whose download waits for the depot, `Unavailable` ones
@@ -413,6 +414,10 @@ impl DepotSource {
     pub fn scan_blocking(&self, devices: &[Device]) -> Result<Vec<Candidate>, Failure> {
         let facts = detent_wu::system::system_facts_blocking();
         let inv = inventory::build(devices, &self.target, &facts);
+        // Only starts lookups; the answer below doesn't depend on it.
+        if let Err(e) = self.client.post_inventory(&inv) {
+            eprintln!("detent: the driver server did not take this PC's inventory: {e}");
+        }
         let answer = self
             .client
             .match_inventory(&inv)
