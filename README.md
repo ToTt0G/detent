@@ -31,8 +31,9 @@ changes nothing until you click. Every change is written to a journal so it
 can be rolled back. No ads, no paid tier, no telemetry.
 
 > **Status: pre-release.** Detent already scans real PCs, and its first real
-> installs are being tested now. There is no public download yet, and builds
-> are not code-signed yet. See [Status](#status) for exactly what works.
+> installs are being tested now. [Download the 0.1.0 preview](https://github.com/ToTt0G/detent/releases/latest)
+> (`Detent-win.msi`). It is not code-signed yet, so Windows SmartScreen asks
+> first: **More info → Run anyway**. See [Status](#status) for exactly what works.
 
 ## Why Detent
 
