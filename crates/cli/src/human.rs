@@ -11,11 +11,18 @@ use crate::views::{
     UndoData, UpdatesData,
 };
 
-/// Removes control characters (escape sequences, newlines) from third-party
-/// text so it can't move the cursor or fake lines in a terminal.
+/// Removes control characters (escape sequences, newlines) and Unicode
+/// bidirectional controls from third-party text, so it can't move the
+/// cursor, fake lines, or reorder what a terminal shows (a device name with
+/// U+202E could make `Malware` read as something else).
 #[must_use]
 pub fn clean(s: &str) -> String {
-    s.chars().filter(|c| !c.is_control()).collect()
+    s.chars()
+        .filter(|c| {
+            !c.is_control()
+                && !matches!(c, '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+        })
+        .collect()
 }
 
 /// `N MB`, `N.N GB`, `<1 MB` (decimal, like the app); `–` when unknown (0:
@@ -466,6 +473,14 @@ pub fn undone(d: &UndoData) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clean_strips_controls_and_bidi_overrides() {
+        assert_eq!(clean("a\x1b[2Jb\nc"), "a[2Jbc");
+        assert_eq!(clean("evil\u{202E}gnp.exe"), "evilgnp.exe");
+        assert_eq!(clean("x\u{2066}y\u{2069}\u{200F}"), "xy");
+        assert_eq!(clean("Café – ™"), "Café – ™");
+    }
 
     #[test]
     fn sizes_match_the_app() {
