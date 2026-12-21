@@ -22,6 +22,12 @@ if ((New-Object Security.Principal.WindowsPrincipal $id).IsInRole([Security.Prin
     Write-Host 'FAIL run this from a NON-elevated PowerShell (the checks must not run as admin)'
     exit 100
 }
+# Other Detent tests (cli-helper.ps1) start and stop helpers on the same test
+# pipe; running both at once makes both meaningless.
+if (Get-Process detent -ErrorAction SilentlyContinue) {
+    Write-Host 'FAIL detent.exe is running (another Detent test?); run the tests one after the other'
+    exit 101
+}
 
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, System.Drawing, System.Windows.Forms
 $UIA = [System.Windows.Automation.AutomationElement]
@@ -55,12 +61,12 @@ function Start-Probe([string]$cmd, [string]$out) {
 function Find-Dialog([int]$seconds = 60) {
     $deadline = (Get-Date).AddSeconds($seconds)
     $cond = New-Object System.Windows.Automation.PropertyCondition($UIA::NameProperty, 'Detent')
-    while ((Get-Date) -lt $deadline) {
+    do {
         foreach ($w in $UIA::RootElement.FindAll($Tree::Children, $cond)) {
             if ($w.Current.ClassName -eq '#32770') { return $w }
         }
         Start-Sleep -Milliseconds 250
-    }
+    } while ((Get-Date) -lt $deadline)
     return $null
 }
 
@@ -78,17 +84,30 @@ function Save-Shot($w, [string]$file) {
     $g.Dispose(); $bmp.Dispose()
 }
 
-# TaskDialog buttons carry their id as AutomationId: 2 = Cancel (any UI
-# language), 100 = the helper's accept button (Install / Add / Roll back).
-function Click($w, [string]$name) {
-    $aid = if ($name -eq 'Cancel') { '2' } else { '100' }
+# TaskDialog buttons are DirectUI elements without a control-id AutomationId,
+# so they are found by name: "Cancel" (this assumes an English Windows UI)
+# and the helper's accept label (Install / Add / Roll back).
+function Find-Button($w, [string]$name) {
     $c = New-Object System.Windows.Automation.AndCondition(
         (New-Object System.Windows.Automation.PropertyCondition($UIA::ControlTypeProperty, [System.Windows.Automation.ControlType]::Button)),
-        (New-Object System.Windows.Automation.PropertyCondition($UIA::AutomationIdProperty, $aid)))
-    $b = $w.FindFirst($Tree::Descendants, $c)
-    if (-not $b) { return $false }
+        (New-Object System.Windows.Automation.PropertyCondition($UIA::NameProperty, $name)))
+    $w.FindFirst($Tree::Descendants, $c)
+}
+
+function Click($w, [string]$name) {
+    $b = Find-Button $w $name
+    if (-not $b) {
+        # Close the window (that is Cancel) so later steps don't find it.
+        try { $w.GetCurrentPattern([System.Windows.Automation.WindowPattern]::Pattern).Close() } catch {}
+        return $false
+    }
     $b.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
     return $true
+}
+
+function Wait-DialogGone([int]$seconds = 15) {
+    $deadline = (Get-Date).AddSeconds($seconds)
+    while ((Get-Date) -lt $deadline -and (Find-Dialog 0)) { Start-Sleep -Milliseconds 250 }
 }
 
 function Wait-Probe($p, [int]$seconds) {
@@ -114,7 +133,8 @@ Result 'probe starts the test helper' ("$o" -match '^OK running') "$o"
 $o = & "$Dir\pipe_probe.exe" status
 Result 'status is Idle' ("$o" -match '^OK Idle') "$o"
 
-$p = Start-Helper @('--fake', '--test-unelevated') -Wait
+# A short idle timeout, so a helper that is wrongly allowed to start ends soon.
+$p = Start-Helper @('--fake', '--test-unelevated', '--idle-timeout', '5') -Wait
 Result 'a second helper for the same session is refused (exit 5)' ($p.ExitCode -eq 5) "exit $($p.ExitCode)"
 
 # --- framing / handshake ----------------------------------------------------
@@ -137,10 +157,13 @@ if ($w) {
     $text = Dialog-Text $w
     Result 'window lists the drivers and who asked' ($text -match 'Install \d+ drivers\?' -and $text -match 'command line') $text
     Save-Shot $w 'dialog-install.png'
+    $cancel = Find-Button $w 'Cancel'
+    Result 'Cancel is the default (has keyboard focus)' ($cancel -and $cancel.Current.HasKeyboardFocus) ''
     Result 'Cancel pressed' (Click $w 'Cancel')
 }
 $done = Wait-Probe $probe 60
 $out = Get-Content "$Dir\probe-decline.txt" -Raw
+Wait-DialogGone
 Result 'declined: nothing installed, user told why' ($done -and $out -match 'chose Cancel' -and $out -match 'FINISHED done=0') $out
 
 # --- accept, full fake batch ------------------------------------------------
@@ -149,6 +172,7 @@ $w = Find-Dialog 60
 if ($w) { Result 'Install pressed' (Click $w 'Install') } else { Result 'confirmation window appears (2nd)' $false }
 $done = Wait-Probe $probe 240
 $out = Get-Content "$Dir\probe-install.txt" -Raw
+Wait-DialogGone
 Result 'batch runs to the end through the pipe' ($done -and $out -match 'FINISHED done=(\d+) failed=0') $out
 Result 'restore point reported' ($out -match 'EVENT restore-point') ''
 $journal = "$env:TEMP\detent-helper-fake\journal.json"
