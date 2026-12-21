@@ -18,6 +18,7 @@ use crate::{
 
 // One `mod` line per upstream (cargo fmt keeps them sorted):
 pub mod amd;
+pub mod asus;
 pub mod catalog;
 pub mod dell;
 pub mod hp;
@@ -27,6 +28,8 @@ pub mod nvidia;
 pub mod sdio;
 // What the Dell, HP and Lenovo upstreams share.
 pub(crate) mod oem;
+// Indexing packages by the INFs inside them (ASUS motherboards).
+pub(crate) mod content;
 
 /// A day, the default refresh schedule.
 pub const DAILY: Duration = Duration::from_secs(24 * 3600);
@@ -161,5 +164,6 @@ pub fn upstreams(cfg: &Config) -> Vec<Upstream> {
     out.push(Upstream::new(cfg, dell::DellUpstream::new(), DAILY));
     out.push(Upstream::new(cfg, hp::HpUpstream::new(), DAILY));
     out.push(Upstream::new(cfg, lenovo::LenovoUpstream::new(), DAILY));
+    out.push(Upstream::new(cfg, asus::AsusUpstream::new(), DAILY));
     out
 }
