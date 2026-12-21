@@ -4,13 +4,15 @@
 //! and the catalog serve the very same packages, NVIDIA's driver is
 //! usually in the catalog too, and driver packs repackage vendor drivers.
 //! Windows trusts its own channel most, so for the same device and the same
-//! driver we keep **Windows Update over the catalog over NVIDIA over driver
-//! packs**, and drop the others before policy sees them.
+//! driver we keep **Windows Update over the person's depot over the catalog
+//! over NVIDIA over driver packs**, and drop the others before policy sees
+//! them. The depot comes second because it already did this work (sliced,
+//! smaller downloads) and its packages are checked like any other.
 //!
 //! Callers (app, cli) run [`prefer_trusted`] on the merged scan results,
 //! before `policy::evaluate_all`.
 
-use detent_core::{Candidate, CandidateId, device::SourceKind};
+use detent_core::{Candidate, CandidateId, CandidateSource, device::SourceKind};
 
 use crate::nvidia::version::NvVersion;
 
@@ -18,9 +20,19 @@ use crate::nvidia::version::NvVersion;
 fn preference(k: SourceKind) -> u8 {
     match k {
         SourceKind::WindowsUpdate => 0,
-        SourceKind::Catalog => 1,
-        SourceKind::Nvidia => 2,
-        SourceKind::Pack => 3,
+        SourceKind::Depot => 1,
+        SourceKind::Catalog => 2,
+        SourceKind::Nvidia => 3,
+        SourceKind::Pack => 4,
+    }
+}
+
+/// From NVIDIA's lookup, or a depot offer the depot took from NVIDIA.
+fn is_nvidia(c: &Candidate) -> bool {
+    match &c.source {
+        CandidateSource::Nvidia { .. } => true,
+        CandidateSource::Depot { upstream, .. } => upstream == "nvidia",
+        _ => false,
     }
 }
 
@@ -33,8 +45,7 @@ fn same_driver(a: &Candidate, b: &Candidate) -> bool {
         (Some(x), Some(y)) if x == y => return true,
         (Some(x), Some(y)) => {
             // NVIDIA versions derived from display versions: compare those.
-            let nvidia =
-                a.source.kind() == SourceKind::Nvidia || b.source.kind() == SourceKind::Nvidia;
+            let nvidia = is_nvidia(a) || is_nvidia(b);
             return nvidia
                 && NvVersion::from_windows(x).is_some()
                 && NvVersion::from_windows(x) == NvVersion::from_windows(y);
@@ -76,8 +87,7 @@ pub fn prefer_trusted(candidates: Vec<Candidate>) -> (Vec<Candidate>, Vec<Candid
 #[cfg(test)]
 mod tests {
     use detent_core::{
-        CandidateSource, DeviceInstanceId, HardwareId, SignerClass, UntrustedText, UpdateId,
-        version::DriverDate,
+        DeviceInstanceId, HardwareId, SignerClass, UntrustedText, UpdateId, version::DriverDate,
     };
 
     use super::*;
@@ -185,6 +195,41 @@ mod tests {
         assert_eq!(kept.len(), 1);
         assert_eq!(kept[0].source.kind(), SourceKind::WindowsUpdate);
         assert_eq!(dropped.len(), 3);
+    }
+
+    fn depot(upstream: &str) -> CandidateSource {
+        CandidateSource::Depot {
+            offer_id: detent_core::ids::DepotOfferId::new("x:1").unwrap(),
+            bundle_sha256: None,
+            hardware_id: HardwareId::new(r"PCI\VEN_10DE&DEV_1C03").unwrap(),
+            upstream: upstream.into(),
+        }
+    }
+
+    #[test]
+    fn depot_ranks_after_windows_update_and_before_the_rest() {
+        let (kept, dropped) = prefer_trusted(vec![
+            cand(pack(), Some("32.0.15.8278"), None),
+            cand(nv(), Some("32.0.15.8278"), None),
+            cand(cat(), Some("32.0.15.8278"), None),
+            cand(depot("catalog"), Some("32.0.15.8278"), None),
+        ]);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].source.kind(), SourceKind::Depot);
+        assert_eq!(dropped.len(), 3);
+        let (kept, _) = prefer_trusted(vec![
+            cand(depot("sdio"), Some("32.0.15.8278"), None),
+            cand(wu(), Some("32.0.15.8278"), None),
+        ]);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].source.kind(), SourceKind::WindowsUpdate);
+        // A depot NVIDIA driver is the catalog's, despite the version prefix.
+        let (kept, _) = prefer_trusted(vec![
+            cand(depot("nvidia"), Some("32.0.16.2147"), None),
+            cand(cat(), Some("33.0.16.2147"), None),
+        ]);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].source.kind(), SourceKind::Depot);
     }
 
     #[test]
