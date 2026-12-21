@@ -5,7 +5,7 @@ Status: design, 2026-12-21. The research behind it is in
 and [`research/vendor-driver-catalogs.md`](research/vendor-driver-catalogs.md).
 
 Detent works on its own. A **depot** is an optional server you run yourself,
-for example on a home server reached over Tailscale. Your PCs subscribe to it.
+for example on a home server. Your PCs subscribe to it.
 The depot:
 
 - **indexes everything** it can read, so it knows every driver version the
@@ -18,9 +18,12 @@ The depot:
   does today: Microsoft signature, INF, hardware id and policy. A depot can
   offer a driver, but it can't make a PC trust one.
 
-It's for personal use. Each person runs their own depot and fetches from the
-sources' official channels. Detent hosts no mirror, and a depot must not be
-exposed to the internet.
+It's for personal use. Each person runs their own depot for their own PCs
+and fetches from the sources' official channels. Detent hosts no mirror. A
+depot runs either on a private network or behind HTTPS on the internet,
+and either way nothing it serves is anonymous: every request needs a PC's
+device token or a status-page sign-in. It must never be run as a public
+mirror.
 
 ## Pieces
 
@@ -37,7 +40,7 @@ exposed to the internet.
    │ Feed: per-PC generation, long-poll         → GET /v1/updates     │
    │ Status page                                → GET /               │
    └──────────────────────────────────────────────────────────────────┘
-                              │  HTTP over Tailscale, bearer token
+                              │  HTTPS (or a private network), bearer token
                               ▼
    PC: Detent app/CLI (DepotSource) · helper (re-resolves, verifies)
        · `detent notify` (scheduled task → Windows toast)
@@ -50,17 +53,23 @@ Each source has an **indexer** that turns the source's catalog into
 and architecture range, version, date, provider, class, function or
 extension, and a **payload** (where its files are and how to get them).
 
-| Source | How it is indexed | Payload | Stored by default |
+| Source | How it is indexed | Payload | Stored by default (see "Your responsibility") |
 |---|---|---|---|
 | SDIO packs | The `SDIO_Update.torrent` URL, fetched conditionally once a day. Indexes (24 MB) come from the web seed and are checked against the torrent's piece hashes, then parsed with `detent_sdio` in index-only mode. | One INF folder inside a pack (`.7z`), fetched by torrent, selecting only that file | yes |
 | Microsoft Update Catalog | On demand: each subscribed hardware id is searched at most once a day | CAB | yes |
 | NVIDIA | Current lookup, plus Studio and other branches through `DriverManualLookup` | 7z SFX, `Display.Driver` only | yes (one private copy) |
 | AMD | `drivers.amd.com/.../version.json` and its per-channel details (`DEV-REV` pairs) | 7z SFX | yes |
-| Intel | `dsadata.intel.com/data/en/data.json` (ZIP) | The vendor URL, passed through | **no**: Intel's terms forbid copying to another server, so the PC downloads from Intel |
+| Intel | `dsadata.intel.com/data/en/data.json` (ZIP) | The package's driver folder; installers that cannot be sliced are listed with the reason, and the PC gets them from Intel | yes (Intel's terms don't allow copies on another server) |
 | Dell, HP, Lenovo | Per-model catalogs, chosen by the subscriber's SMBIOS manufacturer and model | Dell: 7z appended to the EXE; HP: CAB inside the EXE; Lenovo: index only in v1 (Inno Setup) | Dell and HP yes |
 
 Each source can be switched off, and each one's storage choice can be
 changed in `depot.toml`.
+
+**Your responsibility.** Some vendors' terms (Intel's, for example) don't
+allow copies of their downloads on another server; NVIDIA's allow one
+private copy. A depot is meant for your own private use. Storing is on by
+default, and whether to keep it on is your call. Set `store = false` for an
+upstream to only list its drivers; PCs then download them from the vendor.
 
 ### Subscribers and plans
 
@@ -164,12 +173,33 @@ changes **and** the new bundles are ready.
   newer, firmware is excluded, and the helper confirms in its own window.
 - **The worst case** is offering a real, signed driver that isn't the best
   one. That's the same risk as an outdated SDIO pack.
-- **Transport and tokens:** HTTP inside Tailscale, which is WireGuard and
-  encrypted. HTTPS through `tailscale serve` is optional. Each PC has its own
-  bearer token, stored hashed on the server, and `detent-depot devices revoke`
-  removes it.
-- **Binding:** by default the depot binds to the Tailscale address only. It
-  refuses `0.0.0.0` unless `--allow-any-address` is given.
+- **Nothing is anonymous.** Every API request but `POST /v1/pair` needs the
+  PC's device token, bundle downloads included, so a depot is never a
+  public mirror. Each PC has its own token, stored hashed on the server;
+  `detent-depot devices revoke` or the status page removes it.
+- **Transport:** on the internet, run it behind a reverse proxy with
+  HTTPS; on a private network (a tailnet, a LAN), plain HTTP inside it is
+  fine.
+- **Pairing** takes a one-time code that expires in 10 minutes. Each client
+  address gets 5 tries a minute, then a lockout that doubles each time (up
+  to an hour); all clients together get 20 wrong codes per 10 minutes.
+- **The status page** needs a sign-in with the admin token. The session
+  cookie is `HttpOnly`, `SameSite=Strict` and, when the depot's URL is
+  HTTPS, `Secure`, and lasts 12 hours. Every form carries a CSRF token and
+  must come from the page's own origin. Sign-in has the same limits as
+  pairing. The token never appears in a URL.
+- **Limits:** request bodies are capped (8 MiB for an inventory, 64 KiB
+  otherwise), every request has 90 seconds to produce its response (bundle
+  downloads then stream for as long as they take), and each PC may hold 4
+  long-polls. Pages get a strict CSP and can't be framed, and every
+  response is `nosniff`.
+- **Client addresses** (for limits and logs) are the peer's, unless the
+  peer is a reverse proxy listed in `trusted_proxies`; then they come from
+  its header (`client_ip_header`, default `X-Forwarded-For`).
+- **Binding:** run bare, the depot binds the machine's Tailscale address,
+  else loopback, and refuses `0.0.0.0` unless `allow_any_address` is set,
+  as the container image does: in a container, the reverse proxy's network
+  or the published host address decides who can connect.
 - **Everything a source sends is untrusted:** titles, URLs, archive paths. The
   rules: `UntrustedText`, no `..` and no absolute paths when slicing, size
   limits, SHA-256 checks wherever the source publishes one, and HTTPS-only
@@ -178,38 +208,55 @@ changes **and** the new bundles are ready.
 ## Running it
 
 The depot is one program, `detent-depot`, with one data folder: `depot.toml`
-(optional settings), `depot.sqlite`, the shelf (`shelf/`), each source's
-working files (`upstreams/`) and the status page's `admin-token`. Run it on
-a machine that is on your tailnet, with the data folder on a disk with room
-for the shelf (100 GB by default).
+(settings, written with everything commented out at first start),
+`depot.sqlite`, one index file per source (`index/`), the shelf (`shelf/`),
+each source's working files (`upstreams/`) and the status page's
+`admin-token`. Put the data folder on a disk with room for the shelf
+(100 GB by default) and the indexes (SDIO's is about 250 MB).
+
+Run it one of two ways:
+
+- **Behind HTTPS** on the internet: a reverse proxy (Traefik, Caddy,
+  nginx) terminates TLS for `https://<your-domain>` and forwards to port
+  8740. The proxy must allow responses of at least 90 seconds (long-polls
+  wait up to 60) and stream large downloads without buffering them.
+- **On a private network** only (a tailnet or a LAN), over plain HTTP.
 
 ### With Docker Compose
 
 `deploy/depot/` holds a Dockerfile (Rust build, Debian slim runtime,
 non-root user, one `/data` volume) and `compose.yaml`. Compose publishes
-port 8740 on the address you give it, which should be the server's
-Tailscale address:
+port 8740 on `127.0.0.1` for a reverse proxy on the same host (or on the
+address in `DEPOT_HTTP_BIND`), and the torrent peer port on TCP and UDP:
 
 ```sh
 cd deploy/depot
 mkdir -p /var/lib/detent-depot        # any folder on a big disk
 cat > .env <<EOF
-DEPOT_BIND_IP=$(tailscale ip -4)
+DEPOT_URL=https://<your-domain>
 DEPOT_DATA=/var/lib/detent-depot
 DEPOT_UID=$(id -u)
 DEPOT_GID=$(id -g)
+# Behind a proxy that forwards the client address:
+# DEPOT_TRUSTED_PROXIES=172.16.0.0/12
+# DEPOT_CLIENT_IP_HEADER=X-Forwarded-For
 EOF
 docker compose up -d --build
-docker compose logs -f            # Ctrl-C stops following, not the depot
+docker compose logs depot | grep -A1 "Admin token"   # printed once, at first start
 ```
+
+On a private network instead, set `DEPOT_URL=http://<private address>:8740`
+and `DEPOT_HTTP_BIND=<private address>`.
 
 The first build takes a while: it compiles the server at the lowest CPU
 priority, two jobs at a time (the `CARGO_BUILD_JOBS` build argument changes
 that). Then:
 
 ```sh
-docker compose exec depot detent-depot status     # sources, PCs, shelf, and the status page's admin link
-docker compose exec depot detent-depot pair       # a pairing code and link
+docker compose exec depot detent-depot admin-token      # the status page's token
+docker compose exec depot detent-depot admin-token --rotate
+docker compose exec depot detent-depot status           # sources, PCs, shelf
+docker compose exec depot detent-depot pair             # a pairing code and link
 docker compose exec depot detent-depot devices list
 docker compose exec depot detent-depot devices revoke <id>
 docker compose exec depot detent-depot reindex sdio
@@ -219,11 +266,9 @@ To update, or to pick up sources added since the last build, run
 `git pull && docker compose up -d --build`. After editing
 `<data>/depot.toml`, run `docker compose restart`.
 
-Torrent peers use port 8741. By default it is published on the Tailscale
-address too, so the depot only makes outgoing peer connections (it still
-seeds over those). To accept incoming peers, set `DEPOT_PEER_BIND_IP=0.0.0.0`
-in `.env` and forward the port on your router. If you change `peer_port` in
-`depot.toml`, change the port mapping in `compose.yaml` to match.
+Torrent peers use port 8741, TCP and UDP (DHT uses the same port). To
+accept incoming peers, forward it on your router. If you change `peer_port`
+in `depot.toml`, change the port mapping in `compose.yaml` to match.
 
 ### Without Docker
 
@@ -235,35 +280,36 @@ cargo build --release -p detent-depot
 It binds the machine's Tailscale address (the first `100.64.0.0/10`
 address on any interface), or `127.0.0.1` without one. `bind` in
 `depot.toml` (or `--bind`) chooses another address; `0.0.0.0` and `::` are
-refused unless `allow_any_address = true`. The admin commands above work
-the same way, e.g. `detent-depot --data /var/lib/detent-depot status`. They use
-the database directly, so they work while the server runs.
+refused unless `allow_any_address = true`. `url` (or `--url`) is the address
+PCs use, for pairing links. The admin commands above work the same way,
+e.g. `detent-depot --data /var/lib/detent-depot status`. They use the
+database directly, so they work while the server runs.
 
 ### The status page
 
-`http://<server>:8740/` shows the sources (offers, last index, last
-error), the paired PCs (last seen, ready and pending drivers), the shelf
-and the torrent's rates. Its "Pair a PC" button shows a pairing code, its
+`<depot URL>/` shows the sources (offers, last index, last error, "Index
+now"), the paired PCs (last seen, ready and pending drivers, "Revoke"), the
+shelf and the torrent. Its "Pair a PC" button shows a pairing code, its
 link and a QR code.
 
-The page needs the admin token, made at first start and kept in
-`<data>/admin-token`. `detent-depot status` prints the admin link,
-`http://<server>:8740/?admin=<token>`. Opening it once stores the token as
-an `HttpOnly`, `SameSite=Strict` cookie in that browser and drops it from
-the address bar. The page is served only on the depot's own address
-(Tailscale or loopback). Treat the link like a password; to replace the
-token, delete `<data>/admin-token` and restart.
+Sign in with the admin token. The server prints it once, at its first
+start; `detent-depot admin-token` shows it again, and
+`detent-depot admin-token --rotate` replaces it and signs every browser
+out. Treat it like a password.
 
 ### Settings (`<data>/depot.toml`)
 
-Every key is optional; unknown keys are an error.
+Every key is optional; unknown keys are an error. The first start writes
+this file with every key commented out:
 
 ```toml
 name = "Home depot"
-# bind = "100.101.102.103"   # default: the Tailscale address, else 127.0.0.1
+# bind = "127.0.0.1"         # default: the Tailscale address, else 127.0.0.1
 port = 8740
-# url = "https://depot.example.ts.net"   # the address PCs use, for pairing links
-allow_any_address = false
+# url = "https://<your-domain>"   # the address PCs use, for pairing links
+allow_any_address = false    # true in a container
+# trusted_proxies = ["172.16.0.0/12"]   # reverse proxies whose header is believed
+# client_ip_header = "CF-Connecting-IP" # default X-Forwarded-For
 shelf_quota_gb = 100
 bundle_grace_days = 14
 
@@ -275,9 +321,24 @@ peer_port = 8741
 
 [upstreams.intel]            # any of sdio, catalog, nvidia, amd, intel, dell, hp, lenovo
 enabled = true
-store = false                # Intel's default: PCs see its drivers but fetch them from Intel
+store = true                 # false: PCs see its drivers but fetch them from the vendor
 # refresh_hours = 24
 ```
+
+Settings for `serve` can also come from the environment:
+`DETENT_DEPOT_BIND`, `DETENT_DEPOT_PORT`, `DETENT_DEPOT_URL`,
+`DETENT_DEPOT_ALLOW_ANY_ADDRESS`, `DETENT_DEPOT_TRUSTED_PROXIES`
+(comma-separated) and `DETENT_DEPOT_CLIENT_IP_HEADER`.
+
+### API notes
+
+- Offer ids can contain `/` and `:` (SDIO's are `sdio:<pack>/<INF path>`).
+  Clients percent-encode the id as one path segment in
+  `GET /v1/offers/{id}` (`sdio%3ADP_WLAN%2Fx64%2Fwifi.inf`); the server
+  also accepts a raw `/`.
+- Errors are `ApiError` JSON. 401 `bad_token` means re-pair; 429
+  `too_many` means wait (a pairing lockout, or more than 4 long-polls from
+  one PC).
 
 ### Torrent
 
@@ -302,8 +363,8 @@ store = false                # Intel's default: PCs see its drivers but fetch th
   SDIO packs, lower SDIO score first.
 - **What it can deliver comes first.** The best offer is chosen among
   those the depot may store. A source whose payloads it does not store
-  (Intel by default) is shown, as unavailable, only for devices nothing
-  else covers. A source can say why it cannot slice a package (an
+  (`store = false`), or a package it cannot slice, is shown, as
+  unavailable, only for devices nothing else covers. A source can say why it cannot slice a package (an
   `unsliceable` reason in its payload locator); the PC sees that reason.
 - **The bundle's INF has the last word.** Once a bundle is on the shelf,
   its INF's `DriverVer` replaces the version and date the source listed
