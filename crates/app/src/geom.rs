@@ -812,11 +812,14 @@ pub(crate) fn short_ver(v: &str) -> String {
 }
 
 /// Download size for the list: `<1 MB`, `N MB`, then `N.N GB` (MB / 1024, as
-/// the prototype does) from 1000 MB.
+/// the prototype does) from 1000 MB. Empty when the source doesn't say (0:
+/// unknown, or already downloaded): never "0 B" or "<1 MB".
 pub(crate) fn fmt_size(bytes: u64) -> String {
     #[allow(clippy::cast_precision_loss, reason = "display only")]
     let mb = bytes as f64 / 1e6;
-    if mb >= 1000.0 {
+    if bytes == 0 {
+        String::new()
+    } else if mb >= 1000.0 {
         format!("{:.1} GB", mb / 1024.0)
     } else if mb < 1.0 {
         "<1 MB".to_owned()
@@ -1325,6 +1328,7 @@ mod tests {
     #[test]
     fn sizes() {
         assert_eq!(fmt_size(500_000), "<1 MB");
+        assert_eq!(fmt_size(0), "");
         assert_eq!(fmt_size(38_000_000), "38 MB");
         assert_eq!(fmt_size(912_000_000), "912 MB");
         // GB is MB / 1024, as in the prototype.

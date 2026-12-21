@@ -3,15 +3,18 @@
 //! case-insensitive NTFS). One window, one dial (docs/design/SPEC.md).
 //!
 //! The UI is custom-drawn with GPUI primitives. State and logic live in
-//! `detent-core`; [`backend`] picks where data comes from (today, always the
-//! in-process fakes: the real Windows Update source and the elevated helper
-//! are wired in there once they land).
+//! `detent-core`; [`backend`] picks where data comes from: this PC (the
+//! default on Windows: real devices, every driver source, the elevated
+//! helper) or in-process fakes.
 //!
 //! Dev flags:
-//! - `--fake[=prototype|30|300|N]`: the fake data set (default `prototype`).
-//! - `--state <name>`: open on a still of one screen (the prototype's hash
-//!   states: idle, scanning, results, detail, installing, queue, done,
-//!   restart, error, uptodate, settings, history, appupdate, list, group, skip).
+//! - `--fake[=prototype|30|300|N]`: fake data instead of this PC (always
+//!   fakes off Windows).
+//! - `--state <name>`: open on a still of one screen, with fake data unless
+//!   `--real` is given (the prototype's hash states: idle, scanning,
+//!   results, detail, installing, queue, done, restart, error, uptodate,
+//!   settings, history, appupdate, list, group, skip).
+//! - `--real`: this PC even with `--state`.
 //! - `--reduced-motion`: behave as if Windows asked for reduced motion.
 //! - `--theme=light|dark`: use that scheme instead of following the OS.
 //! - `--size WxH`: initial window size in logical px (screenshots).
@@ -54,14 +57,16 @@ use crate::{
 /// Command-line options.
 #[derive(Debug, Clone)]
 struct Args {
-    backend: BackendKind,
+    /// Chosen with `--fake` / `--real`; otherwise the platform default
+    /// (fakes for `--state` stills).
+    backend: Option<BackendKind>,
     opts: Options,
     size: (f32, f32),
 }
 
 fn parse_args() -> Result<Args, String> {
     let mut out = Args {
-        backend: BackendKind::Fake(FakeSet::Prototype),
+        backend: None,
         opts: Options {
             state: None,
             reduced_motion: false,
@@ -72,10 +77,16 @@ fn parse_args() -> Result<Args, String> {
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
         if a == "--fake" {
-            out.backend = BackendKind::Fake(FakeSet::Prototype);
+            out.backend = Some(BackendKind::Fake(FakeSet::Prototype));
         } else if let Some(v) = a.strip_prefix("--fake=") {
             let set = FakeSet::parse(v).ok_or_else(|| format!("unknown fake data set: {v}"))?;
-            out.backend = BackendKind::Fake(set);
+            out.backend = Some(BackendKind::Fake(set));
+        } else if a == "--real" {
+            out.backend = Some(if cfg!(windows) {
+                BackendKind::Real
+            } else {
+                BackendKind::default_for_platform()
+            });
         } else if a == "--state" || a.starts_with("--state=") {
             let v = match a.strip_prefix("--state=") {
                 Some(v) => v.to_owned(),
@@ -140,6 +151,9 @@ impl Render for DetentApp {
 }
 
 fn main() {
+    // Velopack's install/update/uninstall hooks exit here; sets the
+    // AppUserModelID the Start-menu shortcut uses (taskbar grouping).
+    detent_update::startup();
     let args = match parse_args() {
         Ok(a) => a,
         Err(e) => {
@@ -152,7 +166,12 @@ fn main() {
             eprintln!("detent-app: fonts: {e}");
         }
         let bounds = Bounds::centered(None, size(px(args.size.0), px(args.size.1)), cx);
-        let backend = Backend::new(args.backend);
+        let kind = args.backend.unwrap_or(if args.opts.state.is_some() {
+            BackendKind::Fake(FakeSet::Prototype)
+        } else {
+            BackendKind::default_for_platform()
+        });
+        let backend = Backend::new(kind);
         let opts = args.opts.clone();
         let opened = cx.open_window(
             WindowOptions {
@@ -168,7 +187,11 @@ fn main() {
                 app_id: Some("detent".into()),
                 ..Default::default()
             },
-            move |window, cx| cx.new(|cx| DetentApp::new(backend, &opts, window, cx)),
+            move |window, cx| {
+                // Also set after creation: the taskbar and Alt+Tab read it.
+                window.set_window_title("Detent");
+                cx.new(|cx| DetentApp::new(backend, &opts, window, cx))
+            },
         );
         cx.spawn(async move |cx| {
             if let Err(e) = opened.await {

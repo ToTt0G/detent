@@ -1,13 +1,20 @@
 //! Where the app's data and work come from, chosen once at startup.
 //!
 //! [`Backend`] bundles the seams the UI uses: an `Inventory`, the `Source`s
-//! it scans, a `BatchRunner` for installs, rollback for Undo, and the
-//! install journal for History. Only the fake backend exists today
-//! (`detent_core::fake`, run in-process through `LocalRunner`), so it is the
-//! default. When the Windows Update inventory/source (`detent-wu`) and the
-//! helper's ipc `BatchRunner` client (`detent-ipc`) land, add
-//! `BackendKind::Real` and a `Backend::real()` that fills the same fields;
-//! nothing else in the app changes.
+//! it scans, a `BatchRunner` for installs, rollback for Undo, the install
+//! journal for History, the settings file and the app's own updates.
+//!
+//! - **Real** (the default on Windows): `detent-wu`'s `DeviceInventory`;
+//!   every source the settings ask for, built and merged by
+//!   `detent-sources` exactly as the CLI does; installs, Undo and rollbacks
+//!   through the elevated helper (`detent-ipc`'s `HelperClient`, which
+//!   starts it with the session's one UAC prompt and shows its own
+//!   confirmation window); History from the journal the helper writes;
+//!   settings persisted in `%LOCALAPPDATA%\Detent\settings.json`; app
+//!   updates from `detent-update`.
+//! - **Fake** (`--fake[=…]`, and always off Windows): `detent_core::fake`,
+//!   run in-process through `LocalRunner`. Nothing on the PC changes and
+//!   no settings are written.
 
 use std::{
     sync::{Arc, Mutex},
@@ -31,6 +38,11 @@ use detent_core::{
         Source,
     },
 };
+use detent_ipc::{
+    ClientKind,
+    client::{ClientError, Connector, HelperClient},
+};
+use detent_sources::Settings;
 use futures::{FutureExt, future::BoxFuture};
 
 /// Which fake data set (`--fake=prototype|30|300`).
@@ -62,17 +74,21 @@ impl FakeSet {
 /// The backend chosen at startup.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BackendKind {
+    /// This PC: real devices, sources, helper and journal.
+    Real,
     /// In-process fakes (`detent_core::fake`); nothing on the PC changes.
     Fake(FakeSet),
 }
 
-/// User settings the backend honours.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct RunSettings {
-    /// Create a restore point before installing.
-    pub restore_point: bool,
-    /// Scan driver packs on disk too.
-    pub driver_packs: bool,
+impl BackendKind {
+    /// Real on Windows; the prototype's fakes elsewhere (development renders).
+    pub(crate) fn default_for_platform() -> Self {
+        if cfg!(windows) {
+            Self::Real
+        } else {
+            Self::Fake(FakeSet::Prototype)
+        }
+    }
 }
 
 /// A full backup of the PC's drivers (History shows them).
@@ -81,10 +97,8 @@ pub(crate) struct Backup {
     pub at: Timestamp,
 }
 
-/// The seams the app runs against.
-pub(crate) struct Backend {
-    pub kind: BackendKind,
-    inventory: Arc<dyn Inventory>,
+/// The fake's parts.
+struct Fake {
     sources: Vec<Arc<dyn Source>>,
     installer: Arc<FakeInstaller>,
     cfg: FakeConfig,
@@ -93,6 +107,26 @@ pub(crate) struct Backend {
     /// Install journal (the helper writes it in the real app).
     journal: Arc<Mutex<Journal>>,
     backups: Arc<Mutex<Vec<Backup>>>,
+}
+
+/// The real backend's parts.
+struct Real {
+    helper: HelperClient,
+    target: detent_sdio::matcher::Target,
+    /// A downloaded, verified app update, waiting for "Update to …".
+    update: Arc<Mutex<Option<detent_update::Ready>>>,
+}
+
+enum Imp {
+    Fake(Box<Fake>),
+    Real(Box<Real>),
+}
+
+/// The seams the app runs against.
+pub(crate) struct Backend {
+    pub kind: BackendKind,
+    inventory: Arc<dyn Inventory>,
+    imp: Imp,
 }
 
 impl std::fmt::Debug for Backend {
@@ -115,11 +149,104 @@ fn fake_config() -> FakeConfig {
 
 const DAY: u64 = 86_400;
 
+/// Runs blocking `f` on a thread of its own; the future resolves with its result.
+fn on_thread<T: Send + 'static>(
+    name: &str,
+    f: impl FnOnce() -> T + Send + 'static,
+) -> BoxFuture<'static, Option<T>> {
+    let (tx, rx) = futures::channel::oneshot::channel();
+    let spawned = std::thread::Builder::new()
+        .name(name.to_owned())
+        .spawn(move || {
+            let _ = tx.send(f());
+        });
+    async move {
+        spawned.ok()?;
+        rx.await.ok()
+    }
+    .boxed()
+}
+
+/// The helper connection, or one that explains why there is none.
+fn helper_client() -> HelperClient {
+    #[cfg(windows)]
+    {
+        match detent_ipc::client::PipeConnector::new() {
+            Ok(c) => return HelperClient::new(Arc::new(c), ClientKind::App),
+            Err(e) => {
+                return HelperClient::new(
+                    Arc::new(NoHelper(format!(
+                        "Can\u{2019}t reach Detent\u{2019}s helper: {e}"
+                    ))),
+                    ClientKind::App,
+                );
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    HelperClient::new(
+        Arc::new(NoHelper("Installing needs Windows".into())),
+        ClientKind::App,
+    )
+}
+
+/// A connector that can't connect (no pipe on this PC).
+struct NoHelper(String);
+
+impl Connector for NoHelper {
+    fn connect(&self) -> std::io::Result<Box<dyn detent_ipc::pipe::Stream>> {
+        Err(std::io::Error::other(self.0.clone()))
+    }
+
+    fn launch(&self) -> Result<(), ClientError> {
+        Err(ClientError::Launch(self.0.clone()))
+    }
+}
+
+fn helper_failure(e: &ClientError) -> Failure {
+    let kind = match e {
+        ClientError::ElevationDeclined => FailureKind::Cancelled,
+        _ => FailureKind::Other,
+    };
+    Failure::new(kind, e.to_string(), e.retryable())
+}
+
+/// The journal the helper writes: `%ProgramData%\Detent\journal.json`
+/// (admin-only writable, readable by users). Missing: empty.
+fn helper_journal() -> Journal {
+    let Some(dir) = std::env::var_os("ProgramData") else {
+        return Journal::default();
+    };
+    let path = std::path::Path::new(&dir)
+        .join("Detent")
+        .join("journal.json");
+    match std::fs::read_to_string(&path) {
+        Ok(s) => Journal::from_json(&s).unwrap_or_else(|e| {
+            eprintln!("detent-app: {}: {e}", path.display());
+            Journal::default()
+        }),
+        Err(_) => Journal::default(),
+    }
+}
+
 impl Backend {
     /// Builds the backend for `kind`.
     pub(crate) fn new(kind: BackendKind) -> Self {
         match kind {
             BackendKind::Fake(set) => Self::fake(set),
+            BackendKind::Real => Self::real(),
+        }
+    }
+
+    fn real() -> Self {
+        Self {
+            kind: BackendKind::Real,
+            inventory: Arc::new(detent_wu::DeviceInventory),
+            imp: Imp::Real(Box::new(Real {
+                helper: helper_client(),
+                target: detent_sources::target::this_pc(),
+                update: Arc::new(Mutex::new(None)),
+            })),
         }
     }
 
@@ -131,60 +258,97 @@ impl Backend {
         Self {
             kind: BackendKind::Fake(set),
             inventory,
-            sources,
-            installer,
-            cfg,
-            scenario,
-            journal: Arc::new(Mutex::new(past_journal(now))),
-            backups: Arc::new(Mutex::new(vec![Backup {
-                at: Timestamp(now.saturating_sub(37 * DAY)),
-            }])),
+            imp: Imp::Fake(Box::new(Fake {
+                sources,
+                installer,
+                cfg,
+                scenario,
+                journal: Arc::new(Mutex::new(past_journal(now))),
+                backups: Arc::new(Mutex::new(vec![Backup {
+                    at: Timestamp(now.saturating_sub(37 * DAY)),
+                }])),
+            })),
         }
+    }
+
+    /// The real PC (not fakes).
+    pub(crate) fn is_real(&self) -> bool {
+        matches!(self.imp, Imp::Real(_))
     }
 
     /// Typical install times are scaled by this (fakes run faster).
     pub(crate) fn install_scale(&self) -> f64 {
-        self.cfg.time_scale.max(0.01)
+        match &self.imp {
+            Imp::Fake(f) => f.cfg.time_scale.max(0.01),
+            Imp::Real(_) => 1.0,
+        }
     }
 
     /// Every offer of the fake data set at once, without scanning: `--state`
-    /// uses it to show a still of any screen.
+    /// uses it to show a still of any screen. Empty for the real PC.
     pub(crate) fn preview_offers(&self) -> Vec<OfferedUpdate> {
-        policy::evaluate_all(
-            &self.scenario.devices,
-            self.scenario.candidates.clone(),
-            &Blocklist::default(),
-            PolicyOptions::default(),
-        )
-        .offered
+        match &self.imp {
+            Imp::Fake(f) => {
+                policy::evaluate_all(
+                    &f.scenario.devices,
+                    f.scenario.candidates.clone(),
+                    &Blocklist::default(),
+                    PolicyOptions::default(),
+                )
+                .offered
+            }
+            Imp::Real(_) => Vec::new(),
+        }
     }
 
-    /// The offers among `found` for `devices` (at most one per device).
+    /// The settings: the file for the real PC (the defaults if there is
+    /// none); for fakes, the defaults plus the prototype's ignored device.
+    pub(crate) fn settings(&self) -> Settings {
+        match &self.imp {
+            Imp::Real(_) => {
+                let (s, problem) = Settings::load_default();
+                if let Some(p) = problem {
+                    eprintln!("detent-app: settings: {p}");
+                }
+                s
+            }
+            Imp::Fake(_) => Settings {
+                ignored: vec!["Logitech USB Receiver".to_owned()],
+                ..Settings::default()
+            },
+        }
+    }
+
+    /// Persists `s` (the real PC only; fakes keep settings in memory).
+    pub(crate) fn save_settings(&self, s: &Settings) {
+        if self.is_real()
+            && let Err(e) = s.save_default()
+        {
+            eprintln!("detent-app: settings: {e}");
+        }
+    }
+
+    /// The offers among `found` for `devices` (at most one per device),
+    /// merged and evaluated as the CLI does; ignored devices left out.
     pub(crate) fn evaluate(
         &self,
         devices: &[Device],
         found: &[detent_core::device::Candidate],
-        driver_packs: bool,
+        settings: &Settings,
     ) -> Vec<OfferedUpdate> {
-        let found = found
-            .iter()
-            .filter(|c| driver_packs || c.source.kind() != detent_core::device::SourceKind::Pack)
-            .cloned();
-        policy::evaluate_all(
-            devices,
-            found,
-            &Blocklist::default(),
-            PolicyOptions::default(),
-        )
-        .offered
-    }
-
-    /// Device names the user asked never to be offered again. The fake
-    /// starts with the prototype's one.
-    pub(crate) fn ignored(&self) -> Vec<String> {
-        match self.kind {
-            BackendKind::Fake(_) => vec!["Logitech USB Receiver".to_owned()],
-        }
+        let fake_packs;
+        let settings = if matches!(self.imp, Imp::Fake(_)) && settings.sources.driver_packs {
+            // The fake's packs need no folder.
+            let mut s = settings.clone();
+            s.sources.pack_folders = vec!["fake".into()];
+            fake_packs = s;
+            &fake_packs
+        } else {
+            settings
+        };
+        detent_sources::evaluate(devices, found, settings)
+            .evaluation
+            .offered
     }
 
     /// The PC's devices (fast, no network).
@@ -194,45 +358,70 @@ impl Backend {
     }
 
     /// The sources to scan.
-    pub(crate) fn sources(&self, s: RunSettings) -> Vec<Arc<dyn Source>> {
-        self.sources
-            .iter()
-            .filter(|src| s.driver_packs || src.kind() != detent_core::device::SourceKind::Pack)
-            .cloned()
-            .collect()
+    pub(crate) fn sources(&self, s: &Settings) -> Vec<Arc<dyn Source>> {
+        match &self.imp {
+            Imp::Fake(f) => f
+                .sources
+                .iter()
+                .filter(|src| {
+                    s.sources.driver_packs || src.kind() != detent_core::device::SourceKind::Pack
+                })
+                .cloned()
+                .collect(),
+            Imp::Real(r) => detent_sources::build(&s.sources, &r.target),
+        }
     }
 
-    /// Starts a batch. The future must be spawned; events arrive on the handle.
+    /// Starts a batch. The future must be spawned; events arrive on the
+    /// handle. The real PC's helper starts first if it isn't running (the
+    /// session's one UAC prompt, before any download) and asks the person to
+    /// confirm in its own window.
     pub(crate) fn run(
         &self,
         plan: BatchPlan,
-        s: RunSettings,
+        s: &Settings,
     ) -> (BoxFuture<'static, ()>, BatchHandle) {
-        let runner = LocalRunner::new(
-            self.sources.clone(),
-            self.installer.clone(),
-            RunnerOptions {
-                restore_point: s.restore_point,
-                ..RunnerOptions::default()
-            },
-        );
-        runner.run(plan)
+        match &self.imp {
+            Imp::Fake(f) => LocalRunner::new(
+                f.sources.clone(),
+                f.installer.clone(),
+                RunnerOptions {
+                    restore_point: s.restore_point,
+                    ..RunnerOptions::default()
+                },
+            )
+            .run(plan),
+            Imp::Real(r) => r
+                .helper
+                .clone()
+                .with_restore_point(s.restore_point)
+                .run(plan),
+        }
     }
 
-    /// The driver bound to `device` now.
+    /// The driver bound to `device` now (fakes: for their own journal).
     pub(crate) fn bound(&self, device: &DeviceInstanceId) -> Option<InstalledDriver> {
-        self.installer.bound(device)
+        match &self.imp {
+            Imp::Fake(f) => f.installer.bound(device),
+            Imp::Real(_) => None,
+        }
     }
 
-    /// A copy of the journal.
+    /// A copy of the journal (the real one is the helper's).
     pub(crate) fn journal(&self) -> Journal {
-        self.journal.lock().map(|j| j.clone()).unwrap_or_default()
+        match &self.imp {
+            Imp::Fake(f) => f.journal.lock().map(|j| j.clone()).unwrap_or_default(),
+            Imp::Real(_) => helper_journal(),
+        }
     }
 
-    /// Opens a journal entry for a batch that is starting (the helper does
-    /// this in the real app). Items are added as they install.
+    /// Opens a journal entry for a batch that is starting. Only the fakes
+    /// journal in the app; the helper journals real installs itself.
     pub(crate) fn begin_batch(&self) -> Option<EntryId> {
-        self.journal.lock().ok().map(|mut j| {
+        let Imp::Fake(f) = &self.imp else {
+            return None;
+        };
+        f.journal.lock().ok().map(|mut j| {
             j.record_batch(BatchRecord {
                 started_at: Timestamp::now(),
                 finished_at: None,
@@ -243,25 +432,51 @@ impl Backend {
         })
     }
 
-    /// Updates an open batch entry.
+    /// Whether the app writes the journal itself (fakes) rather than the helper.
+    pub(crate) fn begin_batch_is_local(&self) -> bool {
+        matches!(self.imp, Imp::Fake(_))
+    }
+
+    /// Updates an open batch entry (fakes).
     pub(crate) fn update_batch(&self, entry: EntryId, f: impl FnOnce(&mut BatchRecord)) {
-        if let Ok(mut j) = self.journal.lock()
+        if let Imp::Fake(fake) = &self.imp
+            && let Ok(mut j) = fake.journal.lock()
             && let Some(b) = j.batch_mut(entry)
         {
             f(b);
         }
     }
 
-    /// Rolls one device of a journal entry back to what it had before, and
-    /// journals the rollback (Undo, History). Rolling back a rollback entry
-    /// undoes that rollback.
+    /// Rolls one device of a journal entry back to what it had before.
+    /// The real helper confirms in its own window and journals it; the fake
+    /// journals the rollback here. Rolling back a rollback entry undoes it.
     pub(crate) fn roll_back(
         &self,
         target: UndoTarget,
     ) -> BoxFuture<'static, Result<RollbackOutcome, Failure>> {
-        let installer = self.installer.clone();
-        let journal = self.journal.clone();
-        let cfg = self.cfg;
+        let f = match &self.imp {
+            Imp::Real(r) => {
+                let helper = r.helper.clone();
+                let device = target.device;
+                let run = on_thread("detent-rollback", move || {
+                    helper.rollback(device).map_err(|e| helper_failure(&e))
+                });
+                return async move {
+                    run.await.unwrap_or_else(|| {
+                        Err(Failure::new(
+                            FailureKind::Other,
+                            "the rollback stopped",
+                            true,
+                        ))
+                    })
+                }
+                .boxed();
+            }
+            Imp::Fake(f) => f,
+        };
+        let installer = f.installer.clone();
+        let journal = f.journal.clone();
+        let cfg = f.cfg;
         async move {
             // The fake history's devices were never installed by this
             // installer: they roll back on paper only.
@@ -296,17 +511,29 @@ impl Backend {
         .boxed()
     }
 
+    /// Whether full driver backups exist on this backend. The helper has no
+    /// backup request yet, so the real app hides them.
+    pub(crate) fn has_backups(&self) -> bool {
+        matches!(self.imp, Imp::Fake(_))
+    }
+
     /// Full driver backups, newest first.
     pub(crate) fn backups(&self) -> Vec<Backup> {
-        let mut b = self.backups.lock().map(|b| b.clone()).unwrap_or_default();
+        let Imp::Fake(f) = &self.imp else {
+            return Vec::new();
+        };
+        let mut b = f.backups.lock().map(|b| b.clone()).unwrap_or_default();
         b.sort_by_key(|x| std::cmp::Reverse(x.at));
         b
     }
 
     /// Backs up every third-party driver.
     pub(crate) fn back_up(&self) -> BoxFuture<'static, Result<(), Failure>> {
-        let backups = self.backups.clone();
-        let cfg = self.cfg;
+        let Imp::Fake(f) = &self.imp else {
+            return futures::future::ready(Err(unsupported())).boxed();
+        };
+        let backups = f.backups.clone();
+        let cfg = f.cfg;
         async move {
             delay(Duration::from_secs(8), cfg).await;
             backups
@@ -322,7 +549,10 @@ impl Backend {
 
     /// Restores a full backup.
     pub(crate) fn restore_backup(&self, _at: Timestamp) -> BoxFuture<'static, Result<(), Failure>> {
-        let cfg = self.cfg;
+        let Imp::Fake(f) = &self.imp else {
+            return futures::future::ready(Err(unsupported())).boxed();
+        };
+        let cfg = f.cfg;
         async move {
             delay(Duration::from_secs(10), cfg).await;
             Ok(())
@@ -330,8 +560,14 @@ impl Backend {
         .boxed()
     }
 
-    /// Restarts the PC. The fake only waits: nothing restarts.
+    /// Restarts the PC (only ever after the person clicked Restart). The
+    /// fake only waits.
     pub(crate) fn restart(&self) -> BoxFuture<'static, Result<(), Failure>> {
+        if self.is_real() {
+            return on_thread("detent-restart", restart_windows)
+                .map(|r| r.unwrap_or_else(|| Err(unsupported())))
+                .boxed();
+        }
         async move {
             futures_timer::Delay::new(Duration::from_millis(1500)).await;
             Ok(())
@@ -339,20 +575,117 @@ impl Backend {
         .boxed()
     }
 
-    /// The version of a ready app update, if there is one. The fake offers
-    /// one a few seconds after the first results so the dot can be seen.
+    /// The fake's app update: ready this long after the first results, so
+    /// the dot can be seen. `None` for the real PC (see [`Backend::check_app_update`]).
     pub(crate) fn app_update_after(&self) -> Option<(Duration, &'static str)> {
-        Some((Duration::from_secs(9), "1.5.0"))
+        match self.imp {
+            Imp::Fake(_) => Some((Duration::from_secs(9), "1.5.0")),
+            Imp::Real(_) => None,
+        }
     }
 
-    /// Applies the ready app update. The fake only waits.
-    pub(crate) fn apply_app_update(&self) -> BoxFuture<'static, Result<(), Failure>> {
-        async move {
-            futures_timer::Delay::new(Duration::from_millis(900)).await;
-            Ok(())
+    /// The real PC's daily app-update check: when due (and `enabled`), checks
+    /// the signed feed and downloads and verifies a newer release quietly.
+    /// Resolves to its version once it is ready to apply. Errors are logged
+    /// and never shown; the next check tries again.
+    pub(crate) fn check_app_update(&self, enabled: bool) -> BoxFuture<'static, Option<String>> {
+        let Imp::Real(r) = &self.imp else {
+            return futures::future::ready(None).boxed();
+        };
+        if let Ok(slot) = r.update.lock()
+            && let Some(ready) = slot.as_ref()
+        {
+            return futures::future::ready(Some(ready.release.version.to_string())).boxed();
         }
+        let slot = r.update.clone();
+        on_thread("detent-app-update", move || {
+            let updater = detent_update::Updater::new(detent_update::Config::installed());
+            if !updater.due(enabled) {
+                return None;
+            }
+            let offer = match updater.check() {
+                Ok(detent_update::Check::Available(o)) => o,
+                Ok(detent_update::Check::UpToDate) => return None,
+                Err(e) => {
+                    eprintln!("detent-app: update check: {e}");
+                    return None;
+                }
+            };
+            match updater.download(&offer, &mut |_, _| {}) {
+                Ok(ready) => {
+                    let v = ready.release.version.to_string();
+                    if let Ok(mut s) = slot.lock() {
+                        *s = Some(ready);
+                    }
+                    Some(v)
+                }
+                Err(e) => {
+                    eprintln!("detent-app: update download: {e}");
+                    None
+                }
+            }
+        })
+        .map(Option::flatten)
         .boxed()
     }
+
+    /// Applies the ready app update. The real helper swaps the files (one
+    /// UAC prompt) after this app exits, then starts the new version:
+    /// `Ok(true)` means quit now. The fake only waits.
+    pub(crate) fn apply_app_update(&self) -> BoxFuture<'static, Result<bool, Failure>> {
+        let Imp::Real(r) = &self.imp else {
+            return async move {
+                futures_timer::Delay::new(Duration::from_millis(900)).await;
+                Ok(false)
+            }
+            .boxed();
+        };
+        let Some(ready) = r.update.lock().ok().and_then(|s| s.clone()) else {
+            return futures::future::ready(Err(unsupported())).boxed();
+        };
+        on_thread("detent-app-apply", move || {
+            let updater = detent_update::Updater::new(detent_update::Config::installed());
+            updater.apply(&ready, true).map(|()| true).map_err(|e| {
+                let kind = match e {
+                    detent_update::UpdateError::ElevationCancelled => FailureKind::Cancelled,
+                    _ => FailureKind::Other,
+                };
+                Failure::new(kind, e.to_string(), true)
+            })
+        })
+        .map(|r| r.unwrap_or_else(|| Err(unsupported())))
+        .boxed()
+    }
+}
+
+fn unsupported() -> Failure {
+    Failure::new(FailureKind::Other, "not available", false)
+}
+
+/// Restarts Windows now (`shutdown /r /t 0`; no console window).
+#[cfg(windows)]
+fn restart_windows() -> Result<(), Failure> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let status = std::process::Command::new("shutdown.exe")
+        .args(["/r", "/t", "0"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .status()
+        .map_err(|e| Failure::new(FailureKind::Other, e.to_string(), true))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(Failure::new(
+            FailureKind::Other,
+            format!("shutdown.exe exited with {status}"),
+            true,
+        ))
+    }
+}
+
+#[cfg(not(windows))]
+fn restart_windows() -> Result<(), Failure> {
+    Err(unsupported())
 }
 
 /// A candidate as the driver it becomes once installed (`--state` stills).

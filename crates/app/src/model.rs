@@ -92,7 +92,7 @@ impl Driver {
             // version (which would read like a downgrade).
             from: offer
                 .installed_version
-                .filter(|_| !adds_beside(c))
+                .filter(|_| replaces_driver(&offer))
                 .map(|v| crate::geom::short_ver(&v.to_string())),
             to,
             source: match c.source.kind() {
@@ -126,8 +126,22 @@ impl Driver {
 /// Whether `c` installs beside the device's own driver (an extension INF or
 /// a software component) instead of replacing it.
 fn adds_beside(c: &detent_core::device::Candidate) -> bool {
-    detent_core::category::class_info(c.class_guid.as_ref(), None)
-        .is_some_and(|i| matches!(i.name, "Extension" | "SoftwareComponent"))
+    c.is_extension()
+        || detent_core::category::class_info(c.class_guid.as_ref(), None)
+            .is_some_and(|i| i.name == "SoftwareComponent")
+}
+
+/// Whether the offer replaces the device's driver (so "old → new" applies).
+fn replaces_driver(o: &OfferedUpdate) -> bool {
+    !adds_beside(&o.candidate) && o.reason != detent_core::policy::OfferReason::AddsExtension
+}
+
+/// Whether `d` holds the ring slot `o` belongs to: the same device, and
+/// both the function driver or both an extension (policy may offer one of
+/// each for a device).
+fn same_slot(d: &Driver, o: &OfferedUpdate) -> bool {
+    d.offer.candidate.device == o.candidate.device
+        && d.offer.candidate.is_extension() == o.candidate.is_extension()
 }
 
 /// Work for the view to run against the backend.
@@ -652,11 +666,7 @@ impl Model {
             if self.by_id.contains_key(&o.candidate.id) {
                 continue;
             }
-            if let Some(i) = self
-                .drivers
-                .iter()
-                .position(|d| d.offer.candidate.device == o.candidate.device)
-            {
+            if let Some(i) = self.drivers.iter().position(|d| same_slot(d, o)) {
                 self.by_id.remove(self.drivers[i].id());
                 self.drivers[i] = Driver::new(o.clone(), self.install_scale);
                 self.by_id.insert(o.candidate.id.clone(), i);
@@ -704,11 +714,7 @@ impl Model {
             if self.by_id.contains_key(&o.candidate.id) {
                 continue;
             }
-            match self
-                .drivers
-                .iter()
-                .position(|d| d.offer.candidate.device == o.candidate.device)
-            {
+            match self.drivers.iter().position(|d| same_slot(d, o)) {
                 Some(i) => {
                     let d = &self.drivers[i];
                     let untouched = d.st == St::Pend

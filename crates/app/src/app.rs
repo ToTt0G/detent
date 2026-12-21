@@ -17,18 +17,19 @@ use std::{
 use detent_core::{
     Category, InstalledDriver,
     batch::BatchPlan,
-    device::{Candidate, Device},
+    device::{Candidate, Device, SourceKind},
     ids::{CandidateId, EntryId},
     journal::{BatchItem, ItemOutcome, Timestamp, UndoTarget},
     pipeline::ItemState,
     runner::{BatchEvent, Control},
 };
+use detent_sources::{ScanEvent, Settings};
 use futures::{StreamExt, channel::mpsc};
 use gpui::{App, Context, FocusHandle, Focusable, KeyDownEvent, ScrollHandle, Task, Window};
 
 use crate::{
     anim::{ArcAnim, LabelAnim, Seeker, Settle},
-    backend::{Backend, RunSettings},
+    backend::Backend,
     geom::{self, Columns, Dims, Key, LabelPos, Layout, LayoutParams, Level, Side},
     model::{Activate, Effect, KnobAction, Mode, Model, St},
     states::DevState,
@@ -87,6 +88,9 @@ pub(crate) enum Timer {
     Echo,
     /// The fake backend's app update becomes ready.
     AppUpdate,
+    /// The real app's background update check (at start, then hourly; the
+    /// updater itself limits real checks to one a day).
+    UpdateCheck,
     /// A history "Roll back n drivers?" ask times out.
     AskExpire,
     /// Next device name in the slot while scanning.
@@ -96,21 +100,11 @@ pub(crate) enum Timer {
 }
 
 /// The app-update state (SPEC §8.11).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum AppUpdate {
     None,
-    Ready(&'static str),
-    Applied(&'static str),
-}
-
-/// Settings (in memory for now; see the report's follow-ups).
-#[derive(Debug, Clone)]
-pub(crate) struct Settings {
-    pub restore_point: bool,
-    pub driver_packs: bool,
-    pub auto_update: bool,
-    /// Device names never offered again.
-    pub ignored: Vec<String>,
+    Ready(String),
+    Applied(String),
 }
 
 /// Focus handles of the fixed controls.
@@ -237,7 +231,20 @@ pub(crate) struct DetentApp {
     scan_wu_at: f64,
     scan_devices: Vec<Device>,
     scan_found: Vec<Candidate>,
-    scan_failures: Vec<String>,
+    scan_failures: Vec<(SourceKind, String)>,
+    /// Sources still searching.
+    scan_pending: Vec<SourceKind>,
+    /// Sources this scan asked.
+    scan_total: usize,
+    /// Sources that reported a failure.
+    scan_failed_src: Vec<SourceKind>,
+    /// Listing the devices failed.
+    scan_inventory_failed: bool,
+    /// The scan ended while a slow source (the Update Catalog) still searches;
+    /// its offers join the results as they come ([`Model::late_offers`]).
+    scan_late: bool,
+    /// Late offers arrived while they could not be shown (installing).
+    scan_late_dirty: bool,
     scan_done: bool,
     pub found: usize,
     last_mode: Mode,
@@ -279,7 +286,8 @@ impl DetentApp {
         let dims = Dims::new(f32::from(size.width), f32::from(size.height));
         let reduce = opts.reduced_motion || crate::os::reduced_motion();
         let scale = backend.install_scale();
-        let ignored = backend.ignored();
+        let settings = backend.settings();
+        let real = backend.is_real();
         let focus = Focus {
             root: cx.focus_handle(),
             knob: cx.focus_handle().tab_index(10).tab_stop(true),
@@ -313,12 +321,7 @@ impl DetentApp {
         let mut app = Self {
             backend: Rc::new(backend),
             m: Model::new(scale),
-            settings: Settings {
-                restore_point: true,
-                driver_packs: true,
-                auto_update: true,
-                ignored,
-            },
+            settings,
             theme: Theme::new(
                 opts.scheme
                     .unwrap_or_else(|| Scheme::from_appearance(window.appearance())),
@@ -402,6 +405,12 @@ impl DetentApp {
             scan_devices: Vec::new(),
             scan_found: Vec::new(),
             scan_failures: Vec::new(),
+            scan_pending: Vec::new(),
+            scan_total: 0,
+            scan_failed_src: Vec::new(),
+            scan_inventory_failed: false,
+            scan_late: false,
+            scan_late_dirty: false,
             scan_done: false,
             found: 0,
             last_mode: Mode::Idle,
@@ -430,6 +439,10 @@ impl DetentApp {
         match opts.state {
             Some(s) => app.apply_state(s),
             None => app.at(0.25, Timer::AutoScan),
+        }
+        if real && opts.state.is_none() {
+            // Out of the first scan's way.
+            app.at(20.0, Timer::UpdateCheck);
         }
         app.focus.knob.focus(window, cx);
         app
@@ -502,10 +515,12 @@ impl DetentApp {
                 if self.app_update == AppUpdate::None
                     && let Some((_, v)) = self.backend.app_update_after()
                 {
-                    self.app_update = AppUpdate::Ready(v);
-                    self.update_dot_at = self.now;
-                    self.hold(0.3);
+                    self.app_update_ready(v.to_owned());
                 }
+            }
+            Timer::UpdateCheck => {
+                self.at(3600.0, Timer::UpdateCheck);
+                self.check_app_update(cx);
             }
             Timer::AskExpire => self.hist_ask = None,
             Timer::ScanName => self.next_scan_name(),
@@ -627,6 +642,43 @@ impl DetentApp {
             Mode::Restart => self.hold(2.2),
             _ => {}
         }
+        if self.scan_late_dirty && matches!(mode, Mode::Results | Mode::Done | Mode::UpToDate) {
+            self.scan_late_dirty = false;
+            self.evaluate_late();
+        }
+    }
+
+    /// An app update is ready: the dot on Settings scales in.
+    fn app_update_ready(&mut self, v: String) {
+        self.app_update = AppUpdate::Ready(v);
+        self.update_dot_at = self.now;
+        self.hold(0.3);
+    }
+
+    /// The real app's quiet update check (SPEC §8.11: never interrupts).
+    fn check_app_update(&mut self, cx: &mut Context<'_, Self>) {
+        if !matches!(self.app_update, AppUpdate::None) {
+            return;
+        }
+        let f = self.backend.check_app_update(self.settings.auto_update);
+        cx.spawn(async move |this, cx| {
+            if let Some(v) = f.await {
+                let _ = this.update(cx, |app, cx| {
+                    app.sync();
+                    if app.app_update == AppUpdate::None {
+                        app.app_update_ready(v);
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// The settings changed in the panel: keep them (the real app writes
+    /// the settings file).
+    pub(crate) fn settings_changed(&mut self) {
+        self.backend.save_settings(&self.settings);
     }
 
     fn arm_app_update(&mut self) {
@@ -1043,9 +1095,16 @@ impl DetentApp {
                     String::new()
                 }
             }
-            Mode::Results => m
+            Mode::Results if m.zoom.is_some() => m
                 .zoom
                 .map(|z| m.group_name(z).to_owned())
+                .unwrap_or_default(),
+            // A slow source (the Update Catalog) still searching after the
+            // scan ended: its name, as during the scan.
+            Mode::Results | Mode::UpToDate | Mode::Done if self.scan_late => self
+                .scan_pending
+                .first()
+                .map(|&k| detent_sources::source_name(k).to_owned())
                 .unwrap_or_default(),
             _ => String::new(),
         }
@@ -1058,13 +1117,6 @@ impl DetentApp {
         ) && !self.m.session.is_empty()
             && self.panel.is_none()
             && !self.m.undo_restart
-    }
-
-    pub(crate) fn run_settings(&self) -> RunSettings {
-        RunSettings {
-            restore_point: self.settings.restore_point,
-            driver_packs: self.settings.driver_packs,
-        }
     }
 
     fn say(&mut self, text: String) {
@@ -1107,7 +1159,7 @@ impl DetentApp {
         for o in &plan.items {
             self.note_before(&o.candidate.id, &o.candidate.device);
         }
-        let (fut, handle) = self.backend.run(plan, self.run_settings());
+        let (fut, handle) = self.backend.run(plan, &self.settings);
         cx.background_executor().spawn(fut).detach();
         self.control = Some(handle.control);
         self.batch_entry = self.backend.begin_batch();
@@ -1216,6 +1268,10 @@ impl DetentApp {
         self.scan_error = None;
         self.scan_found.clear();
         self.scan_failures.clear();
+        self.scan_failed_src.clear();
+        self.scan_inventory_failed = false;
+        self.scan_late = false;
+        self.scan_late_dirty = false;
         self.scan_devices.clear();
         self.scan_names.clear();
         self.scan_done = false;
@@ -1225,26 +1281,26 @@ impl DetentApp {
         self.say("Scanning".into());
 
         let devices = self.backend.devices();
-        let sources = self.backend.sources(self.run_settings());
+        let sources = self.backend.sources(&self.settings);
+        self.scan_pending = sources.iter().map(|s| s.kind()).collect();
+        self.scan_total = sources.len();
         let (tx, mut rx) = mpsc::unbounded::<ScanMsg>();
         cx.background_executor()
             .spawn(async move {
                 let devs = match devices.await {
                     Ok(d) => d,
                     Err(e) => {
-                        let _ = tx.unbounded_send(ScanMsg::Failed(e.message.clone()));
+                        let _ = tx.unbounded_send(ScanMsg::InventoryFailed(e.message.clone()));
                         let _ = tx.unbounded_send(ScanMsg::Done);
                         return;
                     }
                 };
                 let _ = tx.unbounded_send(ScanMsg::Devices(devs.clone()));
-                let mut all = futures::stream::select_all(sources.iter().map(|s| s.scan(&devs)));
-                while let Some(r) = all.next().await {
-                    let msg = match r {
-                        Ok(c) => ScanMsg::Found(Box::new(c)),
-                        Err(e) => ScanMsg::Failed(e.message.clone()),
-                    };
-                    if tx.unbounded_send(msg).is_err() {
+                // Every source on its own thread; dropping `all` (the
+                // receiver went away: a new scan) stops them.
+                let mut all = detent_sources::scan_all(sources, devs);
+                while let Some(ev) = all.next().await {
+                    if tx.unbounded_send(ScanMsg::Source(ev)).is_err() {
                         return;
                     }
                 }
@@ -1264,6 +1320,10 @@ impl DetentApp {
     fn on_scan(&mut self, msg: ScanMsg, cx: &mut Context<'_, Self>) {
         self.sync();
         if self.m.mode != Mode::Scanning {
+            if self.scan_late {
+                self.on_late_scan(msg);
+                cx.notify();
+            }
             return;
         }
         self.scan_last = self.now;
@@ -1278,16 +1338,39 @@ impl DetentApp {
                 self.scan_devices = devs;
                 self.next_scan_name();
             }
-            ScanMsg::Found(c) => {
+            ScanMsg::Source(ScanEvent::Found(c)) => {
                 self.scan_found.push(*c);
                 self.evaluate();
                 if self.now >= self.scan_wu_at {
-                    self.scan_t += (0.97 - self.scan_t) * 0.12;
+                    self.scan_t += (self.scan_ceiling() - self.scan_t) * 0.12;
                 }
             }
-            ScanMsg::Failed(e) => self.scan_failures.push(e),
+            ScanMsg::Source(ScanEvent::Failed { source, failure }) => {
+                eprintln!(
+                    "detent-app: {}: {}",
+                    detent_sources::source_name(source),
+                    failure.message
+                );
+                self.scan_failed_src.push(source);
+                self.scan_failures.push((source, failure.message));
+            }
+            ScanMsg::Source(ScanEvent::SourceDone(k)) => {
+                self.scan_pending.retain(|&p| p != k);
+                // Stage 2 moves on as each source answers (0.7 → 1).
+                self.scan_t = self.scan_t.max(self.scan_ceiling() - 0.03);
+                self.scan_slot_name();
+                if self.scan_can_end() && self.now >= self.scan_wu_at {
+                    self.finish_scan(cx);
+                }
+            }
+            ScanMsg::InventoryFailed(e) => {
+                eprintln!("detent-app: devices: {e}");
+                self.scan_inventory_failed = true;
+                self.scan_failures.push((SourceKind::WindowsUpdate, e));
+            }
             ScanMsg::Done => {
                 self.scan_done = true;
+                self.scan_pending.clear();
                 if self.now >= self.scan_wu_at {
                     self.finish_scan(cx);
                 }
@@ -1296,25 +1379,93 @@ impl DetentApp {
         cx.notify();
     }
 
+    /// Where stage 2's progress may rise to now: 0.7 plus a share of 0.3 for
+    /// every source that has answered.
+    fn scan_ceiling(&self) -> f32 {
+        let total = self.scan_total.max(1);
+        let done = total.saturating_sub(self.scan_pending.len());
+        #[allow(clippy::cast_precision_loss, reason = "a handful of sources")]
+        let share = (done + 1) as f32 / (total + 1) as f32;
+        0.7 + 0.27 * share
+    }
+
+    /// The scan may end once every source but the slow Update Catalog has
+    /// answered: the catalog's offers join the results as they come.
+    fn scan_can_end(&self) -> bool {
+        self.scan_pending.iter().all(|&k| k == SourceKind::Catalog)
+    }
+
+    /// Stage 2's slot: the source still searching (Windows Update first).
+    fn scan_slot_name(&mut self) {
+        if self.m.mode != Mode::Scanning || self.now < self.scan_wu_at {
+            return;
+        }
+        if let Some(&k) = self.scan_pending.first() {
+            detent_sources::source_name(k).clone_into(&mut self.m.scan_name);
+        }
+    }
+
     fn evaluate(&mut self) {
         let offers = self
             .backend
-            .evaluate(
-                &self.scan_devices,
-                &self.scan_found,
-                self.settings.driver_packs,
-            )
-            .into_iter()
-            .filter(|o| {
-                !self
-                    .settings
-                    .ignored
-                    .iter()
-                    .any(|n| n == o.device_name.as_str())
-            })
-            .collect::<Vec<_>>();
+            .evaluate(&self.scan_devices, &self.scan_found, &self.settings);
         self.m.scan_offers(&offers);
         self.found = self.m.n();
+    }
+
+    /// A message after the scan ended (the Update Catalog still searching).
+    fn on_late_scan(&mut self, msg: ScanMsg) {
+        match msg {
+            ScanMsg::Source(ScanEvent::Found(c)) => {
+                self.scan_found.push(*c);
+                self.evaluate_late();
+            }
+            ScanMsg::Source(ScanEvent::Failed { source, failure }) => {
+                eprintln!(
+                    "detent-app: {}: {}",
+                    detent_sources::source_name(source),
+                    failure.message
+                );
+            }
+            ScanMsg::Source(ScanEvent::SourceDone(k)) => {
+                self.scan_pending.retain(|&p| p != k);
+                if self.scan_pending.is_empty() {
+                    self.scan_late = false;
+                }
+            }
+            ScanMsg::Done => {
+                self.scan_pending.clear();
+                self.scan_late = false;
+            }
+            ScanMsg::Devices(_) | ScanMsg::InventoryFailed(_) => {}
+        }
+    }
+
+    /// Late offers join the ring when the app is calm; otherwise they wait
+    /// for the next calm mode.
+    fn evaluate_late(&mut self) {
+        let offers = self
+            .backend
+            .evaluate(&self.scan_devices, &self.scan_found, &self.settings);
+        let was = self.m.mode;
+        if !matches!(
+            was,
+            Mode::Results | Mode::Done | Mode::UpToDate | Mode::Idle
+        ) {
+            self.scan_late_dirty = true;
+            return;
+        }
+        if self.m.late_offers(&offers) {
+            self.found = self.m.n();
+            if was != self.m.mode {
+                self.scan_error = None;
+                self.ring_full = 0.0;
+                self.ring_full_t = 0.0;
+                self.seal = 0.0;
+            }
+            let n = self.m.n();
+            self.say(format!("{n} update{}", if n == 1 { "" } else { "s" }));
+        }
     }
 
     fn next_scan_name(&mut self) {
@@ -1334,10 +1485,12 @@ impl DetentApp {
             let step = if self.reduce { 0.4 } else { 0.105 };
             self.at(step, Timer::ScanName);
         } else {
-            // Stage 2: Windows Update answers in its own time (0.7 → 1).
+            // Stage 2: the sources answer in their own time (0.7 → 1); the
+            // slot names the one still searching (Windows Update first).
             self.m.scan_name = "Windows Update".into();
+            self.scan_slot_name();
             self.scan_t = self.scan_t.max(0.7);
-            if self.scan_done {
+            if self.scan_done || self.scan_can_end() {
                 self.finish_scan_now();
             }
         }
@@ -1357,16 +1510,21 @@ impl DetentApp {
         if let Some(s) = &mut self.seeker {
             s.on = false;
         }
-        if self.m.n() == 0 && !self.scan_failures.is_empty() {
-            // Nothing found and a source failed: not "up to date".
+        // Whatever is still searching (the Update Catalog) goes on.
+        self.scan_late = !self.scan_done && !self.scan_pending.is_empty();
+        if self.m.n() == 0 && self.scan_failed_entirely() {
+            // Nothing found and the scan couldn't really check: not "up to
+            // date". One short line, Retry on the knob (SPEC Decisions).
             self.m.mode = Mode::Idle;
+            self.m.scan_failed = true;
             self.m.scan_name.clear();
-            let e = format!(
-                "Couldn\u{2019}t check for updates: {}",
-                self.scan_failures[0]
-            );
-            self.say(e.clone());
-            self.scan_error = Some(e);
+            let why = self
+                .scan_failures
+                .first()
+                .map(|(_, m)| m.clone())
+                .unwrap_or_default();
+            self.say(format!("Couldn\u{2019}t check for updates. {why}"));
+            self.scan_error = Some("Couldn\u{2019}t check for updates".into());
             return;
         }
         let fx = self.m.scan_end();
@@ -1375,6 +1533,20 @@ impl DetentApp {
                 self.say(s);
             }
         }
+    }
+
+    /// The scan could not check for updates: the device list failed,
+    /// Windows Update failed, or every source failed.
+    fn scan_failed_entirely(&self) -> bool {
+        let wu = self.scan_failed_src.contains(&SourceKind::WindowsUpdate);
+        let total = self.scan_total;
+        let mut failed: Vec<SourceKind> = Vec::new();
+        for k in &self.scan_failed_src {
+            if !failed.contains(k) {
+                failed.push(*k);
+            }
+        }
+        self.scan_inventory_failed || wu || (total > 0 && failed.len() >= total)
     }
 
     // ---------- reveal and hover (SPEC §5.4) ----------
@@ -1630,16 +1802,22 @@ impl DetentApp {
         self.bead_hot = false;
         self.hover = None;
         self.say("Undoing".into());
+        // The real helper journals installs itself: find each driver's entry
+        // (the newest batch that installed it) there.
+        let journal = (!self.backend.begin_batch_is_local()).then(|| self.backend.journal());
         let targets: Vec<(usize, Option<UndoTarget>)> = items
             .iter()
             .map(|&i| {
                 let d = &self.m.drivers[i];
-                let t = self.entry_of.get(&i).map(|&entry| UndoTarget {
-                    entry,
-                    device: d.offer.candidate.device.clone(),
-                    device_name: d.offer.device_name.clone(),
-                    restores: self.before.get(d.id()).cloned().flatten(),
-                });
+                let t = match &journal {
+                    Some(j) => journal_target(j, d.id()),
+                    None => self.entry_of.get(&i).map(|&entry| UndoTarget {
+                        entry,
+                        device: d.offer.candidate.device.clone(),
+                        device_name: d.offer.device_name.clone(),
+                        restores: self.before.get(d.id()).cloned().flatten(),
+                    }),
+                };
                 (i, t)
             })
             .collect();
@@ -1769,7 +1947,7 @@ impl DetentApp {
     }
 
     pub(crate) fn apply_update(&mut self, cx: &mut Context<'_, Self>) {
-        let AppUpdate::Ready(v) = self.app_update else {
+        let AppUpdate::Ready(v) = self.app_update.clone() else {
             return;
         };
         self.sync();
@@ -1777,14 +1955,20 @@ impl DetentApp {
         self.hold(0.4);
         let f = self.backend.apply_app_update();
         cx.spawn(async move |this, cx| {
-            let ok = f.await.is_ok();
+            let r = f.await;
             let _ = this.update(cx, |app, cx| {
+                if matches!(r, Ok(true)) {
+                    // The helper swaps the files once we are gone, then
+                    // starts the new version.
+                    cx.quit();
+                    return;
+                }
                 app.sync();
                 app.veil = Some((app.now, false));
                 app.hold(0.4);
-                if ok {
+                if r.is_ok() {
+                    app.version.clone_from(&v);
                     app.app_update = AppUpdate::Applied(v);
-                    app.version = v.to_owned();
                 }
                 cx.notify();
             });
@@ -1836,10 +2020,19 @@ impl DetentApp {
             if let Some(at) = backup {
                 let _ = backend.restore_backup(Timestamp(at)).await;
             }
+            let mut back = Vec::new();
             for t in targets {
-                let _ = backend.roll_back(t).await;
+                let device = t.device.clone();
+                if backend.roll_back(t).await.is_ok() {
+                    back.push(device);
+                }
             }
             let _ = this.update(cx, |app, cx| {
+                // Drivers installed this session that History rolled back
+                // are pending again on the dial.
+                for d in &back {
+                    app.m.rolled_back(d);
+                }
                 app.hist_busy = false;
                 app.hist_open = None;
                 app.say(said);
@@ -2103,10 +2296,23 @@ impl Focusable for DetentApp {
 }
 
 /// What the scan task reports.
+/// The undo target for the newest journal batch that installed `id`.
+fn journal_target(j: &detent_core::journal::Journal, id: &CandidateId) -> Option<UndoTarget> {
+    j.entries.iter().rev().find_map(|e| {
+        let detent_core::journal::EntryKind::Batch(b) = &e.kind else {
+            return None;
+        };
+        let item = b.items.iter().find(|i| &i.candidate == id)?;
+        j.undo_targets(e.id)
+            .into_iter()
+            .find(|t| t.device == item.device)
+    })
+}
+
 #[derive(Debug)]
 enum ScanMsg {
     Devices(Vec<Device>),
-    Found(Box<Candidate>),
-    Failed(String),
+    InventoryFailed(String),
+    Source(ScanEvent),
     Done,
 }

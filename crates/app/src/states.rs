@@ -109,7 +109,7 @@ impl DetentApp {
             if s == DevState::AppUpdate
                 && let Some((_, v)) = self.backend.app_update_after()
             {
-                self.app_update = AppUpdate::Ready(v);
+                self.app_update = AppUpdate::Ready(v.to_owned());
                 self.update_dot_at = -10.0;
             }
             return;

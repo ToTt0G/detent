@@ -45,6 +45,8 @@ pub(crate) enum Icon {
     Undo,
     /// Remove from the ignored list (10 units).
     Remove,
+    /// Add a driver pack folder (10 units).
+    Add,
 }
 
 /// One part of an icon.
@@ -61,7 +63,7 @@ impl Icon {
     fn units(self) -> f32 {
         match self {
             Self::Nil | Self::MarkTick | Self::MarkDash => 12.0,
-            Self::Minimize | Self::Close | Self::Remove => 10.0,
+            Self::Minimize | Self::Close | Self::Remove | Self::Add => 10.0,
             _ => 24.0,
         }
     }
@@ -154,6 +156,10 @@ impl Icon {
             Self::Remove => vec![
                 Line(vec![(1.0, 1.0), (9.0, 9.0)]),
                 Line(vec![(9.0, 1.0), (1.0, 9.0)]),
+            ],
+            Self::Add => vec![
+                Line(vec![(5.0, 0.5), (5.0, 9.5)]),
+                Line(vec![(0.5, 5.0), (9.5, 5.0)]),
             ],
         }
     }

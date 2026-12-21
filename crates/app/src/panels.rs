@@ -192,7 +192,18 @@ impl DetentApp {
                 } else {
                     0.0
                 };
-                (380.0, 24.0 + 46.0 * 3.0 + g + 54.0 + 44.0)
+                #[allow(clippy::cast_precision_loss, reason = "small counts")]
+                let packs = if self.show_pack_folders() {
+                    4.0 + 32.0 * (self.settings.sources.pack_folders.len() + 1) as f32 + 4.0
+                } else {
+                    0.0
+                };
+                let backups = if self.backend.has_backups() {
+                    54.0
+                } else {
+                    0.0
+                };
+                (380.0, 24.0 + 46.0 * 3.0 + g + packs + backups + 44.0)
             }
             Some(Panel::History) => {
                 // The prototype's plate takes the panel's scrollHeight, which
@@ -264,15 +275,35 @@ impl DetentApp {
                 .on_click(cx.listener(move |this, _, _, cx| {
                     match name {
                         "Restore point" => this.settings.restore_point ^= true,
-                        "Driver packs" => this.settings.driver_packs ^= true,
+                        "Driver packs" => {
+                            let s = &mut this.settings.sources;
+                            if !s.driver_packs
+                                && s.pack_folders.is_empty()
+                                && this.backend.is_real()
+                            {
+                                // Nothing to search yet: pick a folder first.
+                                this.pick_pack_folders(cx);
+                                return;
+                            }
+                            s.driver_packs ^= true;
+                        }
                         _ => this.settings.auto_update ^= true,
                     }
+                    this.settings_changed();
                     cx.notify();
                 }))
         };
         col = col
             .child(sw(self, "Restore point", self.settings.restore_point, cx))
-            .child(sw(self, "Driver packs", self.settings.driver_packs, cx));
+            .child(sw(
+                self,
+                "Driver packs",
+                self.settings.sources.driver_packs,
+                cx,
+            ));
+        if self.show_pack_folders() {
+            col = col.child(self.render_pack_folders(cx));
+        }
         if !self.settings.ignored.is_empty() {
             let mut g = div().px(px(14.0)).pt(px(6.0)).pb(px(8.0)).child(
                 div()
@@ -323,6 +354,7 @@ impl DetentApp {
                                 )
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.settings.ignored.retain(|n| n != &name);
+                                    this.settings_changed();
                                     cx.notify();
                                 })),
                         ),
@@ -333,45 +365,48 @@ impl DetentApp {
         let flash = self.backup_flash.is_some_and(|t0| self.now - t0 < 1.8);
         let fb = self.focusable("backup", cx);
         let fr = self.focusable("restore", cx);
-        col = col.child(
-            div()
-                .flex()
-                .gap(px(8.0))
-                .px(px(14.0))
-                .py(px(8.0))
-                .child(
-                    pill_btn("backup", &t)
-                        .track_focus(&fb)
-                        .role(Role::Button)
-                        .aria_label("Back up drivers")
-                        .child("Back up drivers")
-                        .when(flash, |e| {
-                            e.child(icon(Icon::Check, 14.0, 2.2 * 24.0 / 24.0, t.ok))
-                        })
-                        .on_click(cx.listener(|this, _, _, cx| this.back_up(cx))),
-                )
-                .child(
-                    pill_btn("restorebk", &t)
-                        .track_focus(&fr)
-                        .role(Role::Button)
-                        .aria_label("Restore backup")
-                        .child("Restore backup")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            let newest = this
-                                .backend
-                                .backups()
-                                .first()
-                                .map(|b| HistKey::Backup(b.at.0));
-                            this.open_panel(Some(Panel::History), None);
-                            this.hist_open = newest;
-                            cx.notify();
-                        })),
-                ),
-        );
+        // The helper has no backup request yet: the real app shows none.
+        col = col.when(self.backend.has_backups(), |col| {
+            col.child(
+                div()
+                    .flex()
+                    .gap(px(8.0))
+                    .px(px(14.0))
+                    .py(px(8.0))
+                    .child(
+                        pill_btn("backup", &t)
+                            .track_focus(&fb)
+                            .role(Role::Button)
+                            .aria_label("Back up drivers")
+                            .child("Back up drivers")
+                            .when(flash, |e| {
+                                e.child(icon(Icon::Check, 14.0, 2.2 * 24.0 / 24.0, t.ok))
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| this.back_up(cx))),
+                    )
+                    .child(
+                        pill_btn("restorebk", &t)
+                            .track_focus(&fr)
+                            .role(Role::Button)
+                            .aria_label("Restore backup")
+                            .child("Restore backup")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let newest = this
+                                    .backend
+                                    .backups()
+                                    .first()
+                                    .map(|b| HistKey::Backup(b.at.0));
+                                this.open_panel(Some(Panel::History), None);
+                                this.hist_open = newest;
+                                cx.notify();
+                            })),
+                    ),
+            )
+        });
         col = col.child(sw(self, "Auto-update app", self.settings.auto_update, cx));
         let ver = format!("Detent {}", self.version);
-        let ready = match self.app_update {
-            crate::app::AppUpdate::Ready(v) => Some(v),
+        let ready = match &self.app_update {
+            crate::app::AppUpdate::Ready(v) => Some(v.clone()),
             _ => None,
         };
         let fu = self.focusable("update", cx);
@@ -408,6 +443,125 @@ impl DetentApp {
                             .on_click(cx.listener(|this, _, _, cx| this.apply_update(cx))),
                     )
                 }),
+        )
+    }
+
+    /// The driver pack folders show under the switch while it is on (the
+    /// real app: also so the first folder can be picked).
+    pub(crate) fn show_pack_folders(&self) -> bool {
+        self.settings.sources.driver_packs && self.backend.is_real()
+    }
+
+    /// Opens the folder picker; picked folders are added and packs switched on.
+    pub(crate) fn pick_pack_folders(&mut self, cx: &mut Context<'_, Self>) {
+        let rx = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: true,
+            prompt: None,
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = rx.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                let s = &mut this.settings.sources;
+                for p in paths {
+                    if !s.pack_folders.contains(&p) {
+                        s.pack_folders.push(p);
+                    }
+                }
+                s.driver_packs = !s.pack_folders.is_empty();
+                this.settings_changed();
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// The picked SDIO folders, each with ×, and + to add more.
+    fn render_pack_folders(&mut self, cx: &mut Context<'_, Self>) -> impl IntoElement + use<> {
+        let t = self.theme;
+        let mute = t.p_mute;
+        let ink = t.p_ink;
+        let x_button =
+            |id: (&'static str, usize), glyph: Icon, label: SharedString, f: gpui::FocusHandle| {
+                div()
+                    .id(id)
+                    .role(Role::Button)
+                    .aria_label(label)
+                    .track_focus(&f)
+                    .size(px(28.0))
+                    .flex_none()
+                    .rounded_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .group("x")
+                    .hover(|s| s.bg(t.p_wash))
+                    .child(
+                        div()
+                            .group_hover("x", gpui::Styled::invisible)
+                            .child(icon(glyph, 10.0, 1.6, mute)),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .invisible()
+                            .group_hover("x", gpui::Styled::visible)
+                            .child(icon(glyph, 10.0, 1.6, ink)),
+                    )
+            };
+        let mut g = div().px(px(14.0)).pt(px(4.0)).pb(px(4.0));
+        for (k, path) in self
+            .settings
+            .sources
+            .pack_folders
+            .clone()
+            .into_iter()
+            .enumerate()
+        {
+            let f = self.focusable(&format!("pack{k}"), cx);
+            let shown = path.display().to_string();
+            let label: SharedString = format!("Remove {shown}").into();
+            g =
+                g.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .text_size(px(13.0))
+                        .text_color(mute)
+                        .min_h(px(32.0))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .whitespace_nowrap()
+                                .child(shown),
+                        )
+                        .child(x_button(("unpack", k), Icon::Remove, label, f).on_click(
+                            cx.listener(move |this, _, _, cx| {
+                                let s = &mut this.settings.sources;
+                                s.pack_folders.retain(|p| p != &path);
+                                if s.pack_folders.is_empty() {
+                                    s.driver_packs = false;
+                                }
+                                this.settings_changed();
+                                cx.notify();
+                            }),
+                        )),
+                );
+        }
+        let f = self.focusable("packadd", cx);
+        g.child(
+            div().flex().justify_end().min_h(px(32.0)).child(
+                x_button(("packadd", 0), Icon::Add, "Add a folder".into(), f)
+                    .on_click(cx.listener(|this, _, _, cx| this.pick_pack_folders(cx))),
+            ),
         )
     }
 
@@ -1013,16 +1167,23 @@ impl DetentApp {
                 })
                 .child(icon(Icon::Arrow, 11.0, 1.6, t.p_mute))
                 .child(d.to.clone())
-                .child(div().ml(px(8.0)).child(size.clone()))
+                .when(!size.is_empty(), |e| {
+                    e.child(div().ml(px(8.0)).child(size.clone()))
+                })
                 .into_any_element()
         };
         let sw = m.state_words(i);
         let al = format!(
-            "{}, {}, {size}{}",
+            "{}, {}{}{}",
             d.name,
             match &d.from {
                 Some(f) => format!("{f} to {}", d.to),
                 None => format!("missing, {}", d.to),
+            },
+            if size.is_empty() {
+                String::new()
+            } else {
+                format!(", {size}")
             },
             if sw.is_empty() {
                 String::new()
@@ -1091,7 +1252,7 @@ impl DetentApp {
                     .when(
                         enabled
                             && !matches!(status, Status::Active | Status::Done | Status::Hidden),
-                        |e| e.cursor_pointer(),
+                        gpui::Styled::cursor_pointer,
                     )
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.list_focus = Some(ListKey::Drv(i));
