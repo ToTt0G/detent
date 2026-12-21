@@ -29,7 +29,7 @@ mirror.
 
 ```
             sources (official channels)
-   SDIO torrent · MS Update Catalog · NVIDIA · AMD · Intel DSA · Dell · HP · Lenovo
+   SDIO torrent · MS Update Catalog · NVIDIA · AMD · Intel DSA · Dell · HP · Lenovo · ASUS
                               │  indexers (schedule / on demand)
                               ▼
    ┌───────────────────────── detent-depot ─────────────────────────┐
@@ -60,7 +60,11 @@ extension, and a **payload** (where its files are and how to get them).
 | NVIDIA | Current lookup, plus Studio and other branches through `DriverManualLookup` | 7z SFX, `Display.Driver` only | yes (one private copy) |
 | AMD | `drivers.amd.com/.../version.json` and its per-channel details (`DEV-REV` pairs) | 7z SFX | yes |
 | Intel | `dsadata.intel.com/data/en/data.json` (ZIP) | The package's driver folder; installers that cannot be sliced are listed with the reason, and the PC gets them from Intel | yes (Intel's terms don't allow copies on another server) |
-| Dell, HP, Lenovo | Per-model catalogs, chosen by the subscriber's SMBIOS manufacturer and model | Dell: 7z appended to the EXE; HP: CAB inside the EXE; Lenovo: index only in v1 (Inno Setup) | Dell and HP yes |
+| Dell, HP, Lenovo | Per-model catalogs, chosen by the subscriber's SMBIOS manufacturer and model | Dell: 7z appended to the EXE; HP: SoftPaqs, often 7z self-extractors (older ones hold a CAB); Lenovo: Inno Setup, unpacked with the `inno` crate. A package's INFs that list the offer's ids all go in one bundle | yes |
+| ASUS | Boards: indexed by content (each package is unpacked once and every INF inside becomes an offer). Laptops: ASUS's hardware-id lists per model | The package's INFs, as above | yes |
+
+MSI, Gigabyte and ASRock are left out: their download sites are
+bot-protected, and Detent doesn't get around that.
 
 Each source can be switched off, and each one's storage choice can be
 changed in `depot.toml`.
@@ -336,6 +340,11 @@ Settings for `serve` can also come from the environment:
   Clients percent-encode the id as one path segment in
   `GET /v1/offers/{id}` (`sdio%3ADP_WLAN%2Fx64%2Fwifi.inf`); the server
   also accepts a raw `/`.
+- A bundle can hold several INFs: a vendor package often has one per
+  device family, and its offer lists all their ids. The manifest's `inf`
+  is the one that lists the most of them; `infs` (present only when there
+  is more than one) lists them all, `inf` first. The PC installs the one
+  that lists the device's hardware id.
 - Errors are `ApiError` JSON. 401 `bad_token` means re-pair; 429
   `too_many` means wait (a pairing lockout, or more than 4 long-polls from
   one PC).
@@ -399,8 +408,7 @@ source implements them:
 ## Not in v1
 
 - WSUS server-to-server sync, as a bulk alternative to catalog scraping.
-- Lenovo payloads (Inno Setup extraction).
-- ASUS boards, Realtek, MSI, Gigabyte and ASRock, which have no usable feeds.
+- Realtek, which has no usable feed.
 - Signal messages from the depot.
 - Several depots per PC.
 - A depot serving Detent's own updates.
