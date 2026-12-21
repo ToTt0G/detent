@@ -1,0 +1,25 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.10.0.schema.json
+PackageIdentifier: Detent.Detent
+PackageVersion: "{{VERSION}}"
+PackageLocale: en-US
+Publisher: The Detent project
+PublisherUrl: https://github.com/detent-app
+PublisherSupportUrl: https://github.com/detent-app/detent/issues
+PackageName: Detent
+PackageUrl: https://github.com/detent-app/detent
+License: GPL-3.0-or-later
+LicenseUrl: https://github.com/detent-app/detent/blob/main/LICENSE
+ShortDescription: Free, open-source Windows driver updater. Drivers never change unless you click.
+Description: |-
+  Detent scans your PC for newer drivers from Windows Update, shows what it
+  would change, and installs only what you choose, one driver at a time,
+  with a restore point first. No telemetry, no upsells, no scheduled installs.
+Moniker: detent
+Tags:
+  - drivers
+  - driver-updater
+  - windows-update
+  - open-source
+ReleaseNotesUrl: https://github.com/detent-app/detent/releases/tag/v{{VERSION}}
+ManifestType: defaultLocale
+ManifestVersion: 1.10.0
