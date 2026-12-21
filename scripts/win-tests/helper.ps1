@@ -168,13 +168,41 @@ $refused = Select-String -Path "$env:TEMP\detent-helper-fake\helper.log" -Patter
 Result 'a client from another directory is disconnected' ("$o" -match '^ERROR' -and "$o" -notmatch 'not running' -and $refused) "$o"
 Remove-Item $else -Recurse -Force -ErrorAction SilentlyContinue   # may be held briefly (e.g. by antivirus)
 
+# --- a helper started hidden ------------------------------------------------
+# As 0.2.0 started the elevated one. `pipe_probe ensure` uses a default
+# STARTUPINFO, so its helper would show the window whatever the code does.
+Stop-TestHelper
+[void](Start-Helper @('--fake', '--test-unelevated'))
+$deadline = (Get-Date).AddSeconds(15)
+do {
+    $o = & "$Dir\pipe_probe.exe" status
+    if ("$o" -match '^OK Idle') { break }
+    Start-Sleep -Milliseconds 200
+} while ((Get-Date) -lt $deadline)
+Result 'a helper started hidden serves the pipe' ("$o" -match '^OK Idle') "$o"
+
 # --- decline ----------------------------------------------------------------
 $probe = Start-Probe 'install' "$Dir\probe-decline.txt"
-$w = Find-Dialog 60
-Result 'confirmation window appears' ($null -ne $w)
-# UI Automation may list a hidden window, so ask Windows itself.
-$h = if ($w) { [IntPtr]$w.Current.NativeWindowHandle } else { [Detent.Win]::FindWindowW('#32770', 'Detent') }
-Result 'confirmation window is visible though the helper was started hidden' ($h -ne [IntPtr]::Zero -and [Detent.Win]::IsWindowVisible($h)) "hwnd $h"
+# Plain Win32 first: UI Automation or SetForegroundWindow might reveal it.
+$h = [IntPtr]::Zero
+$deadline = (Get-Date).AddSeconds(60)
+while ($h -eq [IntPtr]::Zero -and (Get-Date) -lt $deadline) {
+    $h = [Detent.Win]::FindWindowW('#32770', 'Detent')
+    Start-Sleep -Milliseconds 20
+}
+$visible = $false
+$deadline = (Get-Date).AddSeconds(5)
+while ($h -ne [IntPtr]::Zero -and -not $visible -and (Get-Date) -lt $deadline) {
+    $visible = [Detent.Win]::IsWindowVisible($h)
+    Start-Sleep -Milliseconds 50
+}
+Result 'confirmation window appears' ($h -ne [IntPtr]::Zero)
+Result 'confirmation window is visible though the helper was started hidden' $visible "hwnd $h"
+if ($h -ne [IntPtr]::Zero -and -not $visible) {
+    # Cancel the unseen window so the run goes on.
+    [void][Detent.Win]::SendMessageW($h, 0x466, [IntPtr]2, [IntPtr]::Zero)
+}
+$w = if ($visible) { Find-Dialog 5 } else { $null }
 if ($w) {
     $text = Dialog-Text $w
     Result 'window lists the drivers and who asked' ($text -match 'Install \d+ drivers\?' -and $text -match 'command line') $text
