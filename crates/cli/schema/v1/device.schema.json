@@ -179,7 +179,9 @@
         "install_event",
         "install",
         "undo",
-        "error"
+        "error",
+        "depot",
+        "notify"
       ],
       "type": "string"
     },
@@ -229,6 +231,11 @@
         {
           "const": "nvidia",
           "description": "NVIDIA's driver lookup.",
+          "type": "string"
+        },
+        {
+          "const": "depot",
+          "description": "The person's own driver server (`detent depot pair`).",
           "type": "string"
         }
       ]

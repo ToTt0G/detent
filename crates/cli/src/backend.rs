@@ -15,7 +15,10 @@
 //!
 //! The CLI is never elevated and never installs anything itself.
 
-use std::sync::{Arc, Mutex};
+use std::{
+    path::PathBuf,
+    sync::{Arc, Mutex},
+};
 
 use detent_core::{
     DeviceInstanceId,
@@ -31,8 +34,10 @@ use detent_core::{
     runner::{BatchEvent, BatchReport, LocalRunner, RunnerOptions},
     source::{BatchHandle, BatchRunner, Inventory, RollbackOutcome, Source},
 };
-use detent_ipc::ClientKind;
+use detent_ipc::{ClientKind, DepotLogin};
+use detent_sdio::matcher::Target;
 use detent_sources::Settings;
+use detent_wu::system::SystemFacts;
 use futures::{FutureExt, StreamExt, channel::mpsc, future::BoxFuture};
 
 #[cfg(windows)]
@@ -76,6 +81,45 @@ pub trait Backend: Send + Sync {
         entry: EntryId,
         client: ClientKind,
     ) -> BoxFuture<'_, Result<Vec<DeviceUndo>, CliError>>;
+
+    /// The settings file `detent depot` and `detent notify` read and
+    /// change; `None` when there is none to change (fakes without
+    /// `DETENT_SETTINGS`).
+    fn settings_file(&self) -> Option<PathBuf> {
+        None
+    }
+
+    /// Sets (after the person allows it in the helper's window) or clears
+    /// the driver server Detent's helper installs from. Returns its address
+    /// as the helper keeps it. Blocks.
+    fn set_depot(&self, _login: Option<DepotLogin>) -> Result<Option<String>, CliError> {
+        Err(CliError::unavailable(
+            "No helper to keep a driver server here",
+        ))
+    }
+
+    /// This PC as the driver server sees it: the matching target and the
+    /// system facts (SMBIOS). The default is a made-up Windows 11 PC.
+    fn this_pc(&self) -> (Target, SystemFacts) {
+        (
+            Target::for_system(Some(26100), Some(false), None),
+            SystemFacts {
+                build: Some(26100),
+                ..SystemFacts::default()
+            },
+        )
+    }
+
+    /// This PC's name, for the driver server's device list.
+    fn device_name(&self) -> String {
+        "FAKE-PC".into()
+    }
+
+    /// Whether Windows notifications and scheduled tasks are real here
+    /// (not with `--fake`).
+    fn desktop(&self) -> bool {
+        false
+    }
 }
 
 /// How one device of an undone entry went.
@@ -99,6 +143,10 @@ pub struct FakeBackend {
     /// Install, undo and read history through the helper's test mode
     /// instead of in-process fakes.
     test_helper: bool,
+    /// The settings file for `depot` and `notify` (`DETENT_SETTINGS`).
+    settings_file: Option<PathBuf>,
+    /// The helper's driver server, when there is no test helper.
+    depot: Mutex<Option<String>>,
 }
 
 impl std::fmt::Debug for FakeBackend {
@@ -137,7 +185,17 @@ impl FakeBackend {
             installer,
             journal: Arc::new(Mutex::new(journal)),
             test_helper: false,
+            settings_file: None,
+            depot: Mutex::new(None),
         }
+    }
+
+    /// Lets `detent depot` and `detent notify` use the settings file at
+    /// `path` (the fakes' other commands never read it).
+    #[must_use]
+    pub fn with_settings_file(mut self, path: PathBuf) -> Self {
+        self.settings_file = Some(path);
+        self
     }
 
     /// Sends installs and rollbacks to the helper's `--fake
@@ -243,6 +301,40 @@ impl Backend for FakeBackend {
         if self.test_helper {
             return helper_rollback_entry(HelperMode::TestUnelevated, entry, client);
         }
+        self.fake_rollback_entry(entry)
+    }
+
+    fn settings_file(&self) -> Option<PathBuf> {
+        self.settings_file.clone()
+    }
+
+    fn set_depot(&self, login: Option<DepotLogin>) -> Result<Option<String>, CliError> {
+        if self.test_helper {
+            return helper_set_depot(HelperMode::TestUnelevated, login);
+        }
+        // Like the helper: the address in canonical form.
+        let url = match login {
+            Some(l) => Some(
+                detent_sources::depot::Endpoint::parse(&l.url)
+                    .map_err(CliError::usage)?
+                    .base(),
+            ),
+            None => None,
+        };
+        *self
+            .depot
+            .lock()
+            .map_err(|_| CliError::error("the fake helper is unusable after a crash"))? =
+            url.clone();
+        Ok(url)
+    }
+}
+
+impl FakeBackend {
+    fn fake_rollback_entry(
+        &self,
+        entry: EntryId,
+    ) -> BoxFuture<'_, Result<Vec<DeviceUndo>, CliError>> {
         async move {
             let mut j = self.journal_lock()?;
             let targets = one_per_device(j.undo_targets(entry));
@@ -538,6 +630,26 @@ fn helper_rollback_entry(
     futures::future::ready(Err(not_windows())).boxed()
 }
 
+/// Asks the helper to set or clear its driver server (its window asks the
+/// person first for a new server).
+#[cfg(windows)]
+fn helper_set_depot(
+    mode: HelperMode,
+    login: Option<DepotLogin>,
+) -> Result<Option<String>, CliError> {
+    helper_client(mode, ClientKind::Cli)?
+        .set_depot(login)
+        .map_err(|e| helper_error(&e))
+}
+
+#[cfg(not(windows))]
+fn helper_set_depot(
+    _mode: HelperMode,
+    _login: Option<DepotLogin>,
+) -> Result<Option<String>, CliError> {
+    Err(not_windows())
+}
+
 /// The journal the helper writes: `%ProgramData%\Detent\journal.json`
 /// (admin-only writable, readable by users), or the test helper's copy.
 fn helper_journal(mode: HelperMode) -> Result<Journal, CliError> {
@@ -610,7 +722,7 @@ impl Backend for SystemBackend {
     fn sources(&self) -> Result<Vec<Arc<dyn Source>>, CliError> {
         // Policy offers driver packs only for devices without a working driver.
         Ok(detent_sources::build(
-            &self.settings().sources,
+            &self.settings(),
             &detent_sources::target::this_pc(),
         ))
     }
@@ -647,6 +759,32 @@ impl Backend for SystemBackend {
         client: ClientKind,
     ) -> BoxFuture<'_, Result<Vec<DeviceUndo>, CliError>> {
         helper_rollback_entry(HelperMode::Real, entry, client)
+    }
+
+    fn settings_file(&self) -> Option<PathBuf> {
+        detent_sources::settings::default_path()
+    }
+
+    fn set_depot(&self, login: Option<DepotLogin>) -> Result<Option<String>, CliError> {
+        helper_set_depot(HelperMode::Real, login)
+    }
+
+    fn this_pc(&self) -> (Target, SystemFacts) {
+        (
+            detent_sources::target::this_pc(),
+            detent_wu::system::system_facts_blocking(),
+        )
+    }
+
+    fn device_name(&self) -> String {
+        std::env::var("COMPUTERNAME")
+            .ok()
+            .filter(|n| !n.trim().is_empty())
+            .unwrap_or_else(|| "Windows PC".into())
+    }
+
+    fn desktop(&self) -> bool {
+        cfg!(windows)
     }
 }
 

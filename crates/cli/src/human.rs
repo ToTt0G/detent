@@ -6,9 +6,9 @@
 use std::fmt::Write as _;
 
 use crate::views::{
-    CategoryJson, DeviceJson, DeviceStatus, EntryJson, EntryKindJson, HistoryData, InstallData,
-    InstallEventJson, OutcomeJson, PlanItemJson, RestorePointState, ResultOutcomeJson, ScanData,
-    UndoData, UpdatesData,
+    CategoryJson, DepotData, DeviceJson, DeviceStatus, EntryJson, EntryKindJson, HistoryData,
+    InstallData, InstallEventJson, NotifyData, OutcomeJson, PlanItemJson, RestorePointState,
+    ResultOutcomeJson, ScanData, UndoData, UpdatesData,
 };
 
 /// Removes control characters (escape sequences, newlines), Unicode
@@ -210,6 +210,91 @@ fn source_label(s: crate::views::SourceJson) -> &'static str {
         crate::views::SourceJson::Pack => "driver packs",
         crate::views::SourceJson::Catalog => "Microsoft Update Catalog",
         crate::views::SourceJson::Nvidia => "NVIDIA",
+        crate::views::SourceJson::Depot => "driver server",
+    }
+}
+
+/// Which `detent depot` command printed [`DepotData`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DepotAction {
+    Pair,
+    Status,
+    Unpair,
+}
+
+fn server_words(d: &DepotData) -> String {
+    let url = d.url.as_deref().map(clean).unwrap_or_default();
+    match d.name.as_deref().map(clean).filter(|n| !n.is_empty()) {
+        Some(n) => format!("{n} ({url})"),
+        None => url,
+    }
+}
+
+/// `detent depot pair | status | unpair`.
+#[must_use]
+pub fn depot(d: &DepotData, action: DepotAction) -> String {
+    let mut out = String::new();
+    match action {
+        DepotAction::Pair => {
+            let _ = writeln!(out, "Paired with {}.", server_words(d));
+            out.push_str(
+                "Updates now come from Windows Update and this driver server. The catalog, \
+                 NVIDIA and driver packs are off; turn them back on in Settings.\n",
+            );
+            if d.notify {
+                out.push_str("Detent will tell you when new drivers are ready.\n");
+            }
+        }
+        DepotAction::Status if !d.paired => out.push_str("No driver server is paired.\n"),
+        DepotAction::Status => {
+            let _ = writeln!(out, "Driver server: {}", server_words(d));
+            if let Some(id) = &d.device_id {
+                let _ = writeln!(out, "This PC: {}", clean(id));
+            }
+            let _ = writeln!(
+                out,
+                "Notifications: {}",
+                if d.notify { "on" } else { "off" }
+            );
+            match (d.reachable, &d.version) {
+                (Some(true), Some(v)) => {
+                    let _ = writeln!(out, "Reachable: yes (version {})", clean(v));
+                }
+                (Some(true), None) => out.push_str("Reachable: yes\n"),
+                _ => out.push_str("Reachable: no\n"),
+            }
+        }
+        DepotAction::Unpair => match &d.url {
+            Some(u) => {
+                let _ = writeln!(
+                    out,
+                    "Unpaired from {}. Your earlier source settings are back.",
+                    clean(u)
+                );
+            }
+            None => out.push_str("No driver server was paired.\n"),
+        },
+    }
+    for n in &d.notes {
+        let _ = writeln!(out, "Note: {}", clean(n));
+    }
+    out
+}
+
+/// `detent notify`.
+#[must_use]
+pub fn notify(d: &NotifyData) -> String {
+    if let Some(on) = d.task_installed {
+        return if on {
+            "Detent will check for new drivers at logon and every 4 hours.\n".into()
+        } else {
+            "Detent no longer checks for new drivers on its own.\n".into()
+        };
+    }
+    match (&d.message, d.checked) {
+        (Some(m), _) => format!("{}\n", clean(m)),
+        (None, true) => "No new drivers.\n".into(),
+        (None, false) => "No driver server is paired, or notifications are off.\n".into(),
     }
 }
 

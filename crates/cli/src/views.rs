@@ -81,6 +81,8 @@ pub enum Kind {
     Install,
     Undo,
     Error,
+    Depot,
+    Notify,
 }
 
 /// A `--json` document's data, with its kind and untrusted-text paths.
@@ -223,6 +225,8 @@ pub enum SourceJson {
     Catalog,
     /// NVIDIA's driver lookup.
     Nvidia,
+    /// The person's own driver server (`detent depot pair`).
+    Depot,
 }
 
 /// Why an update is offered.
@@ -436,6 +440,7 @@ impl From<&OfferedUpdate> for UpdateJson {
                 CandidateSource::Pack { .. } => SourceJson::Pack,
                 CandidateSource::Catalog { .. } => SourceJson::Catalog,
                 CandidateSource::Nvidia { .. } => SourceJson::Nvidia,
+                CandidateSource::Depot { .. } => SourceJson::Depot,
             },
             signer: c.signer.into(),
             reason: o.reason.into(),
@@ -1217,6 +1222,64 @@ impl Document for ErrorData {
     }
 }
 
+// ---------------------------------------------------------------- depot
+
+/// `detent depot pair | status | unpair`: the driver server this PC uses.
+#[derive(Debug, Clone, Default, Serialize, JsonSchema)]
+pub struct DepotData {
+    /// Whether a driver server is paired (after this command).
+    pub paired: bool,
+    /// Its address, `http://host:port` or `https://host:port`.
+    pub url: Option<String>,
+    /// Its name, as it said when pairing. Untrusted text.
+    pub name: Option<String>,
+    /// This PC's id at the driver server.
+    pub device_id: Option<String>,
+    /// Whether new drivers are announced (the scheduled `detent notify`).
+    pub notify: bool,
+    /// `status` only: whether it answered just now.
+    pub reachable: Option<bool>,
+    /// `status` only: its version, when it answered. Untrusted text.
+    pub version: Option<String>,
+    /// Things worth knowing (a step that could not be done). Untrusted
+    /// text (may quote Windows or the server).
+    pub notes: Vec<String>,
+}
+
+impl Document for DepotData {
+    const KIND: Kind = Kind::Depot;
+    const UNTRUSTED: &'static [&'static str] = &["data.name", "data.version", "data.notes[]"];
+    fn sanitize(&mut self) {
+        sanitize_opt(&mut self.name);
+        sanitize_opt(&mut self.version);
+        self.notes.iter_mut().for_each(sanitize_str);
+    }
+}
+
+/// `detent notify`: what was announced.
+#[derive(Debug, Clone, Default, Serialize, JsonSchema)]
+pub struct NotifyData {
+    /// Whether it asked the driver server (paired, notifications on).
+    pub checked: bool,
+    /// The notification's text, when there were new drivers. Untrusted
+    /// text (names devices).
+    pub message: Option<String>,
+    /// Whether the message was shown as a Windows notification (with
+    /// `--fake` it is only printed).
+    pub shown: bool,
+    /// After `--install-task` / `--remove-task`: whether the scheduled task
+    /// is installed.
+    pub task_installed: Option<bool>,
+}
+
+impl Document for NotifyData {
+    const KIND: Kind = Kind::Notify;
+    const UNTRUSTED: &'static [&'static str] = &["data.message"];
+    fn sanitize(&mut self) {
+        sanitize_opt(&mut self.message);
+    }
+}
+
 /// The JSON Schema of every document, as `(file stem, schema)`. These are
 /// the files in `crates/cli/schema/v1/`; a golden test keeps them current.
 #[must_use]
@@ -1241,6 +1304,8 @@ pub fn schemas() -> Vec<(&'static str, serde_json::Value)> {
         one::<InstallData>("install"),
         one::<UndoData>("undo"),
         one::<ErrorData>("error"),
+        one::<DepotData>("depot"),
+        one::<NotifyData>("notify"),
     ]
 }
 
@@ -1265,6 +1330,8 @@ mod tests {
         }
         check::<ScanData>();
         check::<UpdatesData>();
+        check::<DepotData>();
+        check::<NotifyData>();
         check::<DeviceData>();
         check::<HistoryData>();
         check::<InstallEventData>();

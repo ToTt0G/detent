@@ -103,6 +103,12 @@ pub enum Command {
     },
     /// Show what Detent has changed.
     History,
+    /// Use your own driver server (see docs/DEPOT.md).
+    #[command(subcommand)]
+    Depot(DepotCommand),
+    /// Tell you about new drivers on your driver server (one Windows
+    /// notification); --install-task runs this at logon and every 4 hours.
+    Notify(NotifyArgs),
     /// Run the MCP server on stdin/stdout (read-only unless --allow-install).
     Mcp {
         /// Also offer install_updates and undo_last. Each install still waits
@@ -110,6 +116,35 @@ pub enum Command {
         #[arg(long)]
         allow_install: bool,
     },
+}
+
+/// `detent depot` subcommands.
+#[derive(Subcommand, Debug, Clone, PartialEq, Eq)]
+pub enum DepotCommand {
+    /// Pair with a driver server: the detent://pair link it printed, or its
+    /// address and pairing code. Detent's helper asks you to allow the
+    /// server.
+    Pair {
+        /// `detent://pair?url=…&code=…`, or the address then the code.
+        #[arg(value_name = "LINK | URL CODE", num_args = 1..=2, required = true)]
+        link: Vec<String>,
+    },
+    /// Show the paired driver server and whether it answers.
+    Status,
+    /// Stop using the driver server; your earlier source settings come back.
+    Unpair,
+}
+
+/// `detent notify` arguments.
+#[derive(Args, Debug, Clone, PartialEq, Eq, Default)]
+pub struct NotifyArgs {
+    /// Run `detent notify` at logon and every 4 hours (a scheduled task for
+    /// you only; no admin rights).
+    #[arg(long, conflicts_with = "remove_task")]
+    pub install_task: bool,
+    /// Remove that scheduled task.
+    #[arg(long)]
+    pub remove_task: bool,
 }
 
 /// `detent install` arguments.
@@ -248,6 +283,48 @@ mod tests {
                 allow_install: true
             }
         );
+    }
+
+    #[test]
+    fn depot_and_notify() {
+        assert_eq!(
+            parse(&["depot", "pair", "detent://pair?url=http://d&code=X"])
+                .unwrap()
+                .command,
+            Command::Depot(DepotCommand::Pair {
+                link: vec!["detent://pair?url=http://d&code=X".into()]
+            })
+        );
+        let Command::Depot(DepotCommand::Pair { link }) =
+            parse(&["depot", "pair", "http://d:8740", "ABCD-1234"])
+                .unwrap()
+                .command
+        else {
+            panic!("not pair")
+        };
+        assert_eq!(link, ["http://d:8740", "ABCD-1234"]);
+        assert!(parse(&["depot", "pair"]).is_err());
+        assert!(parse(&["depot", "pair", "a", "b", "c"]).is_err());
+        assert_eq!(
+            parse(&["depot", "status"]).unwrap().command,
+            Command::Depot(DepotCommand::Status)
+        );
+        assert_eq!(
+            parse(&["depot", "unpair"]).unwrap().command,
+            Command::Depot(DepotCommand::Unpair)
+        );
+        assert_eq!(
+            parse(&["notify"]).unwrap().command,
+            Command::Notify(NotifyArgs::default())
+        );
+        assert!(matches!(
+            parse(&["notify", "--install-task"]).unwrap().command,
+            Command::Notify(NotifyArgs {
+                install_task: true,
+                remove_task: false
+            })
+        ));
+        assert!(parse(&["notify", "--install-task", "--remove-task"]).is_err());
     }
 
     #[test]

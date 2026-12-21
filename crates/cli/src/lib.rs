@@ -5,6 +5,8 @@
 //! ```text
 //! detent scan | updates | install <id>… [--all] [--skip <id|category>…] [--category <name>…]
 //!        | undo [<batch>] | history | mcp [--allow-install]
+//!        | depot pair <link | url code> | depot status | depot unpair
+//!        | notify [--install-task | --remove-task]
 //! ```
 //!
 //! - [`args`]: the command line (clap).
@@ -13,6 +15,8 @@
 //! - [`views`]: the `--json` contract (versioned, JSON Schema in `schema/`).
 //! - [`human`]: output for people.
 //! - [`mcp`]: `detent mcp`, an MCP server on stdio (`rmcp`).
+//! - [`depot`]: `detent depot` and `detent notify` (the person's own driver
+//!   server; not offered over MCP).
 //!
 //! The CLI never runs elevated and never installs anything itself: installs
 //! and rollbacks are requests to the elevated helper, which shows its own
@@ -22,6 +26,7 @@
 
 pub mod args;
 pub mod backend;
+pub mod depot;
 pub mod error;
 pub mod human;
 pub mod mcp;
@@ -34,7 +39,7 @@ use std::{io::Write, sync::Arc};
 use detent_ipc::ClientKind;
 
 use crate::{
-    args::{Cli, Command},
+    args::{Cli, Command, DepotCommand},
     backend::{Backend, FakeBackend, SystemBackend},
     error::{CliError, Exit},
     ops::{InstallOptions, Request},
@@ -64,10 +69,17 @@ impl std::fmt::Debug for Io<'_> {
 #[must_use]
 pub fn backend_for(cli: &Cli) -> Arc<dyn Backend> {
     match cli.fake {
-        Some(set) if cli.test_helper => {
-            Arc::new(FakeBackend::new(set, cli.fake_timing).with_test_helper())
+        Some(set) => {
+            let mut b = FakeBackend::new(set, cli.fake_timing);
+            if cli.test_helper {
+                b = b.with_test_helper();
+            }
+            // `depot` and `notify` change only this file with --fake.
+            if let Some(p) = std::env::var_os("DETENT_SETTINGS") {
+                b = b.with_settings_file(p.into());
+            }
+            Arc::new(b)
         }
-        Some(set) => Arc::new(FakeBackend::new(set, cli.fake_timing)),
         None => Arc::new(SystemBackend),
     }
 }
@@ -243,6 +255,32 @@ async fn command(cli: &Cli, backend: &dyn Backend, io: &mut Io<'_>) -> Result<Ex
                 print_doc(io.out, &label, data, true)?;
             } else {
                 write(io.out, &human::history(&data))?;
+            }
+            Ok(Exit::Ok)
+        }
+        Command::Depot(d) => {
+            let (data, action) = match d {
+                DepotCommand::Pair { link } => {
+                    (depot::pair(backend, link)?, human::DepotAction::Pair)
+                }
+                DepotCommand::Status => (depot::status(backend)?, human::DepotAction::Status),
+                DepotCommand::Unpair => (depot::unpair(backend)?, human::DepotAction::Unpair),
+            };
+            if cli.json {
+                print_doc(io.out, &label, data, true)?;
+            } else {
+                write(io.out, &human::depot(&data, action))?;
+            }
+            Ok(Exit::Ok)
+        }
+        Command::Notify(a) => {
+            let data = depot::notify(backend, a, || {
+                futures::executor::block_on(ops::devices(backend))
+            })?;
+            if cli.json {
+                print_doc(io.out, &label, data, true)?;
+            } else {
+                write(io.out, &human::notify(&data))?;
             }
             Ok(Exit::Ok)
         }

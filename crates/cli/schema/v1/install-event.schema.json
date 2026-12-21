@@ -237,7 +237,9 @@
         "install_event",
         "install",
         "undo",
-        "error"
+        "error",
+        "depot",
+        "notify"
       ],
       "type": "string"
     },
