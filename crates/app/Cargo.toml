@@ -16,6 +16,19 @@ path = "src/main.rs"
 detent-core = { workspace = true, features = ["fake"] }
 gpui.workspace = true
 gpui_platform.workspace = true
+futures.workspace = true
+futures-timer.workspace = true
+anyhow = "1"
+# Live-region politeness for screen readers (gpui re-exports the rest of accesskit's types).
+accesskit = "0.24"
+
+[target.'cfg(windows)'.dependencies]
+# Reads the "Show animations in Windows" setting (reduced motion).
+windows = { version = "0.62", features = ["Win32_UI_WindowsAndMessaging"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# Linux is for development renders only (Xvfb); without a backend no window opens.
+gpui_platform = { workspace = true, features = ["x11"] }
 
 [build-dependencies]
 detent-winres.workspace = true
