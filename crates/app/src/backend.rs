@@ -15,6 +15,7 @@ use std::{
 };
 
 use detent_core::{
+    InstalledDriver, UntrustedText,
     batch::BatchPlan,
     device::Device,
     fake::{FakeConfig, FakeInstaller, FakeScenario},
@@ -29,7 +30,6 @@ use detent_core::{
         BatchHandle, BatchRunner, Failure, FailureKind, Installer, Inventory, RollbackOutcome,
         Source,
     },
-    InstalledDriver, UntrustedText,
 };
 use futures::{FutureExt, future::BoxFuture};
 
@@ -97,7 +97,9 @@ pub(crate) struct Backend {
 
 impl std::fmt::Debug for Backend {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Backend").field("kind", &self.kind).finish_non_exhaustive()
+        f.debug_struct("Backend")
+            .field("kind", &self.kind)
+            .finish_non_exhaustive()
     }
 }
 
@@ -168,7 +170,13 @@ impl Backend {
             .iter()
             .filter(|c| driver_packs || c.source.kind() != detent_core::device::SourceKind::Pack)
             .cloned();
-        policy::evaluate_all(devices, found, &Blocklist::default(), PolicyOptions::default()).offered
+        policy::evaluate_all(
+            devices,
+            found,
+            &Blocklist::default(),
+            PolicyOptions::default(),
+        )
+        .offered
     }
 
     /// Device names the user asked never to be offered again. The fake
@@ -304,7 +312,9 @@ impl Backend {
             backups
                 .lock()
                 .map_err(|_| Failure::new(FailureKind::Other, "backups unavailable", false))?
-                .push(Backup { at: Timestamp::now() });
+                .push(Backup {
+                    at: Timestamp::now(),
+                });
             Ok(())
         }
         .boxed()
@@ -404,7 +414,12 @@ fn past_journal(now: u64) -> Journal {
         restore_point: RestorePointStatus::Created { sequence: 98 },
         items: vec![
             item(1, "NVIDIA GeForce RTX 4070", "561.09", "566.36"),
-            item(2, "Realtek High Definition Audio", "6.0.9500.1", "6.0.9549.1"),
+            item(
+                2,
+                "Realtek High Definition Audio",
+                "6.0.9500.1",
+                "6.0.9549.1",
+            ),
         ],
         reboot_pending: false,
     });

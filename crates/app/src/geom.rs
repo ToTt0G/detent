@@ -268,9 +268,7 @@ pub(crate) fn layout(ring: &Ring, dims: &Dims, p: &LayoutParams, lens: Option<&L
         }
     };
     let ngroups = ring.groups.len();
-    let zoomed = p
-        .zoom
-        .filter(|&z| p.level == Level::Groups && z < ngroups);
+    let zoomed = p.zoom.filter(|&z| p.level == Level::Groups && z < ngroups);
     #[allow(clippy::cast_precision_loss, reason = "small counts")]
     if let Some(z) = zoomed {
         let zg = &ring.groups[z];
@@ -302,7 +300,11 @@ pub(crate) fn layout(ring: &Ring, dims: &Dims, p: &LayoutParams, lens: Option<&L
         }
         out.stub = Some((270.0 - stub, 270.0));
     } else {
-        let total = if p.single && !p.single_done { 120.0 } else { 360.0 } - p.seek;
+        let total = if p.single && !p.single_done {
+            120.0
+        } else {
+            360.0
+        } - p.seek;
         let ggap = if p.single {
             0.0
         } else if p.level == Level::Groups {
@@ -365,7 +367,10 @@ pub(crate) fn layout(ring: &Ring, dims: &Dims, p: &LayoutParams, lens: Option<&L
     if let Some(lens) = lens {
         let (target, now) = match lens {
             Lens::Driver { hot, mid, .. } => (*mid, out.slot[*hot].map(|(s, e)| (s + e) / 2.0)),
-            Lens::Group { group, mid, .. } => (*mid, group_span(ring, &out, *group).map(|(s, e)| (s + e) / 2.0)),
+            Lens::Group { group, mid, .. } => (
+                *mid,
+                group_span(ring, &out, *group).map(|(s, e)| (s + e) / 2.0),
+            ),
         };
         if let Some(now) = now {
             let d = target - now;
@@ -517,7 +522,11 @@ pub(crate) fn hit(
             return Some(k);
         }
         let m = (s + e) / 2.0;
-        let dd = (a - m).abs().min((a - 360.0 - m).abs()).min((a + 360.0 - m).abs()) - (e - s) / 2.0;
+        let dd = (a - m)
+            .abs()
+            .min((a - 360.0 - m).abs())
+            .min((a + 360.0 - m).abs())
+            - (e - s) / 2.0;
         if dd < bd {
             bd = dd;
             best = Some(k);
@@ -568,7 +577,10 @@ pub(crate) fn columns(keys: &[Key], rest: &Layout, cap: usize) -> Columns {
         }
         let back = arr.contains(&Key::Back);
         let ds: Vec<Key> = arr.into_iter().filter(|&k| k != Key::Back).collect();
-        let room = per.saturating_sub(1 + usize::from(back)).max(1).min(ds.len());
+        let room = per
+            .saturating_sub(1 + usize::from(back))
+            .max(1)
+            .min(ds.len());
         out.keys.extend_from_slice(&ds[..room]);
         out.keys.push(Key::More(side));
         let folded = ds[room..].to_vec();
@@ -635,7 +647,11 @@ pub(crate) fn place_labels(
         let mut arr: Vec<&mut Item> = items.iter_mut().filter(|o| o.side == side).collect();
         arr.sort_by(|a, b| a.y.total_cmp(&b.y));
         for j in 0..arr.len() {
-            let floor = if j > 0 { arr[j - 1].ly + LABEL_PITCH } else { top };
+            let floor = if j > 0 {
+                arr[j - 1].ly + LABEL_PITCH
+            } else {
+                top
+            };
             arr[j].ly = arr[j].y.max(floor);
         }
         for j in (0..arr.len()).rev() {
@@ -700,7 +716,10 @@ pub(crate) fn fit(text: &str, max_w: f32, mut measure: impl FnMut(&str) -> f32) 
         let mut head = n.saturating_sub(tail);
         // Start the tail on a whole word when one begins nearby.
         let from = len.saturating_sub(tail + 4);
-        if let Some(sp) = chars[from..].iter().position(|&c| c == ' ').map(|p| p + from)
+        if let Some(sp) = chars[from..]
+            .iter()
+            .position(|&c| c == ' ')
+            .map(|p| p + from)
             && sp > 0
             && sp + tail < len + 3
             && len - sp > 3
@@ -947,7 +966,10 @@ pub(crate) fn glyph(g: Glyph, x: f32, y: f32, s: f32) -> (Vec<Vec<Pt>>, Vec<(Pt,
             ],
             vec![],
         ),
-        Glyph::Bang => (vec![vec![p(0.0, -4.6), p(0.0, 0.8)]], vec![(p(0.0, 4.4), 1.15 * s)]),
+        Glyph::Bang => (
+            vec![vec![p(0.0, -4.6), p(0.0, 0.8)]],
+            vec![(p(0.0, 4.4), 1.15 * s)],
+        ),
         Glyph::Power => {
             let mut ring = Vec::new();
             arc_pts(
@@ -1177,7 +1199,10 @@ mod tests {
         assert_eq!(hit(&d, x, y, &keys, &rest, None), None);
         // Stickiness: within 12 % past the edge the hovered arc keeps the hit.
         let (x, y) = d.polar(d.r, 2.0);
-        assert_eq!(hit(&d, x, y, &keys, &rest, Some(Key::Driver(0))), Some(Key::Driver(0)));
+        assert_eq!(
+            hit(&d, x, y, &keys, &rest, Some(Key::Driver(0))),
+            Some(Key::Driver(0))
+        );
         assert_eq!(hit(&d, x, y, &keys, &rest, None), Some(Key::Driver(1)));
     }
 
@@ -1205,7 +1230,11 @@ mod tests {
         let cols = columns(&keys, &rest, 8);
         assert!(cols.keys.contains(&Key::More(Side::Right)));
         assert!(cols.keys.contains(&Key::More(Side::Left)));
-        let right = cols.keys.iter().filter(|k| matches!(k, Key::Driver(_))).count();
+        let right = cols
+            .keys
+            .iter()
+            .filter(|k| matches!(k, Key::Driver(_)))
+            .count();
         assert_eq!(right, 6);
         assert_eq!(
             cols.more_right.len() + cols.more_left.len() + right,

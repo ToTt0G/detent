@@ -39,8 +39,8 @@ mod states;
 mod theme;
 
 use gpui::{
-    App, AppContext, Bounds, Context, InteractiveElement, IntoElement, ParentElement, Render, Styled,
-    TitlebarOptions, Window, WindowBounds, WindowDecorations, WindowOptions, div, px, size,
+    App, AppContext, Bounds, Context, InteractiveElement, IntoElement, ParentElement, Render,
+    Styled, TitlebarOptions, Window, WindowBounds, WindowDecorations, WindowOptions, div, px, size,
 };
 use gpui_platform::application;
 
@@ -81,7 +81,8 @@ fn parse_args() -> Result<Args, String> {
                 Some(v) => v.to_owned(),
                 None => it.next().ok_or("--state needs a name")?,
             };
-            out.opts.state = Some(DevState::parse(&v).ok_or_else(|| format!("unknown state: {v}"))?);
+            out.opts.state =
+                Some(DevState::parse(&v).ok_or_else(|| format!("unknown state: {v}"))?);
         } else if a == "--reduced-motion" {
             out.opts.reduced_motion = true;
         } else if let Some(v) = a.strip_prefix("--theme=") {
@@ -117,7 +118,9 @@ impl Render for DetentApp {
         div()
             .id("root")
             .track_focus(&self.focus.root)
-            .capture_key_down(cx.listener(|this, _: &gpui::KeyDownEvent, _, _| this.key_seen = true))
+            .capture_key_down(
+                cx.listener(|this, _: &gpui::KeyDownEvent, _, _| this.key_seen = true),
+            )
             .on_key_down(cx.listener(app::DetentApp::key_root))
             .relative()
             .size_full()

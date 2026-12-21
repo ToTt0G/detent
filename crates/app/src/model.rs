@@ -87,7 +87,9 @@ impl Driver {
             .unwrap_or_else(|| "\u{2013}".to_owned());
         Self {
             name: offer.device_name.as_str().to_owned(),
-            from: offer.installed_version.map(|v| crate::geom::short_ver(&v.to_string())),
+            from: offer
+                .installed_version
+                .map(|v| crate::geom::short_ver(&v.to_string())),
             to,
             source: match c.source.kind() {
                 detent_core::device::SourceKind::WindowsUpdate => "Windows Update",
@@ -134,7 +136,11 @@ pub(crate) enum Face {
     /// Magnifier.
     Scan,
     /// A count; `down` adds the ↓ under it; `zero` greys it.
-    Count { text: String, down: bool, zero: bool },
+    Count {
+        text: String,
+        down: bool,
+        zero: bool,
+    },
     /// Jade check.
     Check,
     /// ETA: prefix (`~`, `<`, `–`), number, unit.
@@ -579,7 +585,10 @@ impl Model {
             Key::More(_) => String::new(),
             Key::Group(g) => {
                 let ids = self.ids_of(k);
-                let done = ids.iter().filter(|&&i| self.drivers[i].st == St::Done).count();
+                let done = ids
+                    .iter()
+                    .filter(|&&i| self.drivers[i].st == St::Done)
+                    .count();
                 let sk = self.skip_in(&ids);
                 let mut t = format!("{}, {} drivers", self.group_name(g), ids.len());
                 if done > 0 {
@@ -633,7 +642,8 @@ impl Model {
             } else {
                 self.by_id
                     .insert(o.candidate.id.clone(), self.drivers.len());
-                self.drivers.push(Driver::new(o.clone(), self.install_scale));
+                self.drivers
+                    .push(Driver::new(o.clone(), self.install_scale));
             }
         }
         self.rebuild_ring();
@@ -841,7 +851,12 @@ impl Model {
     }
 
     /// A click (or Enter) on a ring key (SPEC §9).
-    pub(crate) fn activate(&mut self, k: Key, max_zoom: usize, now: f64) -> (Activate, Vec<Effect>) {
+    pub(crate) fn activate(
+        &mut self,
+        k: Key,
+        max_zoom: usize,
+        now: f64,
+    ) -> (Activate, Vec<Effect>) {
         if !matches!(
             self.mode,
             Mode::Results | Mode::Working | Mode::Error | Mode::Done
@@ -1313,13 +1328,21 @@ mod tests {
             panic!("expected a new batch: {fx:?}");
         };
         assert_eq!(plan.items.len(), 4);
-        assert!(!plan.items.iter().any(|o| &o.candidate.id == m.drivers[4].id()));
+        assert!(
+            !plan
+                .items
+                .iter()
+                .any(|o| &o.candidate.id == m.drivers[4].id())
+        );
         assert_eq!(m.mode, Mode::Working);
         assert!(m.batch_open);
         // More work goes to the open batch.
         m.set_skip(&[4], false);
         let fx = m.act_on(4, 0.0);
-        assert!(matches!(fx.first(), Some(Effect::Control(Control::Enqueue(_)))));
+        assert!(matches!(
+            fx.first(),
+            Some(Effect::Control(Control::Enqueue(_)))
+        ));
     }
 
     #[test]
@@ -1327,7 +1350,9 @@ mod tests {
         let mut m = model();
         m.knob_click(0.0);
         let fx = m.set_skip(&[1], true);
-        assert!(fx.contains(&Effect::Control(Control::Dequeue(m.drivers[1].id().clone()))));
+        assert!(fx.contains(&Effect::Control(Control::Dequeue(
+            m.drivers[1].id().clone()
+        ))));
         assert!(!m.queue.contains(&1));
     }
 
@@ -1335,7 +1360,17 @@ mod tests {
     fn events_drive_progress_install_and_done() {
         let mut m = model();
         m.knob_click(0.0);
-        m.on_batch(&BatchEvent::Item(view(&m, 0, ItemState::Downloading { done: 50, total: 100 })), 0.0);
+        m.on_batch(
+            &BatchEvent::Item(view(
+                &m,
+                0,
+                ItemState::Downloading {
+                    done: 50,
+                    total: 100,
+                },
+            )),
+            0.0,
+        );
         assert!((m.drivers[0].dl - 0.5).abs() < 1e-6);
         m.on_batch(&BatchEvent::Item(view(&m, 0, ItemState::Installing)), 1.0);
         assert_eq!(m.active, Some(0));
@@ -1343,7 +1378,13 @@ mod tests {
         assert!(m.drivers[0].fill <= 0.92);
         for i in 0..5 {
             m.on_batch(
-                &BatchEvent::Item(view(&m, i, ItemState::Done { reboot_required: i == 0 })),
+                &BatchEvent::Item(view(
+                    &m,
+                    i,
+                    ItemState::Done {
+                        reboot_required: i == 0,
+                    },
+                )),
                 2.0,
             );
         }
@@ -1369,7 +1410,16 @@ mod tests {
         let mut m = model();
         m.knob_click(0.0);
         for i in [0, 1, 3, 4] {
-            m.on_batch(&BatchEvent::Item(view(&m, i, ItemState::Done { reboot_required: false })), 1.0);
+            m.on_batch(
+                &BatchEvent::Item(view(
+                    &m,
+                    i,
+                    ItemState::Done {
+                        reboot_required: false,
+                    },
+                )),
+                1.0,
+            );
         }
         let mut fail = view(
             &m,
@@ -1405,7 +1455,16 @@ mod tests {
         m.set_skip(&[3], true);
         m.knob_click(0.0);
         for i in [0, 1, 2, 4] {
-            m.on_batch(&BatchEvent::Item(view(&m, i, ItemState::Done { reboot_required: false })), 1.0);
+            m.on_batch(
+                &BatchEvent::Item(view(
+                    &m,
+                    i,
+                    ItemState::Done {
+                        reboot_required: false,
+                    },
+                )),
+                1.0,
+            );
         }
         m.finish_work();
         assert_eq!(m.mode, Mode::Done);
@@ -1418,7 +1477,16 @@ mod tests {
         let mut m = model();
         m.knob_click(0.0);
         for i in 0..5 {
-            m.on_batch(&BatchEvent::Item(view(&m, i, ItemState::Done { reboot_required: false })), 1.0);
+            m.on_batch(
+                &BatchEvent::Item(view(
+                    &m,
+                    i,
+                    ItemState::Done {
+                        reboot_required: false,
+                    },
+                )),
+                1.0,
+            );
         }
         m.finish_work();
         let order = m.undo_start();

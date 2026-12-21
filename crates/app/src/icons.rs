@@ -69,7 +69,10 @@ impl Icon {
     fn parts(self) -> Vec<Part> {
         use Part::{Arc, Circle, Dot, Line};
         match self {
-            Self::Scan => vec![Circle((10.5, 10.5), 6.0), Line(vec![(15.0, 15.0), (20.0, 20.0)])],
+            Self::Scan => vec![
+                Circle((10.5, 10.5), 6.0),
+                Line(vec![(15.0, 15.0), (20.0, 20.0)]),
+            ],
             Self::Check => vec![Line(vec![(5.0, 12.5), (9.5, 17.0), (19.0, 7.5)])],
             Self::Retry => vec![
                 Arc((12.0, 12.0), 8.0, 0.0, 312.5),
@@ -104,7 +107,10 @@ impl Icon {
                     Arc((6.0, 6.0), 4.5, a0, a0 + 1.4 / (4.5 * D2R))
                 })
                 .collect(),
-            Self::Bang => vec![Line(vec![(12.0, 5.5), (12.0, 13.5)]), Dot((12.0, 18.0), 2.6)],
+            Self::Bang => vec![
+                Line(vec![(12.0, 5.5), (12.0, 13.5)]),
+                Dot((12.0, 18.0), 2.6),
+            ],
             Self::PowerS => vec![
                 Line(vec![(12.0, 4.0), (12.0, 11.0)]),
                 Arc((12.0, 12.495), 7.0, -46.7, 226.7),

@@ -70,7 +70,15 @@ impl Settle {
     }
 
     /// Like [`Self::go`] with a custom snap threshold (angles, in degrees).
-    pub(crate) fn go_eps(&mut self, v: &mut f32, target: f32, dt: f32, rate: f32, snap: bool, eps: f32) {
+    pub(crate) fn go_eps(
+        &mut self,
+        v: &mut f32,
+        target: f32,
+        dt: f32,
+        rate: f32,
+        snap: bool,
+        eps: f32,
+    ) {
         crate::geom::approach(v, target, dt, rate, snap);
         if (target - *v).abs() < eps {
             *v = target;

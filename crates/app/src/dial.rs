@@ -117,7 +117,11 @@ impl DetentApp {
         let sealed = live
             && self.seal > 0.985
             && (0..m.n()).all(|i| {
-                m.drivers[i].st == St::Done && self.arcs.get(i).is_some_and(|a| a.fv > 0.995 && a.e - a.s > 0.0)
+                m.drivers[i].st == St::Done
+                    && self
+                        .arcs
+                        .get(i)
+                        .is_some_and(|a| a.fv > 0.995 && a.e - a.s > 0.0)
             })
             && {
                 let order: Vec<usize> = m.ring.order().collect();
@@ -146,15 +150,21 @@ impl DetentApp {
             .collect();
         #[allow(clippy::cast_possible_truncation, reason = "a fraction")]
         let echo = self.echo_at.map(|e| ((self.now - e) / 0.9) as f32);
-        let focus = self.focus_key.filter(|_| self.panel.is_none()).and_then(|k| match k {
-            Key::Back => self.rest.stub,
-            Key::Group(g) => {
-                let ids = m.ring.groups.get(g)?;
-                Some((self.arcs.get(*ids.first()?)?.s, self.arcs.get(*ids.last()?)?.e))
-            }
-            Key::Driver(i) => self.arcs.get(i).map(|a| (a.s, a.e)),
-            Key::More(_) => None,
-        });
+        let focus = self
+            .focus_key
+            .filter(|_| self.panel.is_none())
+            .and_then(|k| match k {
+                Key::Back => self.rest.stub,
+                Key::Group(g) => {
+                    let ids = m.ring.groups.get(g)?;
+                    Some((
+                        self.arcs.get(*ids.first()?)?.s,
+                        self.arcs.get(*ids.last()?)?.e,
+                    ))
+                }
+                Key::Driver(i) => self.arcs.get(i).map(|a| (a.s, a.e)),
+                Key::More(_) => None,
+            });
         let (marks, disc) = self.marks(h);
         #[allow(clippy::cast_possible_truncation, reason = "seconds")]
         let t = (self.now - self.restart_at) as f32;
@@ -200,7 +210,12 @@ impl DetentApp {
             let waiting: Vec<usize> = if m.all_mode {
                 Vec::new()
             } else {
-                m.queue.iter().copied().filter(|&q| Some(q) != m.active).take(3).collect()
+                m.queue
+                    .iter()
+                    .copied()
+                    .filter(|&q| Some(q) != m.active)
+                    .take(3)
+                    .collect()
             };
             for &k in &keys {
                 let Key::Driver(i) = k else { continue };
@@ -234,36 +249,51 @@ impl DetentApp {
                 if !bad && !rs {
                     continue;
                 }
-                let Some(mid) = self.shown_mid(k) else { continue };
-                out.push((if bad { Mark::Bang(mid, 9.5) } else { Mark::Power(mid, 9.5) }, 9.5));
+                let Some(mid) = self.shown_mid(k) else {
+                    continue;
+                };
+                out.push((
+                    if bad {
+                        Mark::Bang(mid, 9.5)
+                    } else {
+                        Mark::Power(mid, 9.5)
+                    },
+                    9.5,
+                ));
             }
         }
-        let disc = h.filter(|k| keys.contains(k) && self.panel.is_none()).and_then(|k| {
-            let mid = self.shown_mid(k)?;
-            match k {
-                Key::Driver(i) => {
-                    if !m.actionable(i) {
-                        return None;
+        let disc = h
+            .filter(|k| keys.contains(k) && self.panel.is_none())
+            .and_then(|k| {
+                let mid = self.shown_mid(k)?;
+                match k {
+                    Key::Driver(i) => {
+                        if !m.actionable(i) {
+                            return None;
+                        }
+                        let g = if m.is_skip(i) {
+                            Glyph::Plus
+                        } else if m.is_waiting(i) {
+                            Glyph::X
+                        } else {
+                            Glyph::Down
+                        };
+                        Some((mid, self.arcs[i].hv, g))
                     }
-                    let g = if m.is_skip(i) {
-                        Glyph::Plus
-                    } else if m.is_waiting(i) {
-                        Glyph::X
-                    } else {
-                        Glyph::Down
-                    };
-                    Some((mid, self.arcs[i].hv, g))
+                    Key::Back => Some((mid, 1.0, Glyph::Close)),
+                    Key::Group(_) => Some((mid, 1.0, Glyph::Open)),
+                    Key::More(_) => None,
                 }
-                Key::Back => Some((mid, 1.0, Glyph::Close)),
-                Key::Group(_) => Some((mid, 1.0, Glyph::Open)),
-                Key::More(_) => None,
-            }
-        });
+            });
         (out, disc)
     }
 
     /// The whole stage below the title bar.
-    pub(crate) fn render_stage(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement + use<> {
+    pub(crate) fn render_stage(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) -> impl IntoElement + use<> {
         let d = self.dims;
         let t = self.theme;
         let scene = self.scene();
@@ -275,11 +305,14 @@ impl DetentApp {
             .overflow_hidden()
             .child(self.render_plate(window, cx))
             .child(
-                canvas(|_, _, _| {}, move |b, (), window, cx| paint_scene(&scene, b.origin, window, cx))
-                    .absolute()
-                    .top_0()
-                    .left_0()
-                    .size_full(),
+                canvas(
+                    |_, _, _| {},
+                    move |b, (), window, cx| paint_scene(&scene, b.origin, window, cx),
+                )
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full(),
             );
         if front > 0.01 {
             stage = stage
@@ -293,7 +326,10 @@ impl DetentApp {
             .child(self.render_live())
             .id("stage")
             .on_mouse_move(cx.listener(|this, ev: &gpui::MouseMoveEvent, _, cx| {
-                let (x, y) = (f32::from(ev.position.x), f32::from(ev.position.y) - geom::TITLEBAR_H);
+                let (x, y) = (
+                    f32::from(ev.position.x),
+                    f32::from(ev.position.y) - geom::TITLEBAR_H,
+                );
                 let before = (this.hover, this.reveal);
                 this.stage_move(x, y);
                 if (this.hover, this.reveal) != before || this.hover.is_some() {
@@ -309,7 +345,10 @@ impl DetentApp {
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(|this, ev: &gpui::MouseDownEvent, _, cx| {
-                    let (x, y) = (f32::from(ev.position.x), f32::from(ev.position.y) - geom::TITLEBAR_H);
+                    let (x, y) = (
+                        f32::from(ev.position.x),
+                        f32::from(ev.position.y) - geom::TITLEBAR_H,
+                    );
                     this.stage_context(x, y, cx);
                 }),
             )
@@ -356,7 +395,9 @@ impl DetentApp {
         let rq = self.dims.rq();
         let mut stand = Vec::new();
         for (j, k) in keys.iter().enumerate() {
-            let Some(mid) = self.shown_mid(*k) else { continue };
+            let Some(mid) = self.shown_mid(*k) else {
+                continue;
+            };
             let (x, y) = self.dims.polar(rq, mid);
             let label: SharedString = self.m.key_label(*k).into();
             stand.push(
@@ -364,7 +405,10 @@ impl DetentApp {
                     .id(("px", j))
                     .role(Role::Button)
                     .aria_label(label)
-                    .when(Some(*k) == rove, gpui::StatefulInteractiveElement::aria_active_descendant)
+                    .when(
+                        Some(*k) == rove,
+                        gpui::StatefulInteractiveElement::aria_active_descendant,
+                    )
                     .absolute()
                     .left(px(x - 12.0))
                     .top(px(y - 12.0))
@@ -385,7 +429,11 @@ impl DetentApp {
             .children(stand)
     }
 
-    fn render_plate(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement + use<> {
+    fn render_plate(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) -> impl IntoElement + use<> {
         let d = self.dims;
         let t = self.theme;
         let k = self.panel_amount();
@@ -463,7 +511,9 @@ impl DetentApp {
             .rounded_full()
             .opacity(front)
             .when(focus_ring, |e| e.border_2().border_color(t.p_ink))
-            .when(!focus_ring, |e| e.border_2().border_color(alpha(t.p_ink, 0.0)))
+            .when(!focus_ring, |e| {
+                e.border_2().border_color(alpha(t.p_ink, 0.0))
+            })
             .flex()
             .items_center()
             .justify_center()
@@ -477,7 +527,9 @@ impl DetentApp {
                     .rounded_full()
                     .relative()
                     .bg(alpha(t.p_ink, fill * t.p_ink.a))
-                    .when(fill < 0.99, |e| e.shadow(vec![ring(alpha(ring_c, ring_c.a * (1.0 - fill)), 1.5)]))
+                    .when(fill < 0.99, |e| {
+                        e.shadow(vec![ring(alpha(ring_c, ring_c.a * (1.0 - fill)), 1.5)])
+                    })
                     .text_color(fg)
                     .when(!disabled, gpui::Styled::cursor_pointer)
                     .child(main)
@@ -534,18 +586,23 @@ impl DetentApp {
             .size(px(size.max(0.0)))
             .rounded_full()
             .bg(t.plate)
-            .shadow(if s > 0.01 { t.bead_shadow() } else { Vec::new() })
+            .shadow(if s > 0.01 {
+                t.bead_shadow()
+            } else {
+                Vec::new()
+            })
             .opacity(front * s.clamp(0.0, 1.0))
             .flex()
             .items_center()
             .justify_center()
             .cursor_pointer()
             .when(s > 0.3, |e| {
-                e.child(
-                    div()
-                        .pr(px(if hot { 4.0 } else { 0.0 }))
-                        .child(icon(Icon::Undo, 18.0 * s.min(1.2), 1.8, t.p_ink)),
-                )
+                e.child(div().pr(px(if hot { 4.0 } else { 0.0 })).child(icon(
+                    Icon::Undo,
+                    18.0 * s.min(1.2),
+                    1.8,
+                    t.p_ink,
+                )))
             })
             .on_hover(cx.listener(|this, on: &bool, _, cx| {
                 this.bead_hot = *on && this.bead_since.is_some();
@@ -593,7 +650,9 @@ impl DetentApp {
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(t.ink)
                         .child(div().truncate().child(name.to_owned()))
-                        .when(!more.is_empty(), |e| e.child(div().ml(px(8.0)).child(more.to_owned()))),
+                        .when(!more.is_empty(), |e| {
+                            e.child(div().ml(px(8.0)).child(more.to_owned()))
+                        }),
                 )
                 .child(div().text_color(t.red).child(format!("Still on {old}")))
                 .into_any_element()
@@ -621,7 +680,11 @@ impl DetentApp {
     }
 
     /// Name labels on leader lines (SPEC §5.4).
-    fn render_labels(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> Vec<AnyElement> {
+    fn render_labels(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) -> Vec<AnyElement> {
         let d = self.dims;
         let t = self.theme;
         let h = self.hot();
@@ -636,7 +699,12 @@ impl DetentApp {
             }
             let side = DetentApp::side_sign(p.side);
             let slide = (1.0 - vis) * -6.0 * side;
-            let max_w = (if p.side == Side::Right { d.sw - p.x } else { p.x } - 10.0).max(120.0);
+            let max_w = (if p.side == Side::Right {
+                d.sw - p.x
+            } else {
+                p.x
+            } - 10.0)
+                .max(120.0);
             let ex = self.xk == Some(k);
             let hot = h == Some(k);
             let m = &self.m;
@@ -652,13 +720,20 @@ impl DetentApp {
                     (
                         ids.iter().all(|&i| m.is_skip(i)),
                         false,
-                        will_act && ids.iter().any(|&i| m.drivers[i].st != St::Done && !m.is_skip(i)),
+                        will_act
+                            && ids
+                                .iter()
+                                .any(|&i| m.drivers[i].st != St::Done && !m.is_skip(i)),
                         true,
                     )
                 }
                 _ => (false, false, will_act, k == Key::Back),
             };
-            let weight = if hot || ex { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM };
+            let weight = if hot || ex {
+                FontWeight::SEMIBOLD
+            } else {
+                FontWeight::MEDIUM
+            };
             let color = if failed {
                 t.red
             } else if skip {
@@ -673,8 +748,14 @@ impl DetentApp {
                 Key::Back => ("All".into(), m.n().to_string()),
                 Key::Group(g) => {
                     let ids = &m.ring.groups[g];
-                    let n = ids.iter().filter(|&&i| m.drivers[i].st != St::Done && !m.is_skip(i)).count();
-                    (m.group_name(g).to_owned(), if n > 0 { n.to_string() } else { String::new() })
+                    let n = ids
+                        .iter()
+                        .filter(|&&i| m.drivers[i].st != St::Done && !m.is_skip(i))
+                        .count();
+                    (
+                        m.group_name(g).to_owned(),
+                        if n > 0 { n.to_string() } else { String::new() },
+                    )
                 }
                 Key::Driver(i) => {
                     let w = max_w.max(60.0);
@@ -684,11 +765,21 @@ impl DetentApp {
                 }
             };
             let name_w = measure(window, &name, 13.0, weight)
-                + if extra.is_empty() { 0.0 } else { 7.0 + measure(window, &extra, 13.0, FontWeight::NORMAL) };
+                + if extra.is_empty() {
+                    0.0
+                } else {
+                    7.0 + measure(window, &extra, 13.0, FontWeight::NORMAL)
+                };
             let mut lines = div()
                 .flex()
                 .flex_col()
-                .map(|e| if p.side == Side::Left { e.items_end() } else { e.items_start() })
+                .map(|e| {
+                    if p.side == Side::Left {
+                        e.items_end()
+                    } else {
+                        e.items_start()
+                    }
+                })
                 .text_size(px(13.0))
                 .line_height(px(16.0))
                 .py(px(3.0))
@@ -718,7 +809,10 @@ impl DetentApp {
                     let line2: AnyElement = if failed {
                         div()
                             .text_color(t.red)
-                            .child(format!("Still on {}", dr.from.clone().unwrap_or_else(|| "\u{2013}".into())))
+                            .child(format!(
+                                "Still on {}",
+                                dr.from.clone().unwrap_or_else(|| "\u{2013}".into())
+                            ))
                             .into_any_element()
                     } else {
                         let o = if skip { 0.7 } else { 1.0 };
@@ -730,7 +824,11 @@ impl DetentApp {
                                 Some(f) => div().child(f.clone()).into_any_element(),
                                 None => icon(Icon::Nil, 11.0, 1.6, t.mute).into_any_element(),
                             })
-                            .child(div().mx(px(5.0)).child(icon(Icon::Arrow, 11.0, 1.6, t.mute)))
+                            .child(
+                                div()
+                                    .mx(px(5.0))
+                                    .child(icon(Icon::Arrow, 11.0, 1.6, t.mute)),
+                            )
                             .child(
                                 div()
                                     .font_weight(FontWeight::MEDIUM)
@@ -747,8 +845,12 @@ impl DetentApp {
                             .into_any_element()
                     };
                     width = width.max(
-                        measure(window, dr.from.as_deref().unwrap_or("\u{2013}"), 12.0, FontWeight::NORMAL)
-                            + 21.0
+                        measure(
+                            window,
+                            dr.from.as_deref().unwrap_or("\u{2013}"),
+                            12.0,
+                            FontWeight::NORMAL,
+                        ) + 21.0
                             + measure(window, &dr.to, 12.0, FontWeight::MEDIUM)
                             + 8.0
                             + measure(window, dr.source, 12.0, FontWeight::NORMAL),
@@ -765,14 +867,22 @@ impl DetentApp {
                     height += 17.0;
                 }
                 if hot && skippable && self.panel.is_none() {
-                    let all = m.ids_of(k).iter().filter(|&&i| m.skippable(i)).all(|&i| m.is_skip(i));
+                    let all = m
+                        .ids_of(k)
+                        .iter()
+                        .filter(|&&i| m.skippable(i))
+                        .all(|&i| m.is_skip(i));
                     let word = if all { "Include" } else { "Skip" };
                     lines = lines.child(skip_button(word, k, &t, cx));
                     height += 32.0;
                     width = width.max(measure(window, word, 12.0, FontWeight::SEMIBOLD) + 20.0);
                 }
             }
-            let x0 = if p.side == Side::Right { p.x } else { p.x - width };
+            let x0 = if p.side == Side::Right {
+                p.x
+            } else {
+                p.x - width
+            };
             rects.push((k, (x0, p.y - 11.0, width, height)));
             let mut el = div()
                 .id(("lab", label_id(k)))
@@ -836,7 +946,12 @@ fn label_id(k: Key) -> usize {
     }
 }
 
-fn skip_button(word: &'static str, k: Key, t: &Theme, cx: &mut Context<'_, DetentApp>) -> impl IntoElement + use<> {
+fn skip_button(
+    word: &'static str,
+    k: Key,
+    t: &Theme,
+    cx: &mut Context<'_, DetentApp>,
+) -> impl IntoElement + use<> {
     let ink = t.p_ink;
     let onink = t.p_onink;
     let pend = t.pend;
@@ -877,7 +992,14 @@ fn knob_face(face: &Face, d: f32, cs: f32, fg: Hsla, t: &Theme, lift: bool) -> D
     };
     let size_for = |text: &str| {
         let n = text.chars().count();
-        cs * d * if n > 3 { 0.145 } else if n > 2 { 0.185 } else { 0.22 }
+        cs * d
+            * if n > 3 {
+                0.145
+            } else if n > 2 {
+                0.185
+            } else {
+                0.22
+            }
     };
     let big = d * 0.13 * cs;
     let word = |w: &'static str| {
@@ -893,18 +1015,20 @@ fn knob_face(face: &Face, d: f32, cs: f32, fg: Hsla, t: &Theme, lift: bool) -> D
         Face::Check => div().child(icon(Icon::Check, big, 1.6, t.ok)),
         Face::Count { text, down, zero } => {
             let c = if *zero { t.p_mute } else { fg };
-            div()
-                .child(num(text, size_for(text), c))
-                .when(*down, |e| {
-                    e.child(
-                        div()
-                            .mt(px(6.0 * cs + if lift { 3.0 } else { 0.0 }))
-                            .opacity(0.85)
-                            .child(icon(Icon::Down, 16.0 * cs, 2.0 * 24.0 / 24.0, fg)),
-                    )
-                })
+            div().child(num(text, size_for(text), c)).when(*down, |e| {
+                e.child(
+                    div()
+                        .mt(px(6.0 * cs + if lift { 3.0 } else { 0.0 }))
+                        .opacity(0.85)
+                        .child(icon(Icon::Down, 16.0 * cs, 2.0 * 24.0 / 24.0, fg)),
+                )
+            })
         }
-        Face::Eta { prefix, num: n, unit } => {
+        Face::Eta {
+            prefix,
+            num: n,
+            unit,
+        } => {
             let size = size_for(if n.is_empty() { "0" } else { n });
             let p = if prefix == "<" { "<" } else { prefix.as_str() };
             div()
@@ -934,16 +1058,30 @@ fn knob_face(face: &Face, d: f32, cs: f32, fg: Hsla, t: &Theme, lift: bool) -> D
                         .child(unit.clone()),
                 )
         }
-        Face::Restart => div().child(icon(Icon::Power, big, 1.6, fg)).child(word("Restart")),
-        Face::Retry => div().child(icon(Icon::Retry, big, 1.6, fg)).child(word("Retry")),
-        Face::Skip => div().child(icon(Icon::Skip, big, 1.6, fg)).child(word("Skip")),
+        Face::Restart => div()
+            .child(icon(Icon::Power, big, 1.6, fg))
+            .child(word("Restart")),
+        Face::Retry => div()
+            .child(icon(Icon::Retry, big, 1.6, fg))
+            .child(word("Retry")),
+        Face::Skip => div()
+            .child(icon(Icon::Skip, big, 1.6, fg))
+            .child(word("Skip")),
     }
 }
 
 // ---------- painting ----------
 
-#[allow(clippy::too_many_lines, reason = "a straight port of the prototype's draw()")]
-fn paint_scene(s: &Scene, origin: gpui::Point<gpui::Pixels>, window: &mut Window, cx: &mut gpui::App) {
+#[allow(
+    clippy::too_many_lines,
+    reason = "a straight port of the prototype's draw()"
+)]
+fn paint_scene(
+    s: &Scene,
+    origin: gpui::Point<gpui::Pixels>,
+    window: &mut Window,
+    cx: &mut gpui::App,
+) {
     let p = Painter { origin };
     let d = &s.dims;
     let c = (d.cx, d.cy);
@@ -961,13 +1099,33 @@ fn paint_scene(s: &Scene, origin: gpui::Point<gpui::Pixels>, window: &mut Window
     // Scan progress on the knob's own edge.
     if let Some((sp, sa, indet)) = s.scan {
         let rk = d.d * 0.25 - 0.75;
-        p.stroke(window, &geom::circle(c, rk), true, 1.5, al(t.p_line, ra * sa));
+        p.stroke(
+            window,
+            &geom::circle(c, rk),
+            true,
+            1.5,
+            al(t.p_line, ra * sa),
+        );
         if indet {
             #[allow(clippy::cast_possible_truncation, reason = "angle")]
-            let a0 = if s.reduce { -90.0 } else { ((s.now * 240.0) % 360.0) as f32 - 90.0 };
-            p.stroke(window, &geom::arc(c, rk, a0, a0 + 70.0), false, 2.5, al(t.p_ink, ra * sa));
+            let a0 = if s.reduce {
+                -90.0
+            } else {
+                ((s.now * 240.0) % 360.0) as f32 - 90.0
+            };
+            p.stroke(
+                window,
+                &geom::arc(c, rk, a0, a0 + 70.0),
+                false,
+                2.5,
+                al(t.p_ink, ra * sa),
+            );
         } else {
-            let pv = if s.reduce { (sp * 8.0).round() / 8.0 } else { sp };
+            let pv = if s.reduce {
+                (sp * 8.0).round() / 8.0
+            } else {
+                sp
+            };
             if pv > 0.004 {
                 p.stroke(
                     window,
@@ -995,14 +1153,28 @@ fn paint_scene(s: &Scene, origin: gpui::Point<gpui::Pixels>, window: &mut Window
         p.stroke(window, &geom::circle(c, r), true, w, al(t.ok, ra));
     } else {
         for (gi, ids) in s.groups.iter().enumerate() {
-            let (Some(&f), Some(&l)) = (ids.first(), ids.last()) else { continue };
-            let (Some(af), Some(alast)) = (s.arcs[f], s.arcs[l]) else { continue };
+            let (Some(&f), Some(&l)) = (ids.first(), ids.last()) else {
+                continue;
+            };
+            let (Some(af), Some(alast)) = (s.arcs[f], s.arcs[l]) else {
+                continue;
+            };
             let (s0, e1) = (af.a.s, alast.a.e);
             if let Some(hv) = s.whole_skip.get(gi).copied().flatten() {
                 let col = if hv > 0.5 { t.p_ink } else { t.pend };
                 let gp = 3.0 / d.px_deg;
                 let th = w * THIN * (1.0 + 0.3 * hv);
-                p.outline(window, c, r, s0 + gp, e1 - gp, th, al(col, ra), 1.4 + 0.4 * hv, th / 2.0);
+                p.outline(
+                    window,
+                    c,
+                    r,
+                    s0 + gp,
+                    e1 - gp,
+                    th,
+                    al(col, ra),
+                    1.4 + 0.4 * hv,
+                    th / 2.0,
+                );
                 let (a, b) = geom::slash(c, r, (s0 + e1) / 2.0, w * 1.5);
                 p.stroke(window, &[a, b], false, 1.8, al(col, ra));
                 continue;
@@ -1051,7 +1223,16 @@ fn paint_scene(s: &Scene, origin: gpui::Point<gpui::Pixels>, window: &mut Window
         if s.ring_full > 0.998 {
             p.stroke(window, &geom::circle(c, r), true, w, al(t.ok, ra));
         } else {
-            p.band(window, c, r, -90.0, -90.0 + 360.0 * s.ring_full, w, al(t.ok, ra), w / 2.0);
+            p.band(
+                window,
+                c,
+                r,
+                -90.0,
+                -90.0 + 360.0 * s.ring_full,
+                w,
+                al(t.ok, ra),
+                w / 2.0,
+            );
         }
     }
 
@@ -1072,7 +1253,17 @@ fn paint_scene(s: &Scene, origin: gpui::Point<gpui::Pixels>, window: &mut Window
     // Keyboard focus ring.
     if let Some((a0, a1)) = s.focus {
         let rc = (w * 0.55 + 4.5).min(((a1 - a0) * d.px_deg * 0.3).max(3.0));
-        p.outline(window, c, r, a0, a1, w * 1.1 + 9.0, al(t.p_ink, ra), 2.0, rc);
+        p.outline(
+            window,
+            c,
+            r,
+            a0,
+            a1,
+            w * 1.1 + 9.0,
+            al(t.p_ink, ra),
+            2.0,
+            rc,
+        );
     }
 
     // Marks.
@@ -1092,7 +1283,14 @@ fn paint_scene(s: &Scene, origin: gpui::Point<gpui::Pixels>, window: &mut Window
             Mark::Num(m, rd, n) => {
                 let (x, y) = geom::polar(c, rq, m);
                 p.disc(window, (x, y), rd, al(t.amber, ra));
-                p.number(window, cx, &n.to_string(), (x, y + 0.5), (rd * 1.26).round(), al(t.onamber, ra));
+                p.number(
+                    window,
+                    cx,
+                    &n.to_string(),
+                    (x, y + 0.5),
+                    (rd * 1.26).round(),
+                    al(t.onamber, ra),
+                );
             }
         }
     }
@@ -1152,11 +1350,39 @@ fn draw_driver(p: &Painter, window: &mut Window, s: &Scene, ad: ArcDraw, s0: f32
     }
     if ad.failed {
         if tiny {
-            p.band(window, c, r + thick * 0.16, a0, a1, thick * 0.68, al(t.red, ra), 1.0);
-            p.band(window, c, r - thick * 0.39, a0, a1, len_px.max(1.6), al(t.red, ra), 1.0);
+            p.band(
+                window,
+                c,
+                r + thick * 0.16,
+                a0,
+                a1,
+                thick * 0.68,
+                al(t.red, ra),
+                1.0,
+            );
+            p.band(
+                window,
+                c,
+                r - thick * 0.39,
+                a0,
+                a1,
+                len_px.max(1.6),
+                al(t.red, ra),
+                1.0,
+            );
         } else {
             let k = 0.9 / d.px_deg;
-            p.outline(window, c, r, a0 + k, a1 - k, thick - 1.8, al(t.red, ra), 1.8, (rc_b - 0.9).max(0.0));
+            p.outline(
+                window,
+                c,
+                r,
+                a0 + k,
+                a1 - k,
+                thick - 1.8,
+                al(t.red, ra),
+                1.8,
+                (rc_b - 0.9).max(0.0),
+            );
         }
         return;
     }
@@ -1188,11 +1414,29 @@ fn draw_driver(p: &Painter, window: &mut Window, s: &Scene, ad: ArcDraw, s0: f32
     }
     if tiny {
         if dlv > 0.02 && fv < 0.999 {
-            p.band(window, c, r, a0, a1, thin + (thick - thin) * dlv, al(t.dl, ra), rc_t);
+            p.band(
+                window,
+                c,
+                r,
+                a0,
+                a1,
+                thin + (thick - thin) * dlv,
+                al(t.dl, ra),
+                rc_t,
+            );
         }
         if fv > 0.02 {
             let col = if restart_hot { t.amber } else { t.ok };
-            p.band(window, c, r, a0, a1, thin + (thick - thin) * fv, al(col, ra), rc_t);
+            p.band(
+                window,
+                c,
+                r,
+                a0,
+                a1,
+                thin + (thick - thin) * fv,
+                al(col, ra),
+                rc_t,
+            );
         }
         return;
     }
@@ -1202,7 +1446,16 @@ fn draw_driver(p: &Painter, window: &mut Window, s: &Scene, ad: ArcDraw, s0: f32
         p.band(window, c, r, a0, part(dlv), thick, al(t.dl, ra * k), rc_b);
         if !ad.missing {
             let e = (a0 + thin / d.px_deg).max(part(dlv) - (thick - thin) / 2.0 / d.px_deg);
-            p.band(window, c, r, a0 + thin * 0.2 / d.px_deg, e, thin, al(t.ok, ra * k * 0.55), rc_t);
+            p.band(
+                window,
+                c,
+                r,
+                a0 + thin * 0.2 / d.px_deg,
+                e,
+                thin,
+                al(t.ok, ra * k * 0.55),
+                rc_t,
+            );
         }
     }
     if fv > 0.004 {

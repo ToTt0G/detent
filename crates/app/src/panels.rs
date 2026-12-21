@@ -43,7 +43,10 @@ enum Dot {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HistButton {
     /// Roll back `n` drivers; `today` undoes this session in one click.
-    Roll { n: usize, today: bool },
+    Roll {
+        n: usize,
+        today: bool,
+    },
     Restore,
     Undo,
 }
@@ -72,8 +75,12 @@ fn date_words(at: u64, now: u64) -> String {
 }
 
 fn ver(d: Option<&InstalledDriver>) -> String {
-    d.and_then(|d| d.version.map(|v| crate::geom::short_ver(&v.to_string())).or_else(|| d.date.map(|x| x.to_string())))
-        .unwrap_or_else(|| "\u{2013}".into())
+    d.and_then(|d| {
+        d.version
+            .map(|v| crate::geom::short_ver(&v.to_string()))
+            .or_else(|| d.date.map(|x| x.to_string()))
+    })
+    .unwrap_or_else(|| "\u{2013}".into())
 }
 
 impl DetentApp {
@@ -91,7 +98,13 @@ impl DetentApp {
                         .items
                         .iter()
                         .filter(|i| matches!(i.outcome, ItemOutcome::Installed { .. }))
-                        .map(|i| (i.device_name.as_str().to_owned(), ver(i.before.as_ref()), ver(i.after.as_ref())))
+                        .map(|i| {
+                            (
+                                i.device_name.as_str().to_owned(),
+                                ver(i.before.as_ref()),
+                                ver(i.after.as_ref()),
+                            )
+                        })
                         .collect();
                     k += 1;
                     if items.is_empty() {
@@ -120,12 +133,18 @@ impl DetentApp {
                     let mut items = Vec::new();
                     let at = r.at.0;
                     while k < j.entries.len() {
-                        let EntryKind::Rollback(q) = &j.entries[k].kind else { break };
+                        let EntryKind::Rollback(q) = &j.entries[k].kind else {
+                            break;
+                        };
                         if q.undoes != of {
                             break;
                         }
                         ids.push(j.entries[k].id);
-                        items.push((q.device_name.as_str().to_owned(), ver(q.before.as_ref()), ver(q.after.as_ref())));
+                        items.push((
+                            q.device_name.as_str().to_owned(),
+                            ver(q.before.as_ref()),
+                            ver(q.after.as_ref()),
+                        ));
                         k += 1;
                     }
                     let to = j.get(of).map_or(at, |x| match &x.kind {
@@ -168,7 +187,11 @@ impl DetentApp {
             Some(Panel::Settings) => {
                 let ign = self.settings.ignored.len();
                 #[allow(clippy::cast_precision_loss, reason = "small counts")]
-                let g = if ign > 0 { 6.0 + 28.0 + 32.0 * ign as f32 + 8.0 } else { 0.0 };
+                let g = if ign > 0 {
+                    6.0 + 28.0 + 32.0 * ign as f32 + 8.0
+                } else {
+                    0.0
+                };
                 (380.0, 24.0 + 46.0 * 3.0 + g + 54.0 + 44.0)
             }
             Some(Panel::History) => {
@@ -251,11 +274,12 @@ impl DetentApp {
             .child(sw(self, "Restore point", self.settings.restore_point, cx))
             .child(sw(self, "Driver packs", self.settings.driver_packs, cx));
         if !self.settings.ignored.is_empty() {
-            let mut g = div()
-                .px(px(14.0))
-                .pt(px(6.0))
-                .pb(px(8.0))
-                .child(div().text_size(px(14.0)).line_height(px(28.0)).child("Ignored"));
+            let mut g = div().px(px(14.0)).pt(px(6.0)).pb(px(8.0)).child(
+                div()
+                    .text_size(px(14.0))
+                    .line_height(px(28.0))
+                    .child("Ignored"),
+            );
             for (k, name) in self.settings.ignored.clone().into_iter().enumerate() {
                 let f = self.focusable(&format!("ign{k}"), cx);
                 let label: SharedString = format!("Stop ignoring {name}").into();
@@ -284,7 +308,12 @@ impl DetentApp {
                                 .cursor_pointer()
                                 .group("x")
                                 .hover(|s| s.bg(t.p_wash))
-                                .child(div().group_hover("x", gpui::Styled::invisible).child(icon(Icon::Remove, 10.0, 1.6, mute)))
+                                .child(div().group_hover("x", gpui::Styled::invisible).child(icon(
+                                    Icon::Remove,
+                                    10.0,
+                                    1.6,
+                                    mute,
+                                )))
                                 .child(
                                     div()
                                         .absolute()
@@ -316,7 +345,9 @@ impl DetentApp {
                         .role(Role::Button)
                         .aria_label("Back up drivers")
                         .child("Back up drivers")
-                        .when(flash, |e| e.child(icon(Icon::Check, 14.0, 2.2 * 24.0 / 24.0, t.ok)))
+                        .when(flash, |e| {
+                            e.child(icon(Icon::Check, 14.0, 2.2 * 24.0 / 24.0, t.ok))
+                        })
                         .on_click(cx.listener(|this, _, _, cx| this.back_up(cx))),
                 )
                 .child(
@@ -326,7 +357,11 @@ impl DetentApp {
                         .aria_label("Restore backup")
                         .child("Restore backup")
                         .on_click(cx.listener(|this, _, _, cx| {
-                            let newest = this.backend.backups().first().map(|b| HistKey::Backup(b.at.0));
+                            let newest = this
+                                .backend
+                                .backups()
+                                .first()
+                                .map(|b| HistKey::Backup(b.at.0));
                             this.open_panel(Some(Panel::History), None);
                             this.hist_open = newest;
                             cx.notify();
@@ -421,8 +456,20 @@ impl DetentApp {
                 .rounded(px(14.0))
                 .cursor_pointer()
                 .hover(|s| s.bg(t.p_wash))
-                .child(div().w(px(30.0)).flex().justify_center().child(dot(e.dot, &t)))
-                .child(div().w(px(64.0)).text_size(px(12.0)).text_color(t.p_mute).child(e.date.clone()))
+                .child(
+                    div()
+                        .w(px(30.0))
+                        .flex()
+                        .justify_center()
+                        .child(dot(e.dot, &t)),
+                )
+                .child(
+                    div()
+                        .w(px(64.0))
+                        .text_size(px(12.0))
+                        .text_color(t.p_mute)
+                        .child(e.date.clone()),
+                )
                 .child(
                     div()
                         .flex_1()
@@ -433,13 +480,23 @@ impl DetentApp {
                         .child(e.summary.clone()),
                 )
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    this.hist_open = if this.hist_open.as_ref() == Some(&key) { None } else { Some(key.clone()) };
+                    this.hist_open = if this.hist_open.as_ref() == Some(&key) {
+                        None
+                    } else {
+                        Some(key.clone())
+                    };
                     this.hist_ask = None;
                     cx.notify();
                 }));
             let mut li = div().flex().flex_col().child(head);
             if open {
-                let mut body = div().flex().flex_col().pt(px(2.0)).pr(px(14.0)).pb(px(12.0)).pl(px(102.0));
+                let mut body = div()
+                    .flex()
+                    .flex_col()
+                    .pt(px(2.0))
+                    .pr(px(14.0))
+                    .pb(px(12.0))
+                    .pl(px(102.0));
                 if !e.items.is_empty() {
                     let mut chgs = div()
                         .id(("chgs", n))
@@ -451,7 +508,12 @@ impl DetentApp {
                         chgs = chgs.child(
                             div()
                                 .py(px(4.0))
-                                .child(div().text_size(px(13.0)).line_height(px(16.0)).child(name.clone()))
+                                .child(
+                                    div()
+                                        .text_size(px(13.0))
+                                        .line_height(px(16.0))
+                                        .child(name.clone()),
+                                )
                                 .child(
                                     div()
                                         .flex()
@@ -585,28 +647,51 @@ impl DetentApp {
     // ---------- list ----------
 
     #[allow(clippy::too_many_lines, reason = "one tree, as specified")]
-    fn render_list(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement + use<> {
+    fn render_list(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) -> impl IntoElement + use<> {
         let _ = window;
         self.sync_list_cats();
         let t = self.theme;
         let m = &self.m;
         let can_add = matches!(m.mode, Mode::Results | Mode::Working);
-        let verb = if m.mode == Mode::Working { "Add" } else { "Install" };
+        let verb = if m.mode == Mode::Working {
+            "Add"
+        } else {
+            "Install"
+        };
         let all: Vec<usize> = m.ring.order().collect();
         let left = all.iter().filter(|&&i| m.drivers[i].st != St::Done).count();
         let pend = m.pend_in(&all);
         let sk = m.skip_in(&all);
         let head_text = if m.mode == Mode::Working {
-            if self.eta_shown.is_empty() { "\u{2013}".to_owned() } else { self.eta_shown.clone() }
+            if self.eta_shown.is_empty() {
+                "\u{2013}".to_owned()
+            } else {
+                self.eta_shown.clone()
+            }
         } else {
             left.to_string()
         };
         let all_label = format!(
             "{verb} {pend} driver{}{}",
             if pend == 1 { "" } else { "s" },
-            if sk > 0 { format!(", {sk} skipped") } else { String::new() }
+            if sk > 0 {
+                format!(", {sk} skipped")
+            } else {
+                String::new()
+            }
         );
-        let all_word = format!("{verb} {}", if sk > 0 { pend.to_string() } else { "all".into() });
+        let all_word = format!(
+            "{verb} {}",
+            if sk > 0 {
+                pend.to_string()
+            } else {
+                "all".into()
+            }
+        );
         let head = div()
             .flex()
             .flex_none()
@@ -655,7 +740,10 @@ impl DetentApp {
                 )
             });
         let rows = self.list_rows();
-        let focus_row = self.list_focus.filter(|k| rows.contains(k)).or(rows.first().copied());
+        let focus_row = self
+            .list_focus
+            .filter(|k| rows.contains(k))
+            .or(rows.first().copied());
         let tree_focused = self.focus.list_tree.is_focused(window) && self.keyboard(window);
         let mut tree = div()
             .id("tree")
@@ -670,8 +758,12 @@ impl DetentApp {
         for (j, k) in rows.iter().enumerate() {
             let focused = Some(*k) == focus_row;
             let el = match *k {
-                ListKey::Cat(c) => self.cat_row(j, c, can_add, verb, focused, tree_focused, cx).into_any_element(),
-                ListKey::Drv(i) => self.driver_row(j, i, cats, focused, tree_focused, cx).into_any_element(),
+                ListKey::Cat(c) => self
+                    .cat_row(j, c, can_add, verb, focused, tree_focused, cx)
+                    .into_any_element(),
+                ListKey::Drv(i) => self
+                    .driver_row(j, i, cats, focused, tree_focused, cx)
+                    .into_any_element(),
             };
             tree = tree.child(el);
         }
@@ -713,11 +805,21 @@ impl DetentApp {
         let can: Vec<usize> = ids.iter().copied().filter(|&i| m.skippable(i)).collect();
         let all_sk = !can.is_empty() && can.iter().all(|&i| m.is_skip(i));
         let mix = sk > 0 && !all_sk;
-        let bad = ids.iter().filter(|&&i| m.drivers[i].st == St::Failed).count();
+        let bad = ids
+            .iter()
+            .filter(|&&i| m.drivers[i].st == St::Failed)
+            .count();
         let rs = m.needs_restart
             && matches!(m.mode, Mode::Restart | Mode::Error)
-            && ids.iter().any(|&i| m.drivers[i].reboot_required && m.drivers[i].st == St::Done);
-        let waiting: Vec<usize> = m.queue.iter().copied().filter(|&q| Some(q) != m.active).collect();
+            && ids
+                .iter()
+                .any(|&i| m.drivers[i].reboot_required && m.drivers[i].st == St::Done);
+        let waiting: Vec<usize> = m
+            .queue
+            .iter()
+            .copied()
+            .filter(|&q| Some(q) != m.active)
+            .collect();
         let right: AnyElement = if p > 0 && can_add {
             let ids2 = ids.clone();
             div()
@@ -748,7 +850,9 @@ impl DetentApp {
             status_disc(26.0, Status::Wait, &t).into_any_element()
         } else if bad == 0
             && ids.iter().any(|&i| m.drivers[i].st == St::Done)
-            && ids.iter().all(|&i| m.drivers[i].st == St::Done || m.is_skip(i))
+            && ids
+                .iter()
+                .all(|&i| m.drivers[i].st == St::Done || m.is_skip(i))
         {
             status_disc(26.0, Status::Done, &t).into_any_element()
         } else {
@@ -769,10 +873,22 @@ impl DetentApp {
             "{name}, {} driver{}{}{}{}{}",
             ids.len(),
             if ids.len() == 1 { "" } else { "s" },
-            if sk > 0 { format!(", {sk} skipped") } else { String::new() },
-            if bad > 0 { format!(", {bad} failed") } else { String::new() },
+            if sk > 0 {
+                format!(", {sk} skipped")
+            } else {
+                String::new()
+            },
+            if bad > 0 {
+                format!(", {bad} failed")
+            } else {
+                String::new()
+            },
             if rs { ", needs a restart" } else { "" },
-            if p > 0 && can_add { format!(". Enter: {} {p}", verb.to_lowercase()) } else { String::new() }
+            if p > 0 && can_add {
+                format!(". Enter: {} {p}", verb.to_lowercase())
+            } else {
+                String::new()
+            }
         );
         let mark_state = if all_sk {
             MarkState::Off
@@ -791,7 +907,10 @@ impl DetentApp {
             .aria_expanded(open)
             .aria_label(al)
             .when_some(checked, gpui::StatefulInteractiveElement::aria_toggled)
-            .when(focused, gpui::StatefulInteractiveElement::aria_active_descendant)
+            .when(
+                focused,
+                gpui::StatefulInteractiveElement::aria_active_descendant,
+            )
             .flex()
             .items_center()
             .gap(px(6.0))
@@ -802,7 +921,9 @@ impl DetentApp {
             .text_size(px(14.0))
             .cursor_pointer()
             .hover(|s| s.bg(t.p_wash))
-            .when(focused && tree_focused, |e| e.border_2().border_color(t.p_ink))
+            .when(focused && tree_focused, |e| {
+                e.border_2().border_color(t.p_ink)
+            })
             .child(chevron(chev, 16.0, 1.8, t.p_mute))
             .child(self.mark(("mkc", j), key, mark_state, !can.is_empty(), cx))
             .child(
@@ -847,7 +968,12 @@ impl DetentApp {
         let t = self.theme;
         let m = &self.m;
         let d = &m.drivers[i];
-        let waiting: Vec<usize> = m.queue.iter().copied().filter(|&q| Some(q) != m.active).collect();
+        let waiting: Vec<usize> = m
+            .queue
+            .iter()
+            .copied()
+            .filter(|&q| Some(q) != m.active)
+            .collect();
         let w = waiting.iter().position(|&q| q == i);
         let sk = m.is_skip(i);
         let can = m.skippable(i);
@@ -870,7 +996,10 @@ impl DetentApp {
         let line2: AnyElement = if d.st == St::Failed {
             div()
                 .text_color(t.red)
-                .child(format!("Still on {}", d.from.clone().unwrap_or_else(|| "\u{2013}".into())))
+                .child(format!(
+                    "Still on {}",
+                    d.from.clone().unwrap_or_else(|| "\u{2013}".into())
+                ))
                 .into_any_element()
         } else {
             div()
@@ -895,7 +1024,11 @@ impl DetentApp {
                 Some(f) => format!("{f} to {}", d.to),
                 None => format!("missing, {}", d.to),
             },
-            if sw.is_empty() { String::new() } else { format!(", {sw}") }
+            if sw.is_empty() {
+                String::new()
+            } else {
+                format!(", {sw}")
+            }
         );
         let enabled = m.actionable(i);
         div()
@@ -903,8 +1036,13 @@ impl DetentApp {
             .role(Role::TreeItem)
             .aria_level(if kid { 2 } else { 1 })
             .aria_label(al)
-            .when(can, |e| e.aria_toggled(if sk { Toggled::False } else { Toggled::True }))
-            .when(focused, gpui::StatefulInteractiveElement::aria_active_descendant)
+            .when(can, |e| {
+                e.aria_toggled(if sk { Toggled::False } else { Toggled::True })
+            })
+            .when(
+                focused,
+                gpui::StatefulInteractiveElement::aria_active_descendant,
+            )
             .flex()
             .items_center()
             .gap(px(6.0))
@@ -915,8 +1053,16 @@ impl DetentApp {
             .pl(px(if kid { 28.0 } else { 6.0 }))
             .rounded(px(12.0))
             .hover(|s| s.bg(t.p_wash))
-            .when(focused && tree_focused, |e| e.border_2().border_color(t.p_ink))
-            .child(self.mark(("mkd", j), ListKey::Drv(i), if sk { MarkState::Off } else { MarkState::On }, can, cx))
+            .when(focused && tree_focused, |e| {
+                e.border_2().border_color(t.p_ink)
+            })
+            .child(self.mark(
+                ("mkd", j),
+                ListKey::Drv(i),
+                if sk { MarkState::Off } else { MarkState::On },
+                can,
+                cx,
+            ))
             .child(
                 div()
                     .flex_1()
@@ -942,9 +1088,11 @@ impl DetentApp {
             .child(
                 status_disc(32.0, status, &t)
                     .id(("lact", j))
-                    .when(enabled && !matches!(status, Status::Active | Status::Done | Status::Hidden), |e| {
-                        e.cursor_pointer()
-                    })
+                    .when(
+                        enabled
+                            && !matches!(status, Status::Active | Status::Done | Status::Hidden),
+                        |e| e.cursor_pointer(),
+                    )
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.list_focus = Some(ListKey::Drv(i));
                         this.row_action(i, cx);
@@ -966,7 +1114,11 @@ impl DetentApp {
         cx: &mut Context<'_, Self>,
     ) -> impl IntoElement + use<> {
         let t = self.theme;
-        let box_c = if state == MarkState::Off { t.pend } else { t.p_line };
+        let box_c = if state == MarkState::Off {
+            t.pend
+        } else {
+            t.p_line
+        };
         let gid: SharedString = format!("{}{}", id.0, id.1).into();
         let g2 = gid.clone();
         let glyph = |c: Hsla| match state {
@@ -995,7 +1147,11 @@ impl DetentApp {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .child(div().group_hover(g2.clone(), gpui::Styled::invisible).child(glyph(t.p_mute)))
+                    .child(
+                        div()
+                            .group_hover(g2.clone(), gpui::Styled::invisible)
+                            .child(glyph(t.p_mute)),
+                    )
                     .child(
                         div()
                             .absolute()
@@ -1041,9 +1197,10 @@ fn status_disc(size: f32, s: Status, t: &Theme) -> Div {
         .justify_center();
     let g = 14.0;
     match s {
-        Status::Install => base
-            .shadow(vec![ring(t.pend, 1.5)])
-            .child(icon(Icon::DownS, g, 2.0, t.p_ink)),
+        Status::Install => {
+            base.shadow(vec![ring(t.pend, 1.5)])
+                .child(icon(Icon::DownS, g, 2.0, t.p_ink))
+        }
         Status::Num(n) => base
             .bg(t.amber)
             .text_color(t.onamber)
@@ -1056,9 +1213,10 @@ fn status_disc(size: f32, s: Status, t: &Theme) -> Div {
             .shadow(vec![ring(t.ok, 2.0)])
             .child(div().size(px(10.0)).rounded_full().bg(t.ok)),
         Status::Done => base.child(icon(Icon::MarkTick, g, 2.0 * 12.0 / 14.0, t.ok)),
-        Status::Failed => base
-            .shadow(vec![ring(t.red, 1.5)])
-            .child(icon(Icon::Bang, g, 2.0, t.red)),
+        Status::Failed => {
+            base.shadow(vec![ring(t.red, 1.5)])
+                .child(icon(Icon::Bang, g, 2.0, t.red))
+        }
         Status::Hidden => base.invisible(),
     }
 }
@@ -1084,9 +1242,18 @@ fn flag(bad: bool, t: &Theme) -> impl IntoElement + use<> {
 fn dot(kind: Dot, t: &Theme) -> impl IntoElement + use<> {
     let base = div().size(px(11.0)).relative();
     match kind {
-        Dot::Plain => base.rounded_full().bg(t.plate).shadow(vec![ring(t.p_mute, 2.0)]),
-        Dot::Today => base.rounded_full().bg(t.ok).shadow(vec![shadow(t.plate, 0.0, 0.0, 3.0)]),
-        Dot::Rolled => base.rounded_full().bg(t.amber).shadow(vec![shadow(t.plate, 0.0, 0.0, 3.0)]),
+        Dot::Plain => base
+            .rounded_full()
+            .bg(t.plate)
+            .shadow(vec![ring(t.p_mute, 2.0)]),
+        Dot::Today => base
+            .rounded_full()
+            .bg(t.ok)
+            .shadow(vec![shadow(t.plate, 0.0, 0.0, 3.0)]),
+        Dot::Rolled => base
+            .rounded_full()
+            .bg(t.amber)
+            .shadow(vec![shadow(t.plate, 0.0, 0.0, 3.0)]),
         Dot::Backup => base
             .rounded(px(3.0))
             .bg(t.plate)

@@ -33,9 +33,17 @@ impl DetentApp {
             || self.panel == Some(Panel::List)
     }
 
-    pub(crate) fn render_titlebar(&mut self, cx: &mut Context<'_, Self>) -> impl IntoElement + use<> {
+    pub(crate) fn render_titlebar(
+        &mut self,
+        cx: &mut Context<'_, Self>,
+    ) -> impl IntoElement + use<> {
         let t = self.theme;
-        let mut bar = div().h(px(geom::TITLEBAR_H)).w_full().flex().flex_row().flex_none();
+        let mut bar = div()
+            .h(px(geom::TITLEBAR_H))
+            .w_full()
+            .flex()
+            .flex_row()
+            .flex_none();
         for (j, (p, ic, name)) in PANELS.into_iter().enumerate() {
             if p == Panel::List && !self.list_button() {
                 continue;
@@ -59,7 +67,11 @@ impl DetentApp {
                 .justify_center()
                 .group(id)
                 .hover(move |s| s.bg(hover_bg))
-                .child(div().group_hover(id, gpui::Styled::invisible).child(icon(ic, 10.0, 1.1, t.mute)))
+                .child(
+                    div()
+                        .group_hover(id, gpui::Styled::invisible)
+                        .child(icon(ic, 10.0, 1.1, t.mute)),
+                )
                 .child(
                     div()
                         .absolute()
@@ -137,7 +149,11 @@ impl DetentApp {
             .justify_center()
             .group(gid)
             .hover(|s| s.bg(t.wash))
-            .child(div().group_hover(gid, gpui::Styled::invisible).child(icon(glyph, 16.0, 1.6, t.mute)))
+            .child(
+                div()
+                    .group_hover(gid, gpui::Styled::invisible)
+                    .child(icon(glyph, 16.0, 1.6, t.mute)),
+            )
             .child(
                 div()
                     .absolute()

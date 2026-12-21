@@ -88,7 +88,10 @@ impl DevState {
 
 impl DetentApp {
     /// Arranges the model and view as the prototype's `goto(state)` does.
-    #[allow(clippy::too_many_lines, reason = "one arm per state, mirroring the prototype")]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one arm per state, mirroring the prototype"
+    )]
     pub(crate) fn apply_state(&mut self, s: DevState) {
         if s == DevState::Scanning {
             self.at(0.0, crate::app::Timer::AutoScan);

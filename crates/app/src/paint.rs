@@ -38,7 +38,14 @@ impl Painter {
     }
 
     /// Strokes a polyline (`closed` joins the ends) with round caps and joins.
-    pub(crate) fn stroke(&self, window: &mut Window, pts: &[Pt], closed: bool, width: f32, color: Hsla) {
+    pub(crate) fn stroke(
+        &self,
+        window: &mut Window,
+        pts: &[Pt],
+        closed: bool,
+        width: f32,
+        color: Hsla,
+    ) {
         self.stroke_cap(window, pts, closed, width, color, LineCap::Round);
     }
 
@@ -74,11 +81,16 @@ impl Painter {
             return;
         }
         let o = self.pt((c.0 - r, c.1 - r));
-        window.paint_quad(fill(Bounds::new(o, size(px(2.0 * r), px(2.0 * r))), color).corner_radii(px(r)));
+        window.paint_quad(
+            fill(Bounds::new(o, size(px(2.0 * r), px(2.0 * r))), color).corner_radii(px(r)),
+        );
     }
 
     /// A filled annular sector (see [`geom::sector`]).
-    #[allow(clippy::too_many_arguments, reason = "mirrors the spec's band(r, a0, a1, h, colour, rc)")]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "mirrors the spec's band(r, a0, a1, h, colour, rc)"
+    )]
     pub(crate) fn band(
         &self,
         window: &mut Window,
@@ -96,7 +108,10 @@ impl Painter {
     }
 
     /// The outline of an annular sector.
-    #[allow(clippy::too_many_arguments, reason = "mirrors band() plus a line width")]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "mirrors band() plus a line width"
+    )]
     pub(crate) fn outline(
         &self,
         window: &mut Window,
@@ -168,5 +183,10 @@ pub(crate) fn measure(window: &mut Window, text: &str, size: f32, weight: FontWe
         underline: None,
         strikethrough: None,
     };
-    f32::from(window.text_system().shape_line(text, px(size), &[run], None).width)
+    f32::from(
+        window
+            .text_system()
+            .shape_line(text, px(size), &[run], None)
+            .width,
+    )
 }

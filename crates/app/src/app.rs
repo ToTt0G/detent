@@ -24,9 +24,7 @@ use detent_core::{
     runner::{BatchEvent, Control},
 };
 use futures::{StreamExt, channel::mpsc};
-use gpui::{
-    App, Context, FocusHandle, Focusable, KeyDownEvent, ScrollHandle, Task, Window,
-};
+use gpui::{App, Context, FocusHandle, Focusable, KeyDownEvent, ScrollHandle, Task, Window};
 
 use crate::{
     anim::{ArcAnim, LabelAnim, Seeker, Settle},
@@ -685,14 +683,21 @@ impl DetentApp {
         }
     }
 
-    #[allow(clippy::too_many_lines, reason = "one pass over everything that moves, as in the spec")]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one pass over everything that moves, as in the spec"
+    )]
     fn step(&mut self, dt: f32) -> bool {
         let snap = self.reduce || std::mem::take(&mut self.snap_next);
         let mut st = Settle::default();
         let now = self.now;
         let n = self.m.n();
         self.level = geom::level(n, &self.dims);
-        if self.m.zoom.is_some_and(|z| self.level != Level::Groups || z >= self.m.ring.groups.len()) {
+        if self
+            .m
+            .zoom
+            .is_some_and(|z| self.level != Level::Groups || z >= self.m.ring.groups.len())
+        {
             self.m.zoom = None;
         }
         self.m.tick_install(now);
@@ -724,7 +729,14 @@ impl DetentApp {
         self.sync_keys(&keys);
         let hot = self.hot();
         let lens = hot.and_then(|h| {
-            geom::lens_for(h, &self.rest, &self.m.ring, self.level, self.m.zoom, &self.dims)
+            geom::lens_for(
+                h,
+                &self.rest,
+                &self.m.ring,
+                self.level,
+                self.m.zoom,
+                &self.dims,
+            )
         });
         let tgt = match &lens {
             Some(l) => geom::layout(&self.m.ring, &self.dims, &params, Some(l)),
@@ -749,7 +761,13 @@ impl DetentApp {
             st.go_eps(&mut a.s, ts, dt, rate, snap, 0.01);
             st.go_eps(&mut a.e, te, dt, rate, snap, 0.01);
             st.go(&mut a.dlv, dl, dt, 7.0, snap);
-            st.go(&mut a.fv, fill, dt, if fill >= 1.0 { 14.0 } else { 7.0 }, snap);
+            st.go(
+                &mut a.fv,
+                fill,
+                dt,
+                if fill >= 1.0 { 14.0 } else { 7.0 },
+                snap,
+            );
             st.go(&mut a.hv, if is_hot { 1.0 } else { 0.0 }, dt, 20.0, snap);
             st.go(&mut a.act, if active { 1.0 } else { 0.0 }, dt, rate, snap);
             st.go(&mut a.pop, 0.0, dt, 7.0, snap);
@@ -758,12 +776,18 @@ impl DetentApp {
         // Seeker, scan progress, rings.
         if let Some(mut s) = self.seeker {
             let last = self.m.ring.order().last();
-            let end = last.and_then(|i| tgt.slot.get(i).copied().flatten()).map_or(-90.0, |x| x.1);
+            let end = last
+                .and_then(|i| tgt.slot.get(i).copied().flatten())
+                .map_or(-90.0, |x| x.1);
             let ta = end + (self.seek_v / 2.0).min(12.0 / self.dims.px_deg + 2.0);
             st.go_eps(&mut s.a, ta, dt, 8.0, snap, 0.02);
             let on = if s.on { 1.0 } else { 0.0 };
             st.go(&mut s.size, on, dt, if s.on { 5.0 } else { 9.0 }, snap);
-            self.seeker = if !s.on && s.size < 0.01 { None } else { Some(s) };
+            self.seeker = if !s.on && s.size < 0.01 {
+                None
+            } else {
+                Some(s)
+            };
             if self.seeker.is_some() && !self.reduce {
                 st.moving = true; // it pulses
             }
@@ -775,7 +799,11 @@ impl DetentApp {
             }
         }
         st.go(&mut self.scan_p, self.scan_t, dt, 5.0, snap);
-        let sa = if self.m.mode == Mode::Scanning { 1.0 } else { 0.0 };
+        let sa = if self.m.mode == Mode::Scanning {
+            1.0
+        } else {
+            0.0
+        };
         st.go(&mut self.scan_a, sa, dt, 10.0, snap);
         st.go(&mut self.ring_full, self.ring_full_t, dt, 4.5, snap);
         let ra = if self.panel.is_some() { 0.0 } else { 1.0 };
@@ -797,9 +825,17 @@ impl DetentApp {
             self.hold(0.22);
         }
         let engaged = self.knob_hot || self.knob_focus_visible;
-        let fill = if knob.go || (knob.add && engaged) { 1.0 } else { 0.0 };
+        let fill = if knob.go || (knob.add && engaged) {
+            1.0
+        } else {
+            0.0
+        };
         st.go(&mut self.knob_fill, fill, dt, 16.0, snap);
-        let alt = if knob.alt.is_some() && engaged { 1.0 } else { 0.0 };
+        let alt = if knob.alt.is_some() && engaged {
+            1.0
+        } else {
+            0.0
+        };
         st.go(&mut self.knob_alt, alt, dt, 22.0, snap);
         let scale = if self.knob_down && !knob.disabled {
             0.97
@@ -831,7 +867,9 @@ impl DetentApp {
         }
 
         // ETA (SPEC §8.5).
-        if self.m.mode == Mode::Working && now - self.work_t0 >= if self.reduce { 0.0 } else { 0.65 } {
+        if self.m.mode == Mode::Working
+            && now - self.work_t0 >= if self.reduce { 0.0 } else { 0.65 }
+        {
             let s = self.m.eta.text().to_string();
             if s != self.eta_cand {
                 self.eta_cand.clone_from(&s);
@@ -889,7 +927,11 @@ impl DetentApp {
             self.reveal_t0 = now;
             let n = laid.len();
             for (j, k) in laid.iter().enumerate() {
-                let delay = if self.reduce { 0 } else { geom::reveal_delay_ms(j, n) };
+                let delay = if self.reduce {
+                    0
+                } else {
+                    geom::reveal_delay_ms(j, n)
+                };
                 self.labels.entry(*k).or_default().delay_ms = delay;
             }
             self.hold(0.45);
@@ -909,7 +951,8 @@ impl DetentApp {
         let xh = 46.0;
         let mut want_keys: Vec<Key> = self.lab_pos.iter().map(|p| p.key).collect();
         want_keys.extend(h);
-        self.labels.retain(|k, _| want_keys.contains(k) || laid.contains(k));
+        self.labels
+            .retain(|k, _| want_keys.contains(k) || laid.contains(k));
         for p in self.lab_pos.clone() {
             let k = p.key;
             let l = self.labels.entry(k).or_default();
@@ -968,16 +1011,26 @@ impl DetentApp {
         match m.mode {
             Mode::Idle => self.scan_error.clone().unwrap_or_default(),
             Mode::Scanning => m.scan_name.clone(),
-            Mode::Working if n > 1 => m.active.map(|i| m.drivers[i].name.clone()).unwrap_or_default(),
+            Mode::Working if n > 1 => m
+                .active
+                .map(|i| m.drivers[i].name.clone())
+                .unwrap_or_default(),
             Mode::Error if n > 1 => {
                 let f = m.failed();
                 f.first()
                     .map(|&i| {
-                        let more = if f.len() > 1 { format!("\u{1}+{}", f.len() - 1) } else { String::new() };
+                        let more = if f.len() > 1 {
+                            format!("\u{1}+{}", f.len() - 1)
+                        } else {
+                            String::new()
+                        };
                         format!(
                             "{}{more}\n{}",
                             m.drivers[i].name,
-                            m.drivers[i].from.clone().unwrap_or_else(|| "\u{2013}".into())
+                            m.drivers[i]
+                                .from
+                                .clone()
+                                .unwrap_or_else(|| "\u{2013}".into())
                         )
                     })
                     .unwrap_or_default()
@@ -990,7 +1043,10 @@ impl DetentApp {
                     String::new()
                 }
             }
-            Mode::Results => m.zoom.map(|z| m.group_name(z).to_owned()).unwrap_or_default(),
+            Mode::Results => m
+                .zoom
+                .map(|z| m.group_name(z).to_owned())
+                .unwrap_or_default(),
             _ => String::new(),
         }
     }
@@ -1243,9 +1299,19 @@ impl DetentApp {
     fn evaluate(&mut self) {
         let offers = self
             .backend
-            .evaluate(&self.scan_devices, &self.scan_found, self.settings.driver_packs)
+            .evaluate(
+                &self.scan_devices,
+                &self.scan_found,
+                self.settings.driver_packs,
+            )
             .into_iter()
-            .filter(|o| !self.settings.ignored.iter().any(|n| n == o.device_name.as_str()))
+            .filter(|o| {
+                !self
+                    .settings
+                    .ignored
+                    .iter()
+                    .any(|n| n == o.device_name.as_str())
+            })
             .collect::<Vec<_>>();
         self.m.scan_offers(&offers);
         self.found = self.m.n();
@@ -1261,7 +1327,8 @@ impl DetentApp {
             self.scan_name_k += 1;
             let left = (self.scan_wu_at - self.now).max(0.0);
             #[allow(clippy::cast_possible_truncation, reason = "progress")]
-            let p = (1.0 - left / (self.scan_wu_at - self.scan_last + 1e-6).max(1e-3)).clamp(0.0, 1.0) as f32;
+            let p = (1.0 - left / (self.scan_wu_at - self.scan_last + 1e-6).max(1e-3))
+                .clamp(0.0, 1.0) as f32;
             // Steps of eighths, as in the prototype.
             self.scan_t = self.scan_t.max((p * 8.0).floor() / 8.0 * 0.7);
             let step = if self.reduce { 0.4 } else { 0.105 };
@@ -1294,7 +1361,10 @@ impl DetentApp {
             // Nothing found and a source failed: not "up to date".
             self.m.mode = Mode::Idle;
             self.m.scan_name.clear();
-            let e = format!("Couldn\u{2019}t check for updates: {}", self.scan_failures[0]);
+            let e = format!(
+                "Couldn\u{2019}t check for updates: {}",
+                self.scan_failures[0]
+            );
             self.say(e.clone());
             self.scan_error = Some(e);
             return;
@@ -1580,7 +1650,9 @@ impl DetentApp {
         let lead = self.ms(0.3);
         let tail = self.ms(0.42);
         cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(Duration::from_secs_f64(lead)).await;
+            cx.background_executor()
+                .timer(Duration::from_secs_f64(lead))
+                .await;
             let mut restart = false;
             for (i, t) in targets {
                 let t0 = Instant::now();
@@ -1613,7 +1685,9 @@ impl DetentApp {
                     return;
                 }
             }
-            cx.background_executor().timer(Duration::from_secs_f64(tail)).await;
+            cx.background_executor()
+                .timer(Duration::from_secs_f64(tail))
+                .await;
             let _ = this.update(cx, |app, cx| {
                 app.sync();
                 let fx = app.m.undo_end(restart);
@@ -1672,7 +1746,12 @@ impl DetentApp {
         }
     }
 
-    pub(crate) fn toolbar_click(&mut self, p: Panel, window: &mut Window, cx: &mut Context<'_, Self>) {
+    pub(crate) fn toolbar_click(
+        &mut self,
+        p: Panel,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
         let next = if self.panel == Some(p) { None } else { Some(p) };
         self.open_panel(next, None);
         if next.is_none() {
@@ -1745,7 +1824,10 @@ impl DetentApp {
         self.hist_busy = true;
         let backend = self.backend.clone();
         let journal = backend.journal();
-        let targets: Vec<UndoTarget> = entries.iter().flat_map(|&e| journal.undo_targets(e)).collect();
+        let targets: Vec<UndoTarget> = entries
+            .iter()
+            .flat_map(|&e| journal.undo_targets(e))
+            .collect();
         let backup = match key {
             HistKey::Backup(at) => Some(*at),
             _ => None,
@@ -1770,7 +1852,12 @@ impl DetentApp {
     // ---------- keyboard ----------
 
     /// Keys anywhere: Tab moves focus; Esc backs out (SPEC §9).
-    pub(crate) fn key_root(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<'_, Self>) {
+    pub(crate) fn key_root(
+        &mut self,
+        ev: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
         self.sync();
         match ev.keystroke.key.as_str() {
             "tab" => {
@@ -1831,9 +1918,11 @@ impl DetentApp {
                 }
             }
             _ => {
-                let Some(ch) = ks.key_char.as_deref().filter(|c| {
-                    c.chars().count() == 1 && !c.trim().is_empty()
-                }) else {
+                let Some(ch) = ks
+                    .key_char
+                    .as_deref()
+                    .filter(|c| c.chars().count() == 1 && !c.trim().is_empty())
+                else {
                     return;
                 };
                 if ks.modifiers.control || ks.modifiers.alt || ks.modifiers.platform {
@@ -1946,7 +2035,10 @@ impl DetentApp {
         if rows.is_empty() {
             return;
         }
-        let cur = self.list_focus.filter(|k| rows.contains(k)).unwrap_or(rows[0]);
+        let cur = self
+            .list_focus
+            .filter(|k| rows.contains(k))
+            .unwrap_or(rows[0]);
         let at = rows.iter().position(|&r| r == cur).unwrap_or(0);
         let go = |this: &mut Self, j: usize| {
             let j = j.min(rows.len() - 1);
