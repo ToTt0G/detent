@@ -21,7 +21,8 @@
 //! | Request | Idle | Confirming | Running |
 //! |---|---|---|---|
 //! | `Install` | resolve → preflight → **confirm** → start batch | `Busy` | items in the batch: retry; new ones: resolve → **confirm** → add |
-//! | `Rollback` | journal target → **confirm** → `DiRollbackDriver` → journal | `Busy` | `Busy` |
+//! | `Rollback` | journal target → **confirm** → `DiRollbackDriver` (an extension: remove its package) → journal | `Busy` | `Busy` |
+//! | `RollbackEntry` | every device of a journal entry → **one confirm** → each as above | `Busy` | `Busy` |
 //! | `CreateRestorePoint` | create | `Busy` | `Busy` |
 //! | `Cancel` | `NotFound` | `Busy` | cancel batch / take one item out |
 //! | `Status`, `Subscribe` | always | always | always |
@@ -54,16 +55,17 @@ use detent_core::{
     ids::{CandidateId, DeviceInstanceId, EntryId},
     journal::{
         BatchRecord, EntryKind, ItemOutcome, Journal, RestorePointStatus, RollbackMethod,
-        RollbackRecord, Timestamp,
+        RollbackRecord, Timestamp, UndoTarget,
     },
     pipeline::{ItemState, ItemView},
     policy::OfferedUpdate,
     runner::{BatchEvent, Control, LocalRunner, RunnerOptions},
-    source::BatchRunner,
+    source::{BatchRunner, Failure, RollbackOutcome},
 };
 use detent_ipc::{
-    ClientKind, ClientMessage, ErrorCode, HelperEvent, HelperMessage, HelperStatus, InstallItem,
-    IpcError, Request, Response, accept_hello, read_frame, write_frame,
+    ClientKind, ClientMessage, DeviceRollback, ErrorCode, HelperEvent, HelperMessage, HelperStatus,
+    InstallItem, IpcError, Request, Response, RollbackResult, accept_hello, read_frame,
+    write_frame,
 };
 use futures::{StreamExt, channel::mpsc::UnboundedSender};
 
@@ -261,7 +263,8 @@ impl Helper {
                         crate::log::line(format!("request {id} from {client:?}: {e}"));
                     }
                     let reply = HelperMessage::Response { id, result };
-                    if write_frame(&mut conn, &reply).is_err() {
+                    if let Err(e) = write_frame(&mut conn, &reply) {
+                        crate::log::line(format!("could not send the reply to request {id}: {e}"));
                         return;
                     }
                 }
@@ -343,6 +346,7 @@ impl Helper {
             Request::Cancel { item } => self.cancel(item),
             Request::CreateRestorePoint => self.restore_point(),
             Request::Rollback { device_instance_id } => self.rollback(&device_instance_id, client),
+            Request::RollbackEntry { entry } => self.rollback_entry(entry, client),
             Request::Install {
                 items,
                 restore_point,
@@ -493,7 +497,7 @@ impl Helper {
         let plan = batch::plan(&resolved.offers, &Selection::Only(ids), &SkipSet::default());
         let findings = preflight::evaluate(&self.svc.facts.gather(), &plan.items);
         if let Some(why) = preflight::blocking(&findings) {
-            return Err(err(ErrorCode::Policy, why));
+            return Err(err(ErrorCode::Preflight, why));
         }
         let rp = restore_point || plan.restore_point == batch::RestorePointRule::Required;
         self.confirm(&Confirmation::install(
@@ -620,7 +624,7 @@ impl Helper {
         }
         let findings = preflight::evaluate(&self.svc.facts.gather(), &resolved.offers);
         if let Some(why) = preflight::blocking(&findings) {
-            return Err(err(ErrorCode::Policy, why));
+            return Err(err(ErrorCode::Preflight, why));
         }
         self.confirm(&Confirmation::install(
             Action::Add,
@@ -677,38 +681,109 @@ impl Helper {
                 "Detent has no record of changing this device's driver, so it won't roll it back.",
             ));
         };
-        let current = futures::executor::block_on(self.svc.devices.read(device))
-            .map_err(|f| err(ErrorCode::Internal, f.message))?
-            .ok_or_else(|| err(ErrorCode::NotFound, "This device is no longer present."))?;
-        let undo = self
-            .svc
-            .journal
-            .read(|j| undo_kind(j, target.entry, device, &current))
-            .map_err(|why| err(ErrorCode::Policy, why))?;
-        let from = match &undo {
-            Undo::RemoveExtension(e) => e.version,
-            Undo::Rollback => current.installed.as_ref().and_then(|d| d.version),
-        };
+        let step = self.plan_undo(target)?;
         self.confirm(&Confirmation {
             action: Action::Rollback,
-            lines: vec![Line {
-                device: target.device_name.clone(),
-                from: from.map(|v| v.to_string()),
-                to: target
-                    .restores
-                    .as_ref()
-                    .and_then(|d| d.version)
-                    .map(|v| v.to_string()),
-                source: None,
-                firmware: false,
-                extension: matches!(undo, Undo::RemoveExtension(_)),
-                display: false,
-            }],
+            lines: vec![step.line()],
             warnings: Vec::new(),
             requested_by: client,
             restore_point: false,
         })?;
         self.lock().phase = Phase::Working;
+        self.run_undo(step)
+            .map(Response::Rollback)
+            .map_err(|f| err(ErrorCode::Internal, f.message))
+    }
+
+    fn rollback_entry(&self, entry: EntryId, client: ClientKind) -> Result<Response, IpcError> {
+        self.claim(Phase::Confirming)?;
+        let r = self.rollback_entry_claimed(entry, client);
+        self.back_to_idle();
+        r
+    }
+
+    /// Every device still undoable from `entry`, newest change first, after
+    /// one confirmation. A device that fails does not stop the others.
+    fn rollback_entry_claimed(
+        &self,
+        entry: EntryId,
+        client: ClientKind,
+    ) -> Result<Response, IpcError> {
+        let _guard = self.svc.batch_lock.try_acquire().ok_or_else(busy)?;
+        let mut targets = self.svc.journal.read(|j| j.undo_targets(entry));
+        // One undo per device (a batch may have changed a device's driver
+        // and added an extension; the newest change is undone).
+        let mut seen = Vec::new();
+        targets.retain(|t| {
+            let new = !seen.contains(&t.device);
+            seen.push(t.device.clone());
+            new
+        });
+        if targets.is_empty() {
+            return Err(err(
+                ErrorCode::NotFound,
+                format!("Detent's history has nothing left to undo in entry {entry}."),
+            ));
+        }
+        let steps = targets
+            .into_iter()
+            .map(|t| self.plan_undo(t))
+            .collect::<Result<Vec<_>, _>>()?;
+        self.confirm(&Confirmation {
+            action: Action::Rollback,
+            lines: steps.iter().map(UndoStep::line).collect(),
+            warnings: Vec::new(),
+            requested_by: client,
+            restore_point: false,
+        })?;
+        self.lock().phase = Phase::Working;
+        let results = steps
+            .into_iter()
+            .map(|step| {
+                let device_instance_id = step.target.device.clone();
+                let result = match self.run_undo(step) {
+                    Ok(o) => RollbackResult::RolledBack(o),
+                    Err(f) => RollbackResult::Failed { message: f.message },
+                };
+                DeviceRollback {
+                    device_instance_id,
+                    result,
+                }
+            })
+            .collect();
+        Ok(Response::RollbackEntry { results })
+    }
+
+    /// Reads the device and decides how its change is undone.
+    fn plan_undo(&self, target: UndoTarget) -> Result<UndoStep, IpcError> {
+        let current = futures::executor::block_on(self.svc.devices.read(&target.device))
+            .map_err(|f| err(ErrorCode::Internal, f.message))?
+            .ok_or_else(|| {
+                err(
+                    ErrorCode::NotFound,
+                    format!("{} is no longer present.", target.device_name),
+                )
+            })?;
+        let undo = self
+            .svc
+            .journal
+            .read(|j| undo_kind(j, target.entry, &target.device, &current))
+            .map_err(|why| err(ErrorCode::Policy, why))?;
+        Ok(UndoStep {
+            target,
+            current,
+            undo,
+        })
+    }
+
+    /// Undoes one device and journals what happened.
+    fn run_undo(&self, step: UndoStep) -> Result<RollbackOutcome, Failure> {
+        let UndoStep {
+            target,
+            current,
+            undo,
+        } = step;
+        let device = &target.device;
         let (result, before) = match &undo {
             Undo::Rollback => (
                 futures::executor::block_on(self.svc.installer.rollback(device)),
@@ -755,8 +830,6 @@ impl Helper {
             crate::log::line(format!("journal: could not record a rollback: {e}"));
         }
         result
-            .map(Response::Rollback)
-            .map_err(|f| err(ErrorCode::Internal, f.message))
     }
 
     fn on_event(&self, entry: detent_core::ids::EntryId, ev: BatchEvent) {
@@ -833,6 +906,38 @@ impl Helper {
             && s.subs.is_empty()
             && s.connections == 0
             && now.duration_since(s.last_activity) >= idle_timeout
+    }
+}
+
+/// One device to undo: the journal's target, the device now, and how.
+#[derive(Debug)]
+struct UndoStep {
+    target: UndoTarget,
+    current: Device,
+    undo: Undo,
+}
+
+impl UndoStep {
+    /// The confirmation window's row.
+    fn line(&self) -> Line {
+        let from = match &self.undo {
+            Undo::RemoveExtension(e) => e.version,
+            Undo::Rollback => self.current.installed.as_ref().and_then(|d| d.version),
+        };
+        Line {
+            device: self.target.device_name.clone(),
+            from: from.map(|v| v.to_string()),
+            to: self
+                .target
+                .restores
+                .as_ref()
+                .and_then(|d| d.version)
+                .map(|v| v.to_string()),
+            source: None,
+            firmware: false,
+            extension: matches!(self.undo, Undo::RemoveExtension(_)),
+            display: false,
+        }
     }
 }
 

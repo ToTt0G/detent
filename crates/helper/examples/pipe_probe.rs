@@ -8,6 +8,8 @@
 //! pipe_probe status        print the helper's status
 //! pipe_probe install       run the fake "Update all" batch; retry each failed item once
 //! pipe_probe rollback      roll back the last device the fake journal shows
+//! pipe_probe undo-entry    undo the fake journal's last undoable entry (one window)
+//! pipe_probe identity      who serves the test pipe (owner, integrity; expect NOT elevated)
 //! pipe_probe bad-frames    send malformed frames; expect errors and closed connections
 //! ```
 //!
@@ -78,9 +80,13 @@ mod win {
             },
             "install" => install(),
             "rollback" => rollback(),
+            "undo-entry" => undo_entry(),
+            "identity" => identity(),
             "bad-frames" => bad_frames(),
             _ => {
-                println!("FAIL usage: pipe_probe ensure|status|install|rollback|bad-frames");
+                println!(
+                    "FAIL usage: pipe_probe ensure|status|install|rollback|undo-entry|identity|bad-frames"
+                );
                 2
             }
         }
@@ -169,6 +175,57 @@ mod win {
             ItemState::Downloading { .. } => "downloading".into(),
             ItemState::Failed { message, .. } => format!("failed: {message}"),
             other => format!("{other:?}"),
+        }
+    }
+
+    fn identity() -> i32 {
+        match raw() {
+            Ok(f) => {
+                let id = detent_ipc::pipe::server_identity(&f);
+                println!(
+                    "OK identity pid={} owner={} integrity={} elevated={}",
+                    id.pid,
+                    id.owner_sid.as_deref().unwrap_or("?"),
+                    id.integrity_rid
+                        .map_or_else(|| "?".to_owned(), |r| format!("0x{r:X}")),
+                    id.is_elevated()
+                );
+                0
+            }
+            Err(e) => {
+                println!("FAIL connect: {e}");
+                1
+            }
+        }
+    }
+
+    fn undo_entry() -> i32 {
+        let path = std::env::temp_dir()
+            .join("detent-helper-fake")
+            .join("journal.json");
+        let Some(entry) = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|t| Journal::from_json(&t).ok())
+            .and_then(|j| j.last_undoable())
+        else {
+            println!(
+                "FAIL nothing to undo in the fake journal at {}",
+                path.display()
+            );
+            return 1;
+        };
+        match client().rollback_entry(entry) {
+            Ok(results) => {
+                for r in &results {
+                    println!("OK undo {} {:?}", r.device_instance_id, r.result);
+                }
+                println!("OK undo-entry {entry}: {} device(s)", results.len());
+                0
+            }
+            Err(e) => {
+                println!("ERROR {e}");
+                1
+            }
         }
     }
 

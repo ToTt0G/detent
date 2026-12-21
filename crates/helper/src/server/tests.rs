@@ -324,7 +324,7 @@ fn preflight_blockers_refuse_before_the_window() {
         },
     );
     let err = r.unwrap_err();
-    assert_eq!(err.code, ErrorCode::Policy);
+    assert_eq!(err.code, ErrorCode::Preflight);
     assert!(err.message.contains("Windows Update service"));
     assert!(e.script.shown().is_empty());
     assert!(matches!(c.status().unwrap(), HelperStatus::Idle));
@@ -619,4 +619,50 @@ fn second_batch_is_busy_while_one_runs() {
     assert_eq!(r.unwrap_err().code, ErrorCode::Busy);
     drop(lock);
     assert!(e.script.shown().is_empty());
+}
+
+#[test]
+fn a_whole_batch_is_undone_after_one_confirmation() {
+    let e = env(&[true, true], Facts::default());
+    let offers: Vec<_> = offers().into_iter().take(3).collect();
+    let p = plan(&offers, &Selection::All, &SkipSet::default());
+    let c = client(&e, ClientKind::Cli);
+    let (fut, handle) = c.run(p);
+    let states = finished_items(&collect(handle, fut));
+    let done = states
+        .iter()
+        .filter(|s| matches!(s, ItemState::Done { .. }))
+        .count();
+    assert!(done >= 2, "{states:?}");
+    let entry = e.helper.svc.journal.read(|j| j.entries[0].id);
+
+    let results = c.rollback_entry(entry).unwrap();
+    assert_eq!(results.len(), done);
+    assert!(
+        results
+            .iter()
+            .all(|r| matches!(r.result, detent_ipc::RollbackResult::RolledBack(_))),
+        "{results:?}"
+    );
+    // Two windows in all: the install and ONE for the whole undo.
+    let shown = e.script.shown();
+    assert_eq!(shown.len(), 2);
+    assert_eq!(shown[1].action, Action::Rollback);
+    assert_eq!(shown[1].lines.len(), done);
+    assert_eq!(shown[1].heading(), format!("Roll back {done} drivers?"));
+    // Each device has its own rollback record; nothing is left to undo.
+    e.helper.svc.journal.read(|j| {
+        assert!(j.undo_targets(entry).is_empty());
+        assert_eq!(j.entries.len(), 1 + done);
+    });
+    // Asking again: nothing left.
+    let again = c.rollback_entry(entry).unwrap_err();
+    assert!(matches!(
+        again,
+        ClientError::Helper(detent_ipc::IpcError {
+            code: ErrorCode::NotFound,
+            ..
+        })
+    ));
+    assert_eq!(e.script.shown().len(), 2);
 }

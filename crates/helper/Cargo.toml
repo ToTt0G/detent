@@ -26,6 +26,9 @@ detent-wu.workspace = true
 # source: the helper downloads, re-verifies and installs from them itself.
 detent-catalog = { path = "../catalog" }
 detent-sdio.workspace = true
+# App self-update: the elevated half (verify and apply a signed release).
+# `main` hands it its arguments first.
+detent-update.workspace = true
 futures.workspace = true
 # The session user's settings file (pack folders only; see src/sources.rs).
 serde.workspace = true

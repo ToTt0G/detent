@@ -14,8 +14,8 @@
 
 use detent_core::{
     device::{
-        Candidate, CandidateSource, Device, EXTENSION_CLASS_GUID, InstalledDriver, MatchRank, SignerClass,
-        UntrustedText,
+        Candidate, CandidateSource, Device, EXTENSION_CLASS_GUID, InstalledDriver, MatchRank,
+        SignerClass, UntrustedText,
     },
     ids::{ClassGuid, DeviceInstanceId, HardwareId, UpdateId},
     source::{Failure, FailureKind},
@@ -458,7 +458,8 @@ pub fn device_from_raw(raw: &RawDevice) -> Result<Device, SkippedDevice> {
                 version: e.version.as_deref().and_then(|v| v.trim().parse().ok()),
                 date: e.date.as_deref().and_then(|d| DriverDate::parse(d).ok()),
                 signer: if is_oem_inf(&e.inf_name) {
-                    e.signer_score.map_or(SignerClass::Unknown, signer_from_score)
+                    e.signer_score
+                        .map_or(SignerClass::Unknown, signer_from_score)
                 } else {
                     SignerClass::Inbox
                 },
@@ -886,6 +887,9 @@ mod tests {
         assert_eq!(k(0x8024_002F), FailureKind::ServiceUnavailable);
         assert_eq!(k(0x8024_0016), FailureKind::ServiceUnavailable);
         assert!(classify_hresult("x", 0x8024_0016).retryable);
+        // WU_E_OPERATIONINPROGRESS: e.g. our own download job still open.
+        assert_eq!(k(0x8024_0009), FailureKind::ServiceUnavailable);
+        assert!(classify_hresult("x", 0x8024_0009).retryable);
         assert_eq!(k(0x8024_402C), FailureKind::Network);
         assert_eq!(k(0x8007_2EFD), FailureKind::Network);
         assert_eq!(k(0x8024_6007), FailureKind::Network);
@@ -932,8 +936,14 @@ mod tests {
             signer_from_ekus(&v(&["1.3.6.1.5.5.7.3.3", OID_WHQL])),
             SignerClass::Whql
         );
-        assert_eq!(signer_from_ekus(&v(&[OID_ATTESTED])), SignerClass::Attestation);
-        assert_eq!(signer_from_ekus(&v(&[OID_WINDOWS, OID_WHQL])), SignerClass::Inbox);
+        assert_eq!(
+            signer_from_ekus(&v(&[OID_ATTESTED])),
+            SignerClass::Attestation
+        );
+        assert_eq!(
+            signer_from_ekus(&v(&[OID_WINDOWS, OID_WHQL])),
+            SignerClass::Inbox
+        );
         assert_eq!(
             signer_from_ekus(&v(&["1.3.6.1.5.5.7.3.3"])),
             SignerClass::Unknown,

@@ -6,10 +6,19 @@
 //!
 //! Exit codes: 0 idle exit, 2 bad command line, 3 not elevated, 4 setup
 //! failed (see the log), 5 another helper already serves this session.
+//! Started with `detent-update`'s arguments it applies an app update
+//! instead (`detent_update::helper_entry`: 0 done, 1 failed, 2 bad
+//! arguments).
 
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 fn main() {
+    // Applying an app update is a different job of this binary
+    // (`detent-update`'s own arguments); it must run before our own
+    // argument parsing, which would reject them.
+    if let Some(code) = detent_update::helper_entry(std::env::args_os().skip(1)) {
+        std::process::exit(code);
+    }
     detent_helper::log::log_panics();
     let args = match detent_helper::args::parse(std::env::args().skip(1)) {
         Ok(a) => a,

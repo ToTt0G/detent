@@ -179,9 +179,10 @@ impl Confirmation {
         match self.action {
             Action::Install => format!("Install {drivers}?"),
             Action::Add => format!("Add {drivers} to the running update?"),
-            Action::Rollback => match self.lines.first() {
-                Some(l) => format!("Roll back the driver for {}?", l.device),
-                None => "Roll back a driver?".to_owned(),
+            Action::Rollback => match &self.lines[..] {
+                [l] => format!("Roll back the driver for {}?", l.device),
+                [] => "Roll back a driver?".to_owned(),
+                _ => format!("Roll back {drivers}?"),
             },
         }
     }
@@ -201,10 +202,16 @@ impl Confirmation {
         }
         out.push('\n');
         match self.action {
-            Action::Rollback if self.lines.iter().any(|l| l.extension) => {
+            Action::Rollback if self.lines.iter().all(|l| l.extension) => {
                 out.push_str(
                     "Windows removes the extension driver Detent installed; \
                      the device keeps its own driver.\n",
+                );
+            }
+            Action::Rollback if self.lines.len() > 1 => {
+                out.push_str(
+                    "Windows puts back the drivers these devices used before, and removes \
+                     extension drivers Detent added. Each is undone in turn.\n",
                 );
             }
             Action::Rollback => {
