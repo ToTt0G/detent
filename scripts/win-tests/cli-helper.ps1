@@ -107,11 +107,13 @@ function Run-Answering([string]$argline, [string]$name, [string]$answer, [int]$s
             Start-Sleep -Milliseconds 700
         }
     }
-    if (-not $p.HasExited) {
-        # Timed out: stop the helper too, so its window can't leak into the next check.
-        $p.Kill(); $p.WaitForExit(); Stop-TestHelper
-    }
+    if (-not $p.HasExited) { $p.Kill() }
     $p.WaitForExit()
+    # Each check starts a fresh test helper (its journal file survives). A
+    # second session on a helper that has just seen a Cancel loses its
+    # connection (run 6 on the test PC; reported to the helper/ipc owners),
+    # and a timed-out window must not leak into the next check.
+    Stop-TestHelper
     $lines = @(Get-Content "out\$name.out.txt" -ErrorAction SilentlyContinue | Where-Object { $_ })
     @{ code = $p.ExitCode; windows = $windows; out = $lines }
 }
