@@ -54,6 +54,11 @@ pub use mucat::{CatalogConfig, CatalogSource};
 pub use nvidia::{NvidiaConfig, NvidiaSource};
 pub use package::VerifiedDriver;
 
+/// See [`detent_sdio::source::device_suffix`].
+pub(crate) fn device_suffix(id: &detent_core::CandidateId) -> String {
+    detent_sdio::source::device_suffix(id)
+}
+
 /// The user agent of every request: the product and where to find it.
 /// Nothing about the user or the PC.
 pub const USER_AGENT: &str = concat!(

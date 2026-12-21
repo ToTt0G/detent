@@ -199,7 +199,7 @@ impl NvidiaSource {
     /// The newest driver NVIDIA offers for PCI device id `dev` (4 hex
     /// digits), from the cache if `cached`.
     pub fn lookup(&self, dev: &str, cached: bool) -> Result<Option<NvDriver>, SourceError> {
-        self.inner.lookup(dev, cached)
+        self.inner.lookup(dev, cached, self.inner.config.studio)
     }
 
     /// Scans one device (blocking).
@@ -244,15 +244,13 @@ impl NvidiaSource {
             .strip_prefix("PCI\\VEN_10DE&DEV_")
             .filter(|d| d.len() == 4 && d.bytes().all(|b| b.is_ascii_hexdigit()))
             .ok_or_else(|| SourceError::Mismatch(format!("{hwid} is not an NVIDIA GPU id")))?;
-        if studio != self.inner.config.studio {
-            return Err(SourceError::Mismatch(
-                "the Game Ready/Studio setting changed since the scan; scan again".into(),
-            ));
-        }
-        let driver = self.inner.lookup(dev, false)?.ok_or_else(|| {
+        // Ask for the candidate's own channel: the helper's download source
+        // is not built per channel, and a Studio driver must be re-found
+        // as a Studio driver.
+        let driver = self.inner.lookup(dev, false, studio)?.ok_or_else(|| {
             SourceError::Mismatch("NVIDIA no longer offers a driver for this GPU".into())
         })?;
-        if driver.id != id {
+        if driver.id != id || driver.studio != studio {
             return Err(SourceError::Mismatch(format!(
                 "NVIDIA now offers driver {} instead of the one found by the scan; scan again",
                 driver.version
@@ -261,9 +259,10 @@ impl NvidiaSource {
         let url = DOWNLOAD_HOSTS
             .check(&driver.url)
             .ok_or_else(|| SourceError::NotAllowed(driver.url.clone()))?;
-        let token = format!("nvidia-{id}-{}", driver.version);
+        let suffix = crate::device_suffix(&candidate.id);
+        let token = format!("nvidia-{id}{suffix}-{}", driver.version);
         fs::create_dir_all(staging).map_err(|e| SourceError::io(staging, e))?;
-        let exe = staging.join(format!("nvidia-{id}.exe"));
+        let exe = staging.join(format!("nvidia-{id}{suffix}.exe"));
         self.inner.net.download(
             &url,
             &DOWNLOAD_HOSTS,
@@ -296,7 +295,10 @@ impl NvidiaSource {
         let (id, _, hwid) = Self::claim(candidate)?;
         let display: NvVersion = staged
             .token
-            .strip_prefix(&format!("nvidia-{id}-"))
+            .strip_prefix(&format!(
+                "nvidia-{id}{}-",
+                crate::device_suffix(&candidate.id)
+            ))
             .and_then(|v| v.parse().ok())
             .filter(|_| staged.candidate == candidate.id)
             .ok_or_else(|| {
@@ -325,8 +327,13 @@ impl NvidiaSource {
 }
 
 impl Inner {
-    fn lookup(&self, dev: &str, cached: bool) -> Result<Option<NvDriver>, SourceError> {
-        let url = lookup_url(dev, &self.config.target, self.config.studio);
+    fn lookup(
+        &self,
+        dev: &str,
+        cached: bool,
+        studio: bool,
+    ) -> Result<Option<NvDriver>, SourceError> {
+        let url = lookup_url(dev, &self.config.target, studio);
         let key = format!("nvidia-lookup:{url}");
         let parse = |body: &str| {
             parse::parse_lookup(body).map_err(|e| SourceError::Unexpected {
@@ -383,7 +390,7 @@ impl Inner {
         let Some((hwid, dev)) = nvidia_gpu(d) else {
             return Ok(None);
         };
-        let Some(driver) = self.lookup(&dev, true)? else {
+        let Some(driver) = self.lookup(&dev, true, self.config.studio)? else {
             return Ok(None);
         };
         if !driver.whql || !driver.dch || driver.beta {
@@ -638,6 +645,64 @@ mod tests {
         };
         fs::rename(&out, staging.join(&wrong.token)).unwrap();
         assert!(src.verify_package(&c, &wrong).is_err());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn studio_candidate_for_one_of_two_gpus_downloads_through_a_game_ready_source() {
+        let dir = temp_dir("nv-studio");
+        let exe = sfx(
+            &dir,
+            &[
+                ("Display.Driver/nv_dispi.inf", NV_INF.as_bytes()),
+                ("Display.Driver/nv_disp.cat", &cat_bytes(true)),
+            ],
+        );
+        let staging = dir.join("staging");
+        // The helper's download source: built with the default channel.
+        let (t, src) = setup(Some(staging.clone()));
+        let target = Target::windows_x64(26100);
+        let studio =
+            fixture("nvidia/gtx1060-game-ready.json").replace("\"IsCRD\": 0", "\"IsCRD\": 1");
+        t.route(
+            "GET",
+            &lookup_url("1C03", &target, true),
+            200,
+            studio.into_bytes(),
+        );
+        t.route("GET", URL, 200, fs::read(&exe).unwrap());
+        let mut c = src
+            .scan_device(&gtx1060(Some("32.0.15.8266")))
+            .unwrap()
+            .unwrap();
+        // What the helper's Studio lookup found, for the second of two GPUs.
+        c.source = CandidateSource::Nvidia {
+            download_id: 280_034,
+            studio: true,
+            hardware_id: HardwareId::new(r"PCI\VEN_10DE&DEV_1C03").unwrap(),
+        };
+        c.id = c
+            .source
+            .candidate_id()
+            .for_device(&detent_core::DeviceInstanceId::new(r"PCI\VEN_10DE&DEV_1C03\4&2").unwrap());
+        let staged = src
+            .download_blocking(&c, &|_, _| {}, &AtomicBool::new(false))
+            .unwrap();
+        // Its own staging name, so the other GPU's download can't touch it.
+        assert!(
+            staged.token.starts_with("nvidia-280034-"),
+            "{}",
+            staged.token
+        );
+        assert!(staged.token.ends_with("-582.78"));
+        assert_ne!(staged.token, "nvidia-280034-582.78");
+        src.verify_package(&c, &staged).unwrap();
+        // The plain token is not this candidate's.
+        let plain = Staged {
+            token: "nvidia-280034-582.78".into(),
+            ..staged.clone()
+        };
+        assert!(src.verify_package(&c, &plain).is_err());
         let _ = fs::remove_dir_all(dir);
     }
 }

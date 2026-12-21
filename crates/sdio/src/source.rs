@@ -137,11 +137,18 @@ impl PackSource {
         }
     }
 
+    /// The staging name of `candidate`: its manifest id (a validated name,
+    /// never a path), plus the device hash when identical devices are each
+    /// offered the same entry, so their extractions don't replace each other.
+    fn token(candidate: &Candidate) -> Result<String, PackError> {
+        let manifest = Self::manifest_of(candidate)?;
+        Ok(format!("{manifest}{}", device_suffix(&candidate.id)))
+    }
+
     /// The staging folder of a staged candidate, after checking the token.
     fn staged_dir(&self, candidate: &Candidate, staged: &Staged) -> Result<PathBuf, PackError> {
-        let manifest = Self::manifest_of(candidate)?;
-        // The token is the manifest id: a validated name, never a path.
-        if staged.candidate != candidate.id || staged.token != manifest.as_str() {
+        let token = Self::token(candidate)?;
+        if staged.candidate != candidate.id || staged.token != token {
             return Err(PackError::Mismatch(
                 "staged token does not belong to this candidate".into(),
             ));
@@ -150,7 +157,7 @@ impl PackSource {
             .staging
             .as_ref()
             .ok_or_else(|| PackError::Mismatch("no staging folder configured".into()))?;
-        Ok(staging.join(manifest.as_str()))
+        Ok(staging.join(token))
     }
 
     fn stage_plan(&self, candidate: &Candidate) -> Result<(PathBuf, String, PathBuf), PackError> {
@@ -164,7 +171,7 @@ impl PackSource {
         Ok((
             pack.path.clone(),
             text(entry.inf_path()),
-            staging.join(manifest.as_str()),
+            staging.join(Self::token(candidate)?),
         ))
     }
 
@@ -187,6 +194,27 @@ impl PackSource {
             class_guid: candidate.class_guid.clone(),
         };
         verify_package(&dir, &claim, &self.target)
+    }
+}
+
+/// `-<hash>` when `id` is device-qualified (`<base>::<8 hex>`, see
+/// `CandidateId::for_device`), else nothing. Staging names carry it, so two
+/// identical devices offered the same package each download and extract
+/// into their own files instead of truncating, appending to or deleting
+/// each other's (and one installing what the other re-extracted after its
+/// checks). Only lowercase hex gets through: the result is part of a path.
+#[must_use]
+pub fn device_suffix(id: &detent_core::CandidateId) -> String {
+    match id
+        .as_str()
+        .split_once(detent_core::CandidateId::DEVICE_SEPARATOR)
+    {
+        Some((_, h))
+            if !h.is_empty() && h.len() <= 16 && h.bytes().all(|b| b.is_ascii_hexdigit()) =>
+        {
+            format!("-{}", h.to_ascii_lowercase())
+        }
+        _ => String::new(),
     }
 }
 
@@ -345,7 +373,7 @@ impl Source for PackSource {
             let fail = |e: PackError| e.into_failure(FailureKind::Other);
             self.collection_async().await?;
             let (pack, folder, dest) = self.stage_plan(candidate).map_err(fail)?;
-            let token = Self::manifest_of(candidate).map_err(fail)?.to_string();
+            let token = Self::token(candidate).map_err(fail)?;
             run_blocking(move |cancel| stage(&pack, &folder, &dest, &*progress, cancel))
                 .await
                 .map_err(fail)?;
@@ -477,6 +505,11 @@ mod tests {
 
         let progress: ProgressFn = Arc::new(|_, _| {});
         let staged = block_on(src.download(c, progress.clone())).unwrap();
+        assert_eq!(
+            device_suffix(&c.id),
+            "",
+            "a single device keeps its plain id"
+        );
         assert_eq!(&staged.token, manifest_id.as_str());
         assert!(
             staging
@@ -490,7 +523,27 @@ mod tests {
         assert!(v.catalog.ends_with("x.cat"));
 
         // Staging again replaces the old extraction.
-        block_on(src.download(c, progress)).unwrap();
+        block_on(src.download(c, progress.clone())).unwrap();
+
+        // The same entry for a second, identical device: its own folder.
+        let mut twin = c.clone();
+        twin.id = c.id.for_device(
+            &detent_core::DeviceInstanceId::new(r"PCI\VEN_1&DEV_2&SUBSYS_1\4&2").unwrap(),
+        );
+        let staged2 = block_on(src.download(&twin, progress.clone())).unwrap();
+        assert_ne!(staged2.token, staged.token);
+        assert!(staged2.token.starts_with(manifest_id.as_str()));
+        assert!(
+            staging
+                .join(&staged2.token)
+                .join("acme/x64/net.sys")
+                .is_file()
+        );
+        block_on(src.verify(&twin, &staged2)).unwrap();
+        // Each candidate accepts only its own token.
+        assert!(src.verify_package(&twin, &staged).is_err());
+        assert!(src.verify_package(c, &staged2).is_err());
+        assert_eq!(device_suffix(&c.id), "");
 
         // A tampered candidate or token fails verification.
         let mut bad = c.clone();

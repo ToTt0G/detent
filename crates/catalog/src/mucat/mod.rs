@@ -313,8 +313,10 @@ impl CatalogSource {
         }
     }
 
-    fn token(update: &UpdateId) -> String {
-        format!("catalog-{update}")
+    /// The staging name of `candidate`'s package: the update id, plus the
+    /// device hash when several identical devices are offered it.
+    fn token(update: &UpdateId, candidate: &Candidate) -> String {
+        format!("catalog-{update}{}", crate::device_suffix(&candidate.id))
     }
 
     /// Downloads and extracts a candidate (blocking).
@@ -326,7 +328,7 @@ impl CatalogSource {
     ) -> Result<Staged, SourceError> {
         let (update, _) = Self::claim(candidate)?;
         let staging = self.staging()?;
-        let token = Self::token(update);
+        let token = Self::token(update, candidate);
         let files = self.inner.download_files(update)?;
         let cabs: Vec<&DownloadFile> = files
             .iter()
@@ -354,9 +356,15 @@ impl CatalogSource {
             progress,
             cancel,
         )?;
-        if let Some(want) = file.sha256
-            && sha256_file(&cab)? != want
-        {
+        // The catalog's published hash is the only thing tying the bytes to
+        // the update the person was shown: no hash, no install.
+        let Some(want) = file.sha256 else {
+            let _ = fs::remove_file(&cab);
+            return Err(SourceError::Verification(format!(
+                "the catalog published no SHA-256 for update {update}'s package"
+            )));
+        };
+        if sha256_file(&cab)? != want {
             let _ = fs::remove_file(&cab);
             return Err(SourceError::HashMismatch);
         }
@@ -377,7 +385,7 @@ impl CatalogSource {
         staged: &Staged,
     ) -> Result<VerifiedDriver, SourceError> {
         let (update, hwid) = Self::claim(candidate)?;
-        let token = Self::token(update);
+        let token = Self::token(update, candidate);
         if staged.candidate != candidate.id || staged.token != token {
             return Err(SourceError::Mismatch(
                 "staged token does not belong to this candidate".into(),
