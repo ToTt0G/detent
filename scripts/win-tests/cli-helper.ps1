@@ -119,7 +119,15 @@ function Run-Answering([string]$argline, [string]$name, [string]$answer, [int]$s
                 Start-Sleep -Milliseconds 500
                 $how = Click $w $answer -NoClose
             }
-            if (-not $how) { $how = Click $w $answer }
+            if (-not $how) {
+                # Record what the window exposes, then close it.
+                foreach ($e in $w.FindAll($Tree::Descendants, [System.Windows.Automation.Condition]::TrueCondition)) {
+                    $c = $e.Current
+                    $pats = ($e.GetSupportedPatterns() | ForEach-Object { $_.ProgrammaticName }) -join ','
+                    Add-Content "out\$name.dialogs.txt" "ELEMENT $($c.ControlType.ProgrammaticName) id='$($c.AutomationId)' class='$($c.ClassName)' name='$($c.Name)' patterns=$pats"
+                }
+                $how = Click $w $answer
+            }
             Add-Content "out\$name.dialogs.txt" "CLICK $answer -> $(if ($how) { $how } else { 'not found, window closed (= Cancel)' })"
             if (-not $how) { $script:failures++; Write-Host "FAIL  ${name}: could not click $answer" }
             Start-Sleep -Milliseconds 700
