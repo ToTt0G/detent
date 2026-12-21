@@ -5,7 +5,9 @@
 # Read-only for the system: no installs, no helper, no admin rights, and the
 # person's own settings are not touched (DETENT_SETTINGS points at a fresh
 # file in .\out, so no driver server is paired and every source is on; the
-# caches go to .\out\upstreams). Run in a normal PowerShell:
+# vendor and SDIO caches go to .\out\upstreams, and LOCALAPPDATA points at
+# .\out\localappdata so the catalog's cache does too). Run in Windows
+# PowerShell (5.1) started on its own, not from PowerShell 7:
 #
 #   mkdir C:\detent-test\local -Force; cd C:\detent-test\local
 #   scp you@build-host:detent/dist/windows/local/* .
@@ -38,6 +40,9 @@ function Timed([string[]]$argv, [string]$outFile, [string]$errFile) {
     $sw = [Diagnostics.Stopwatch]::StartNew()
     $p = Start-Process -FilePath .\detent.exe -ArgumentList $argv -NoNewWindow -PassThru `
         -RedirectStandardOutput $outFile -RedirectStandardError $errFile
+    # Windows PowerShell 5.1 leaves ExitCode empty unless the handle was
+    # opened while the process ran.
+    $null = $p.Handle
     $peak = 0
     while (-not $p.HasExited) {
         try { $p.Refresh(); if ($p.PeakWorkingSet64 -gt $peak) { $peak = $p.PeakWorkingSet64 } } catch {}
@@ -68,7 +73,10 @@ function TimingSummary($errFile) {
 New-Item -ItemType Directory -Force out | Out-Null
 $settings = Join-Path $PSScriptRoot 'out\settings.json'
 Remove-Item $settings -ErrorAction SilentlyContinue
-Remove-Item out\upstreams -Recurse -Force -ErrorAction SilentlyContinue
+Remove-Item out\upstreams, out\localappdata -Recurse -Force -ErrorAction SilentlyContinue
+$realLocalAppData = $env:LOCALAPPDATA
+$env:LOCALAPPDATA = Join-Path $PSScriptRoot 'out\localappdata'
+New-Item -ItemType Directory -Force $env:LOCALAPPDATA | Out-Null
 $env:DETENT_SETTINGS = $settings
 $env:DETENT_TIMINGS = '1'
 
@@ -114,15 +122,19 @@ $cacheBytes = DirBytes out\upstreams
 $cacheParts = Get-ChildItem out\upstreams -Directory -ErrorAction SilentlyContinue |
     ForEach-Object { '{0}={1:N1}MB' -f $_.Name, ((DirBytes $_.FullName) / 1MB) }
 
-# 4. Per device: every offer and where it came from; anything suspicious.
-$upd = Get-Content out\updates-cold.json -Raw | ConvertFrom-Json
+# 4. Per device: every offer and where it came from; anything suspicious
+# (both runs: a source that failed in one may answer in the other).
 $report = New-Object Collections.Generic.List[string]
 $report.Add("Detent without a driver server on $env:COMPUTERNAME, $(Get-Date -Format s)")
 $report.Add(("cold: {0:N1} s, peak {1:N0} MB; warm: {2:N1} s, peak {3:N0} MB; cache {4:N1} MB ({5})" -f `
     ($runs.cold.ms / 1000), ($runs.cold.peak / 1MB), ($runs.warm.ms / 1000), ($runs.warm.peak / 1MB), ($cacheBytes / 1MB), ($cacheParts -join ' ')))
+$suspicious = New-Object Collections.Generic.List[string]
+foreach ($run in 'cold', 'warm') {
+$upd = Get-Content "out\updates-$run.json" -Raw | ConvertFrom-Json
 $report.Add('')
-$report.Add('Time to first / last candidate per source (cold run):')
-$t = TimingSummary out\timings-cold.txt
+$report.Add("=== $run run ===")
+$report.Add('Time to first / last candidate per source:')
+$t = TimingSummary "out\timings-$run.txt"
 foreach ($k in ($t.Keys | Sort-Object)) {
     $r = $t[$k]
     $report.Add(("  {0,-24} {1,3} found  first {2,7}  last {3,7}  done {4,7}  {5}" -f $k, $r.n,
@@ -133,18 +145,18 @@ foreach ($k in ($t.Keys | Sort-Object)) {
 }
 $report.Add('')
 $report.Add("Offered updates ($($upd.data.updates.Count)):")
-$suspicious = New-Object Collections.Generic.List[string]
 foreach ($u in ($upd.data.updates | Sort-Object device_name)) {
     $from = if ($u.upstream) { "$($u.source)/$($u.upstream)" } else { $u.source }
     $report.Add(("  {0}: {1} -> {2} ({3})  from {4}  [{5}] {6}" -f $u.device_name, $u.installed_version, $u.version, $u.date, $from, $u.provider, $u.title))
     $dev = $devById[$u.device_id]
     if ($u.installed_version -and $u.version) {
         try {
-            if ([version]$u.version -le [version]$u.installed_version) { $suspicious.Add("not newer: $($u.device_name) $($u.installed_version) -> $($u.version) from $from") }
+            if ([version]$u.version -le [version]$u.installed_version) { $suspicious.Add("$run, lower version: $($u.device_name) $($u.installed_version) -> $($u.version) ($($u.date)) from $from, reason $($u.reason)") }
         } catch {}
     }
+    if ($u.tier -eq 'boot_critical_storage') { $suspicious.Add("$run, boot-critical storage: $($u.device_name) -> $($u.version) ($($u.date)) from $from, in install-all: $($u.in_install_all)") }
     if ($dev -and $dev.driver -and $dev.driver.date -and $u.date -and ($u.date -lt $dev.driver.date)) {
-        $suspicious.Add("older date: $($u.device_name) $($dev.driver.date) -> $($u.date) from $from")
+        $suspicious.Add("$run, older date: $($u.device_name) $($dev.driver.date) -> $($u.date) from $from")
     }
 }
 $report.Add('')
@@ -152,6 +164,7 @@ $report.Add("Not offered ($($upd.data.not_offered.Count)), by reason:")
 $upd.data.not_offered | Group-Object reason | ForEach-Object { $report.Add(("  {0,-20} {1}" -f $_.Name, $_.Count)) }
 $report.Add('')
 $report.Add("Warnings: $(($upd.data.warnings | ForEach-Object { "$($_.source): $($_.message)" }) -join ' | ')")
+}
 $report.Add('')
 $report.Add("Suspicious ($($suspicious.Count)):")
 foreach ($s in $suspicious) { $report.Add("  $s") }
@@ -199,7 +212,8 @@ public static class Win {
     Stop-Process -Id $app.Id -ErrorAction SilentlyContinue
 }
 
-if (-not $KeepCache) { Remove-Item out\upstreams -Recurse -Force -ErrorAction SilentlyContinue }
+if (-not $KeepCache) { Remove-Item out\upstreams, out\localappdata -Recurse -Force -ErrorAction SilentlyContinue }
 Remove-Item Env:\DETENT_SETTINGS, Env:\DETENT_TIMINGS -ErrorAction SilentlyContinue
+$env:LOCALAPPDATA = $realLocalAppData
 Write-Host ''
 if ($failures -eq 0) { Write-Host 'ALL PASS' } else { Write-Host "$failures FAILED" }
