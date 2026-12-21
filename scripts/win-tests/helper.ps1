@@ -84,25 +84,41 @@ function Save-Shot($w, [string]$file) {
     $g.Dispose(); $bmp.Dispose()
 }
 
-# TaskDialog buttons are DirectUI elements without a control-id AutomationId,
-# so they are found by name: "Cancel" (this assumes an English Windows UI)
-# and the helper's accept label (Install / Add / Roll back).
-function Find-Button($w, [string]$name) {
-    $c = New-Object System.Windows.Automation.AndCondition(
-        (New-Object System.Windows.Automation.PropertyCondition($UIA::ControlTypeProperty, [System.Windows.Automation.ControlType]::Button)),
-        (New-Object System.Windows.Automation.PropertyCondition($UIA::NameProperty, $name)))
-    $w.FindFirst($Tree::Descendants, $c)
+# TaskDialog buttons are DirectUI elements: UI Automation shows them by name
+# but not as Button controls, and maybe without an Invoke pattern. They are
+# found by name ("Cancel" assumes an English Windows UI; the accept label is
+# the helper's: Install / Add / Roll back) and pressed through Invoke when
+# offered, else by focusing them and pressing Space.
+function Find-Named($w, [string]$name) {
+    $c = New-Object System.Windows.Automation.PropertyCondition($UIA::NameProperty, $name)
+    @($w.FindAll($Tree::Descendants, $c))
+}
+
+function Focused-Name {
+    try { $UIA::FocusedElement.Current.Name } catch { '' }
 }
 
 function Click($w, [string]$name) {
-    $b = Find-Button $w $name
-    if (-not $b) {
-        # Close the window (that is Cancel) so later steps don't find it.
-        try { $w.GetCurrentPattern([System.Windows.Automation.WindowPattern]::Pattern).Close() } catch {}
-        return $false
+    $found = Find-Named $w $name
+    foreach ($e in $found) {
+        $p = $null
+        if ($e.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$p)) {
+            $p.Invoke(); return $true
+        }
     }
-    $b.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
-    return $true
+    foreach ($e in $found) {
+        try {
+            $e.SetFocus(); Start-Sleep -Milliseconds 300
+            if ((Focused-Name) -eq $name) {
+                [System.Windows.Forms.SendKeys]::SendWait(' '); return $true
+            }
+        } catch {}
+    }
+    $types = ($found | ForEach-Object { $_.Current.ControlType.ProgrammaticName }) -join ','
+    Write-Host "  (could not press '$name'; elements with that name: $types; focused: '$(Focused-Name)')"
+    # Close the window (that is Cancel) so later steps don't find it.
+    try { $w.GetCurrentPattern([System.Windows.Automation.WindowPattern]::Pattern).Close() } catch {}
+    return $false
 }
 
 function Wait-DialogGone([int]$seconds = 15) {
@@ -158,8 +174,7 @@ if ($w) {
     $text = Dialog-Text $w
     Result 'window lists the drivers and who asked' ($text -match 'Install \d+ drivers\?' -and $text -match 'command line') $text
     Save-Shot $w 'dialog-install.png'
-    $cancel = Find-Button $w 'Cancel'
-    Result 'Cancel is the default (has keyboard focus)' ($cancel -and $cancel.Current.HasKeyboardFocus) ''
+    Result 'Cancel is the default (has keyboard focus)' ((Focused-Name) -eq 'Cancel') "focused: '$(Focused-Name)'"
     Result 'Cancel pressed' (Click $w 'Cancel')
 }
 $done = Wait-Probe $probe 60
