@@ -55,6 +55,7 @@ if ($gpu) {
 # ROOT\DISPLAY adapter that happens to be listed first.
 Check 'readback uses the NVIDIA GPU' ($gpu -and $inv.readback.device -eq $gpu.instance_id) "$($inv.readback.device)"
 Check 'readback equals inventory' ($inv.readback.matches_inventory -eq $true) "$($inv.readback.device)"
+Check 'unknown device reads as absent' ($inv.unknown_device.reads_as_absent -eq $true) "$($inv.unknown_device.error | ConvertTo-Json -Compress)"
 $oem = $inv.inventory.items | Where-Object { $_.installed.inf_name -like 'oem*' }
 $unknown = $oem | Where-Object { $_.installed.signer -eq 'unknown' }
 Check 'oem drivers: signer known for all' ($unknown.Count -eq 0) "($($oem.Count) oem, $($unknown.Count) unknown: $(($unknown | ForEach-Object { $_.installed.inf_name }) -join ', '))"

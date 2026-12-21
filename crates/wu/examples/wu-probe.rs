@@ -125,6 +125,24 @@ mod probe {
             );
         }
 
+        // An instance id Windows doesn't know reads as "not present"
+        // (SetupAPI reports ERROR_NO_SUCH_DEVINST as 0xE000020B, not as an
+        // HRESULT), never as an error.
+        {
+            let unknown = detent_core::DeviceInstanceId::new(r"ROOT\DETENT_NO_SUCH_DEVICE\0000")
+                .expect("valid id");
+            let r = block_on(helper::read_device(unknown));
+            let absent = matches!(r, Ok(None));
+            ok &= absent;
+            out.insert(
+                "unknown_device".into(),
+                json!({
+                    "reads_as_absent": absent,
+                    "error": r.as_ref().err().map(err),
+                }),
+            );
+        }
+
         if !no_wu {
             let source = WindowsUpdateSource::default();
             let t = Instant::now();
