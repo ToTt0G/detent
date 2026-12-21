@@ -24,6 +24,21 @@ use scraper::{ElementRef, Html, Selector};
 #[error("{0}")]
 pub struct ParseError(pub String);
 
+/// The message of a search page the catalog answered without results or a
+/// "no results" line: its page frame, the echoed query, and nothing else.
+/// It serves that for queries it cannot run (one with braces, for one) and,
+/// now and then, under load; it is not a layout change.
+pub const UNANSWERED: &str =
+    "the catalog showed the search page without results or a \"no results\" line";
+
+impl ParseError {
+    /// Whether this is the [`UNANSWERED`] page.
+    #[must_use]
+    pub fn is_unanswered(&self) -> bool {
+        self.0 == UNANSWERED
+    }
+}
+
 /// Caps on what we take from one page.
 const MAX_ROWS: usize = 100;
 const MAX_HWIDS: usize = 20_000;
@@ -168,13 +183,31 @@ pub fn parse_search(html: &str) -> Result<SearchPage, ParseError> {
             .select(&sel("#ctl00_catalogBody_noResultText"))
             .next()
             .is_some();
-        return if none {
-            Ok(SearchPage::default())
+        if none {
+            return Ok(SearchPage::default());
+        }
+        // The page frame with the query echoed but no update rows at all
+        // (`<guid>_R<n>` ids would mean a changed layout with results).
+        let echoed = doc
+            .select(&sel("#ctl00_catalogBody_searchString"))
+            .next()
+            .is_some();
+        let rows = doc
+            .select(&sel("tr[id]"))
+            .any(|tr| tr.value().attr("id").is_some_and(|id| id.contains("_R")));
+        return Err(ParseError(if echoed && !rows {
+            UNANSWERED.into()
         } else {
-            Err(ParseError(
-                "no results table and no \"no results\" text".into(),
-            ))
-        };
+            let title = doc
+                .select(&sel("title"))
+                .next()
+                .map(text_of)
+                .unwrap_or_default();
+            format!(
+                "no results table and no \"no results\" text (page title {:?})",
+                title.chars().take(80).collect::<String>()
+            )
+        }));
     };
     let total = doc
         .select(&sel("#ctl00_catalogBody_searchDuration"))

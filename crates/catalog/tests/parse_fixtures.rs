@@ -68,6 +68,18 @@ fn catalog_search_realtek_and_none() {
 }
 
 #[test]
+fn catalog_search_unanswered_is_told_apart_from_a_changed_layout() {
+    // Recorded 2026-12-21 for a query with braces: the page frame and the
+    // echoed query, no table and no "no results" line.
+    let e = parse::parse_search(&fixture("mucat/search-unanswered-braces.html")).unwrap_err();
+    assert!(e.is_unanswered(), "{e}");
+    // Not the catalog at all: an honest layout error naming the page.
+    let e = parse::parse_search("<html><title>Sign in</title><body>hi</body></html>").unwrap_err();
+    assert!(!e.is_unanswered());
+    assert!(e.0.contains("Sign in"), "{e}");
+}
+
+#[test]
 fn catalog_details() {
     let d = parse::parse_details(&fixture("mucat/details-nvidia-hp.html")).unwrap();
     assert_eq!(d.title, "NVIDIA Driver Update (32.0.15.8163)");

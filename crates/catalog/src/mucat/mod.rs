@@ -151,7 +151,12 @@ const QUERY_PREFIXES: [&str; 6] = [
 #[must_use]
 pub fn queryable(id: &HardwareId) -> bool {
     let s = id.as_str();
-    if !QUERY_PREFIXES.iter().any(|p| s.starts_with(p)) || s.contains("CC_") {
+    // The catalog cannot search for text with braces (it answers with an
+    // empty page frame), and ids with a GUID in them are not in its index.
+    if !QUERY_PREFIXES.iter().any(|p| s.starts_with(p))
+        || s.contains("CC_")
+        || s.contains(['{', '}'])
+    {
         return false;
     }
     if s.starts_with("ACPI\\") {
@@ -193,7 +198,14 @@ struct ScanState {
     down: AtomicBool,
     /// The request budget ran out (reported once).
     exhausted: AtomicBool,
+    /// Searches the catalog left unanswered twice (see
+    /// [`parse::UNANSWERED`]); each was skipped.
+    unanswered: AtomicUsize,
 }
+
+/// Searches left unanswered (each after one retry) before the catalog counts
+/// as down for the rest of the scan.
+const MAX_UNANSWERED: usize = 4;
 
 impl CatalogSource {
     /// A source over the real network.
@@ -445,6 +457,42 @@ impl Inner {
             parse::parse_search,
             state,
         )
+        .map_err(|e| match e {
+            SourceError::Unexpected { service, message } => SourceError::Unexpected {
+                service,
+                message: format!("{message} (search for {query})"),
+            },
+            e => e,
+        })
+    }
+
+    /// A scan's search: an unanswered page is asked for once more, then
+    /// skipped (`None`). Only [`MAX_UNANSWERED`] of those stop the scan;
+    /// a page that is not the catalog's at all stops it at once.
+    fn scan_search(
+        &self,
+        query: &str,
+        state: &ScanState,
+    ) -> Result<Option<SearchPage>, SourceError> {
+        for _ in 0..2 {
+            match self.search(query, Some(state)) {
+                Ok(page) => return Ok(Some(page)),
+                Err(SourceError::Unexpected { message, .. })
+                    if message.starts_with(parse::UNANSWERED) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        let n = state.unanswered.fetch_add(1, Ordering::Relaxed) + 1;
+        if n >= MAX_UNANSWERED {
+            return Err(SourceError::Unexpected {
+                service: SERVICE,
+                message: format!(
+                    "{} for {n} searches in this scan, the last for {query}",
+                    parse::UNANSWERED
+                ),
+            });
+        }
+        Ok(None)
     }
 
     fn details(
@@ -503,7 +551,9 @@ impl Inner {
             if cancel.load(Ordering::Relaxed) {
                 return Err(SourceError::Cancelled);
             }
-            let page = self.search(q.as_str(), Some(state))?;
+            let Some(page) = self.scan_search(q.as_str(), state)? else {
+                continue;
+            };
             let mut rows: Vec<(&SearchRow, u32)> = page
                 .rows
                 .iter()
@@ -790,6 +840,11 @@ mod tests {
         assert!(queryable(
             &HardwareId::new(r"USB\VID_046D&PID_C08B").unwrap()
         ));
+        // Braces: the catalog can't search for them.
+        assert!(!queryable(
+            &HardwareId::new(r"HID\VID_046D&PID_B023&{00001812-0000-1000-8000-00805f9b34fb}")
+                .unwrap()
+        ));
     }
 
     #[test]
@@ -828,6 +883,67 @@ mod tests {
         assert!(c.id.as_str().starts_with("catalog:"));
         // One search, one details page: the first row's details matched.
         assert_eq!(t.requests().len(), 2);
+    }
+
+    #[test]
+    fn an_unanswered_search_is_retried_once_then_skipped() {
+        let t = Arc::new(MapTransport::default());
+        let first = r"HDAUDIO\FUNC_01&VEN_10EC&DEV_0900&SUBSYS_1458A0B4";
+        let second = r"HDAUDIO\FUNC_01&VEN_10EC&DEV_0900";
+        t.route(
+            "GET",
+            &search_url(first),
+            200,
+            fixture("mucat/search-unanswered-braces.html"),
+        );
+        t.route(
+            "GET",
+            &search_url(second),
+            200,
+            fixture("mucat/search-realtek-alc1220-gigabyte.html"),
+        );
+        route_details(
+            &t,
+            "mucat/search-realtek-alc1220-gigabyte.html",
+            "mucat/details-realtek.html",
+        );
+        let src = source(&t, None);
+        let d = device(&[first, second], &[], None);
+        let found: Vec<_> = block_on(src.scan(std::slice::from_ref(&d)).collect());
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(
+            found[0].as_ref().unwrap().version.unwrap().to_string(),
+            "6.0.9126.1"
+        );
+        let asked = t.requests();
+        assert_eq!(
+            asked.iter().filter(|r| r.url == search_url(first)).count(),
+            2
+        );
+    }
+
+    #[test]
+    fn many_unanswered_searches_stop_the_scan_with_one_honest_failure() {
+        let t = Arc::new(MapTransport::default());
+        let mut devices = Vec::new();
+        for i in 0..6 {
+            let id = format!(r"PCI\VEN_1234&DEV_000{i}");
+            t.route(
+                "GET",
+                &search_url(&id),
+                200,
+                fixture("mucat/search-unanswered-braces.html"),
+            );
+            let mut d = device(&[id.as_str()], &[], None);
+            d.instance_id = DeviceInstanceId::new(format!(r"{id}\{i}")).unwrap();
+            devices.push(d);
+        }
+        let src = source(&t, None);
+        let found: Vec<_> = block_on(src.scan(&devices).collect());
+        assert_eq!(found.len(), 1, "{found:?}");
+        let e = format!("{:?}", found[0].as_ref().unwrap_err());
+        assert!(e.contains("without results"), "{e}");
+        assert!(e.contains("4 searches"), "{e}");
     }
 
     #[test]
