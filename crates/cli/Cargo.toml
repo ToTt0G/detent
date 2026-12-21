@@ -21,6 +21,9 @@ detent-core = { workspace = true, features = ["fake"] }
 detent-ipc.workspace = true
 # The settings file and every driver source, built and merged as the app does.
 detent-sources.workspace = true
+# This PC as the driver server sees it (matching target, SMBIOS).
+detent-sdio.workspace = true
+detent-wu.workspace = true
 clap.workspace = true
 futures.workspace = true
 serde.workspace = true
@@ -30,9 +33,6 @@ tokio = { version = "1", features = ["rt", "macros", "io-std", "sync", "time"] }
 schemars = "1"
 thiserror.workspace = true
 
-[target.'cfg(windows)'.dependencies]
-detent-wu.workspace = true
-
 [build-dependencies]
 detent-winres.workspace = true
 
@@ -40,6 +40,9 @@ detent-winres.workspace = true
 workspace = true
 
 [dev-dependencies]
+# The mock driver server, for the depot and notify end-to-end test.
+detent-sources = { workspace = true, features = ["mock-depot"] }
+detent-depot-proto.workspace = true
 jsonschema = { version = "0.67", default-features = false }
 rmcp = { version = "3.16", default-features = false, features = ["client", "server", "macros", "transport-io"] }
 tokio = { version = "1", features = ["rt", "macros", "io-util", "time"] }
