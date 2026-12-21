@@ -16,21 +16,26 @@
 
 use std::{
     io,
-    os::windows::fs::MetadataExt,
+    os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
     path::{Path, PathBuf},
 };
 
 use windows::{
     Win32::{
-        Foundation::{HLOCAL, LocalFree},
+        Foundation::{ERROR_ALREADY_EXISTS, HANDLE, HLOCAL, LocalFree},
         Security::{
             ACL,
-            Authorization::{GetNamedSecurityInfoW, SE_FILE_OBJECT, SetNamedSecurityInfoW},
+            Authorization::{GetSecurityInfo, SE_FILE_OBJECT, SetSecurityInfo},
             DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl, GetSecurityDescriptorOwner,
             OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
-            PSID,
+            PSID, SECURITY_ATTRIBUTES,
         },
-        Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT,
+        Storage::FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, CreateDirectoryW, CreateFileW, FILE_ATTRIBUTE_DIRECTORY,
+            FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+            FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, GetFileInformationByHandle,
+            OPEN_EXISTING,
+        },
         System::Com::CoTaskMemFree,
         UI::Shell::{FOLDERID_ProgramData, KF_FLAG_DEFAULT, SHGetKnownFolderPath},
     },
@@ -38,6 +43,10 @@ use windows::{
 };
 
 use super::security::{SecurityDescriptor, sid_to_string};
+
+const READ_CONTROL: u32 = 0x0002_0000;
+const WRITE_DAC: u32 = 0x0004_0000;
+const WRITE_OWNER: u32 = 0x0008_0000;
 
 /// The Detent data folder and its staging folder.
 #[derive(Debug, Clone)]
@@ -70,32 +79,36 @@ pub fn program_data() -> io::Result<PathBuf> {
     }
 }
 
-fn owner_of(path: &Path) -> io::Result<String> {
+fn owner_of_handle(handle: HANDLE) -> io::Result<String> {
     let mut owner = PSID::default();
     let mut sd = PSECURITY_DESCRIPTOR::default();
-    // SAFETY: `owner` points into `sd`, which we free after copying the SID string.
+    // SAFETY: `handle` has READ_CONTROL; `owner` points into `sd`, which we
+    // free after copying the SID string.
     unsafe {
-        let r = GetNamedSecurityInfoW(
-            &HSTRING::from(path.as_os_str()),
+        let r = GetSecurityInfo(
+            handle,
             SE_FILE_OBJECT,
             OWNER_SECURITY_INFORMATION,
             Some(&raw mut owner),
             None,
             None,
             None,
-            &raw mut sd,
+            Some(&raw mut sd),
         );
         if r.0 != 0 {
             return Err(io::Error::from_raw_os_error(r.0.cast_signed()));
         }
-        let s = sid_to_string(owner).map_err(io::Error::other);
+        let s = if owner.is_invalid() {
+            Err(io::Error::other("object has no owner SID"))
+        } else {
+            sid_to_string(owner).map_err(io::Error::other)
+        };
         LocalFree(Some(HLOCAL(sd.0)));
         s
     }
 }
 
-fn apply(path: &Path, sddl: &str) -> io::Result<()> {
-    let sd = SecurityDescriptor::from_sddl(sddl).map_err(io::Error::other)?;
+fn apply_to_handle(handle: HANDLE, sd: &SecurityDescriptor) -> io::Result<()> {
     let mut owner = PSID::default();
     let mut dacl: *mut ACL = std::ptr::null_mut();
     let (mut defaulted, mut present) = (BOOL(0), BOOL(0));
@@ -110,8 +123,8 @@ fn apply(path: &Path, sddl: &str) -> io::Result<()> {
             &raw mut defaulted,
         )
         .map_err(io::Error::other)?;
-        let r = SetNamedSecurityInfoW(
-            &HSTRING::from(path.as_os_str()),
+        let r = SetSecurityInfo(
+            handle,
             SE_FILE_OBJECT,
             OWNER_SECURITY_INFORMATION
                 | DACL_SECURITY_INFORMATION
@@ -128,35 +141,87 @@ fn apply(path: &Path, sddl: &str) -> io::Result<()> {
     Ok(())
 }
 
-/// Makes sure `dir` is a real folder with a trusted owner (renaming a
-/// suspicious one aside), then applies `sddl`.
+/// Opens `dir` without traversing a leaf reparse point, returning `(handle, is_trusted_dir)`.
+fn inspect_existing(dir: &Path) -> io::Result<Option<OwnedHandle>> {
+    let name = HSTRING::from(dir.as_os_str());
+    // SAFETY: `name` is NUL-terminated; FILE_FLAG_OPEN_REPARSE_POINT prevents
+    // following a junction or symlink on `dir` itself.
+    let Ok(h) = (unsafe {
+        CreateFileW(
+            &name,
+            READ_CONTROL | WRITE_DAC | WRITE_OWNER,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            None,
+        )
+    }) else {
+        return Ok(None);
+    };
+    // SAFETY: CreateFileW succeeded and handed us ownership of `h`.
+    let owned = unsafe { OwnedHandle::from_raw_handle(h.0) };
+    let raw = HANDLE(owned.as_raw_handle());
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: `raw` is a live handle; `info` is writable.
+    if unsafe { GetFileInformationByHandle(raw, &raw mut info) }.is_err() {
+        return Ok(None);
+    }
+    let is_dir = info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0;
+    let is_reparse = info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0;
+    if !is_dir || is_reparse {
+        return Ok(None);
+    }
+    if owner_of_handle(raw).is_ok_and(|o| TRUSTED_OWNERS.contains(&o.as_str())) {
+        Ok(Some(owned))
+    } else {
+        Ok(None)
+    }
+}
+
+fn move_aside(dir: &Path, attempt: u32) -> io::Result<()> {
+    let base_name = dir
+        .file_name()
+        .map_or_else(Default::default, |n| n.to_string_lossy());
+    let ts = detent_core::journal::Timestamp::now().0;
+    let pid = std::process::id();
+    let aside = dir.with_file_name(format!("{base_name}.untrusted-{ts}-{pid}-{attempt}"));
+    std::fs::rename(dir, &aside)?;
+    crate::log::line(format!(
+        "moved an untrusted {} aside to {}",
+        dir.display(),
+        aside.display()
+    ));
+    Ok(())
+}
+
+/// Atomically creates `dir` with `sddl`, or validates an existing directory via
+/// its open handle (non-reparse, trusted owner) and re-applies `sddl` on that
+/// handle. Untrusted objects are renamed aside and creation is retried.
 fn secure_dir(dir: &Path, sddl: &str) -> io::Result<()> {
-    if let Ok(meta) = std::fs::symlink_metadata(dir) {
-        let link = meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0;
-        let trusted = !link
-            && meta.is_dir()
-            && owner_of(dir).is_ok_and(|o| TRUSTED_OWNERS.contains(&o.as_str()));
-        if !trusted {
-            let aside = dir.with_file_name(format!(
-                "{}.untrusted-{}",
-                dir.file_name()
-                    .map_or_else(Default::default, |n| n.to_string_lossy()),
-                detent_core::journal::Timestamp::now().0
-            ));
-            std::fs::rename(dir, &aside)?;
-            crate::log::line(format!(
-                "moved an untrusted {} aside to {}",
-                dir.display(),
-                aside.display()
-            ));
+    let sd = SecurityDescriptor::from_sddl(sddl).map_err(io::Error::other)?;
+    let sa = SECURITY_ATTRIBUTES {
+        nLength: u32::try_from(size_of::<SECURITY_ATTRIBUTES>()).unwrap_or(0),
+        lpSecurityDescriptor: sd.as_ptr().0,
+        bInheritHandle: false.into(),
+    };
+    let name = HSTRING::from(dir.as_os_str());
+    for attempt in 0..3u32 {
+        // SAFETY: `name` is NUL-terminated and `sa` + `sd` outlive the call.
+        match unsafe { CreateDirectoryW(&name, Some(&raw const sa)) } {
+            Ok(()) => return Ok(()),
+            Err(e) if e.code() == ERROR_ALREADY_EXISTS.to_hresult() => {}
+            Err(e) => return Err(io::Error::other(e)),
         }
+        if let Some(handle) = inspect_existing(dir)? {
+            return apply_to_handle(HANDLE(handle.as_raw_handle()), &sd);
+        }
+        move_aside(dir, attempt)?;
     }
-    match std::fs::create_dir(dir) {
-        Ok(()) => {}
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-        Err(e) => return Err(e),
-    }
-    apply(dir, sddl)
+    Err(io::Error::other(format!(
+        "could not securely create {}",
+        dir.display()
+    )))
 }
 
 /// Creates (or checks and re-locks) `%ProgramData%\Detent` and its staging folder.
@@ -165,6 +230,10 @@ pub fn prepare() -> io::Result<DataDirs> {
     secure_dir(&root, ROOT_SDDL)?;
     let staging = root.join("staging");
     secure_dir(&staging, STAGING_SDDL)?;
+    let backups = root.join(detent_ipc::files::BACKUPS_DIR);
+    if std::fs::symlink_metadata(&backups).is_ok() {
+        secure_dir(&backups, ROOT_SDDL)?;
+    }
     Ok(DataDirs { root, staging })
 }
 

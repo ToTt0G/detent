@@ -16,9 +16,27 @@ static LOG: OnceLock<Mutex<Option<File>>> = OnceLock::new();
 const MAX_LOG_BYTES: u64 = 1 << 20;
 
 /// Opens (appends to) the log at `path`. Without it, lines go to stderr.
+/// Refuses symlinks and Windows reparse points so an elevated helper never
+/// writes through a planted link.
 pub fn open(path: &Path) -> std::io::Result<()> {
-    if std::fs::metadata(path).is_ok_and(|m| m.len() > MAX_LOG_BYTES) {
-        std::fs::remove_file(path)?;
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        #[cfg(windows)]
+        let reparse = {
+            use std::os::windows::fs::MetadataExt;
+            use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+            meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0
+        };
+        #[cfg(not(windows))]
+        let reparse = false;
+        if !meta.is_file() || reparse {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("refusing non-regular log file {}", path.display()),
+            ));
+        }
+        if meta.len() > MAX_LOG_BYTES {
+            std::fs::remove_file(path)?;
+        }
     }
     let f = std::fs::OpenOptions::new()
         .create(true)
@@ -56,4 +74,25 @@ pub fn log_panics() {
         ));
         default(info);
     }));
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    #[test]
+    fn refuses_symlink_log_file() {
+        let dir = std::env::temp_dir().join(format!("detent-log-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("real.txt");
+        let link = dir.join("helper.log");
+        std::fs::write(&target, b"keep").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let err = open(&link).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        assert_eq!(std::fs::read(&target).unwrap(), b"keep");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

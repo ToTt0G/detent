@@ -150,13 +150,29 @@ pub fn session_user_sid(session: u32) -> windows::core::Result<String> {
     } else {
         format!("{domain}\\{user}")
     });
-    let mut sid = vec![0u8; 256];
-    let mut cb = u32::try_from(sid.len()).unwrap_or(0);
-    let mut dom = vec![0u16; 256];
-    let mut cch = u32::try_from(dom.len()).unwrap_or(0);
+    let mut cb = 0u32;
+    let mut cch = 0u32;
     let mut use_ = SID_NAME_USE::default();
-    // SAFETY: the buffers are as large as the sizes we pass; the account
-    // name is NUL-terminated and outlives the call.
+    // SAFETY: size query; `account` is NUL-terminated and outlives the call.
+    let _ = unsafe {
+        LookupAccountNameW(
+            None,
+            &account,
+            None,
+            &raw mut cb,
+            None,
+            &raw mut cch,
+            &raw mut use_,
+        )
+    };
+    if cb == 0 || cb > 1024 || cch > 4096 {
+        return Err(windows::core::Error::from_thread());
+    }
+    let mut sid = vec![0u8; cb as usize];
+    let mut dom = vec![0u16; (cch as usize).max(1)];
+    let mut dom_len = u32::try_from(dom.len()).unwrap_or(0);
+    // SAFETY: the buffers are as large as the sizes we pass; `account` is
+    // NUL-terminated and outlives the call.
     unsafe {
         LookupAccountNameW(
             None,
@@ -164,7 +180,7 @@ pub fn session_user_sid(session: u32) -> windows::core::Result<String> {
             Some(PSID(sid.as_mut_ptr().cast())),
             &raw mut cb,
             Some(PWSTR(dom.as_mut_ptr())),
-            &raw mut cch,
+            &raw mut dom_len,
             &raw mut use_,
         )?;
     }

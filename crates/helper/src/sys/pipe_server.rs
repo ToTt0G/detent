@@ -221,14 +221,10 @@ fn vet(pipe: &OwnedHandle, rules: &ClientRules) -> Result<(), String> {
             image.display(),
             rules.client_dir.display()
         )),
-        // Windows would not tell us (e.g. a protected process): the ACL and
-        // session check still apply.
-        None => {
-            crate::log::line(format!(
-                "could not read client {pid}'s image path; allowed by ACL and session"
-            ));
-            Ok(())
-        }
+        // Fail closed: legitimate Detent clients are normal processes whose
+        // image path an elevated helper can query. Failing open would let a
+        // process pass a pipe handle to a child and exit to bypass the check.
+        None => Err(format!("could not verify client {pid}'s image path")),
     }
 }
 
@@ -256,6 +252,16 @@ pub fn serve(
     rules: &ClientRules,
     helper: &Arc<Helper>,
 ) -> Result<(), ServeError> {
+    if !user_sid.starts_with("S-1-")
+        || !user_sid
+            .bytes()
+            .all(|b| b.is_ascii_digit() || b == b'-' || b == b'S')
+    {
+        return Err(ServeError::Setup(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("unexpected user SID {user_sid:?}"),
+        )));
+    }
     let sd = SecurityDescriptor::from_sddl(&pipe_sddl(user_sid, test))
         .map_err(|e| ServeError::Setup(io::Error::other(e)))?;
     let sa = SECURITY_ATTRIBUTES {

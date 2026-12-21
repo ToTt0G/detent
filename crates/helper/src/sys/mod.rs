@@ -55,10 +55,15 @@ impl Drop for MutexGuard {
 
 impl BatchLock for NamedBatchLock {
     fn try_acquire(&self) -> Option<BatchGuard> {
-        // SAFETY: the name is NUL-terminated; the handle is owned by the guard.
+        // Bind `name` before calling CreateMutexW so HSTRING::drop cannot
+        // clobber GetLastError() before we check ERROR_ALREADY_EXISTS.
+        let name = HSTRING::from(self.0.as_str());
+        // SAFETY: `name` is NUL-terminated and outlives the call; the handle
+        // is owned by the guard.
         unsafe {
-            let h = CreateMutexW(None, false, &HSTRING::from(self.0.as_str())).ok()?;
-            if GetLastError() == ERROR_ALREADY_EXISTS {
+            let h = CreateMutexW(None, false, &name).ok()?;
+            let err = GetLastError();
+            if err == ERROR_ALREADY_EXISTS {
                 let _ = CloseHandle(h);
                 return None;
             }
@@ -68,11 +73,19 @@ impl BatchLock for NamedBatchLock {
 }
 
 /// The data folder and the staging folder.
-fn dirs(args: &Args) -> std::io::Result<(PathBuf, PathBuf)> {
-    if args.fake {
+fn dirs(args: &Args, elevated: bool) -> std::io::Result<(PathBuf, PathBuf)> {
+    if args.fake && !elevated {
+        // Unelevated test mode (`--fake --test-unelevated`): keeps its files
+        // under `%TEMP%\detent-helper-fake` and never touches `%ProgramData%`.
         let d = std::env::temp_dir().join("detent-helper-fake");
         std::fs::create_dir_all(&d)?;
         Ok((d.clone(), d.join("staging")))
+    } else if args.fake {
+        // Elevated fake mode must never write into caller-controlled `%TEMP%`.
+        let d = paths::prepare()?;
+        let fake_root = d.root.join("fake");
+        std::fs::create_dir_all(&fake_root)?;
+        Ok((fake_root, d.staging))
     } else {
         let d = paths::prepare()?;
         Ok((d.root, d.staging))
@@ -94,7 +107,7 @@ pub fn run(args: &Args) -> i32 {
         crate::log::line("detent-helper must run elevated (it is started through UAC by Detent)");
         return 3;
     }
-    let (dir, staging) = match dirs(args) {
+    let (dir, staging) = match dirs(args, elevated) {
         Ok(d) => d,
         Err(e) => {
             crate::log::line(format!("could not prepare the data folder: {e}"));
@@ -126,7 +139,10 @@ pub fn run(args: &Args) -> i32 {
         }
     };
     let client_dir = match std::env::current_exe() {
-        Ok(p) => p.parent().map(PathBuf::from).unwrap_or_default(),
+        Ok(p) => {
+            let parent = p.parent().map(PathBuf::from).unwrap_or_default();
+            parent.canonicalize().unwrap_or(parent)
+        }
         Err(e) => {
             crate::log::line(format!("could not find our own directory: {e}"));
             return 4;

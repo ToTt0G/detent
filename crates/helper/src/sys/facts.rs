@@ -153,8 +153,8 @@ fn system_drive() -> Option<String> {
     // SAFETY: the buffer is writable for its whole length.
     let n = unsafe { GetWindowsDirectoryW(Some(&mut buf)) } as usize;
     let dir = String::from_utf16(buf.get(..n)?).ok()?;
-    let drive = dir.get(..2)?;
-    drive.ends_with(':').then(|| drive.to_owned())
+    let b = dir.as_bytes();
+    (b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':').then(|| dir[..2].to_owned())
 }
 
 fn free_bytes(drive: &str) -> Option<u64> {
@@ -196,7 +196,11 @@ fn wu_disabled() -> Option<bool> {
         let result = svc.as_ref().ok().and_then(|&svc| {
             let mut need = 0u32;
             let _ = QueryServiceConfigW(svc, None, 0, &raw mut need);
-            let mut buf = vec![0u64; (need as usize).div_ceil(8).max(1)];
+            let need_usize = need as usize;
+            if need_usize < size_of::<QUERY_SERVICE_CONFIGW>() || need_usize > 65_536 {
+                return None;
+            }
+            let mut buf = vec![0u64; need_usize.div_ceil(8)];
             let cfg = buf.as_mut_ptr().cast::<QUERY_SERVICE_CONFIGW>();
             QueryServiceConfigW(svc, Some(cfg), need, &raw mut need).ok()?;
             Some((*cfg).dwStartType == SERVICE_DISABLED)

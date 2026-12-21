@@ -13,13 +13,18 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 fn main() {
+    #[cfg(windows)]
+    if let Err(e) = detent_helper::sys::security::restrict_dll_search() {
+        detent_helper::log::line(format!("SetDefaultDllDirectories failed: {e}"));
+        std::process::exit(4);
+    }
+    detent_helper::log::log_panics();
     // Applying an app update is a different job of this binary
     // (`detent-update`'s own arguments); it must run before our own
     // argument parsing, which would reject them.
     if let Some(code) = detent_update::helper_entry(std::env::args_os().skip(1)) {
         std::process::exit(code);
     }
-    detent_helper::log::log_panics();
     let args = match detent_helper::args::parse(std::env::args().skip(1)) {
         Ok(a) => a,
         Err(e) => {
