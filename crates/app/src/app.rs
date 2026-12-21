@@ -277,6 +277,8 @@ pub(crate) struct DetentApp {
     pub backup_busy: bool,
     /// The settings switch last flipped, and when (its knob slides 160 ms).
     pub sw_flip: Option<(&'static str, f64)>,
+    /// The helper's own pack-folder list (`None`: the fake trusts all).
+    pub trusted_packs: Option<Vec<std::path::PathBuf>>,
     pub app_update: AppUpdate,
     pub update_dot_at: f64,
     pub version: String,
@@ -301,6 +303,7 @@ impl DetentApp {
         let scale = backend.install_scale();
         let settings = backend.settings();
         let real = backend.is_real();
+        let trusted_packs = backend.trusted_pack_folders();
         let focus = Focus {
             root: cx.focus_handle(),
             knob: cx.focus_handle().tab_index(10).tab_stop(true),
@@ -448,6 +451,7 @@ impl DetentApp {
             backup_flash: None,
             backup_busy: false,
             sw_flip: None,
+            trusted_packs,
             app_update: AppUpdate::None,
             update_dot_at: -10.0,
             version: env!("CARGO_PKG_VERSION").to_owned(),
@@ -2055,10 +2059,12 @@ impl DetentApp {
             _ => None,
         };
         cx.spawn(async move |this, cx| {
-            if let Some(at) = backup {
-                let _ = backend.restore_backup(Timestamp(at)).await;
-            }
             let mut back = Vec::new();
+            if let Some(at) = backup
+                && let Ok(devices) = backend.restore_backup(Timestamp(at)).await
+            {
+                back.extend(devices);
+            }
             for t in targets {
                 let device = t.device.clone();
                 if backend.roll_back(t).await.is_ok() {

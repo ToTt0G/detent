@@ -198,12 +198,7 @@ impl DetentApp {
                 } else {
                     0.0
                 };
-                let backups = if self.backend.has_backups() {
-                    54.0
-                } else {
-                    0.0
-                };
-                (380.0, 24.0 + 46.0 * 3.0 + g + packs + backups + 44.0)
+                (380.0, 24.0 + 46.0 * 3.0 + g + packs + 54.0 + 44.0)
             }
             Some(Panel::History) => {
                 // The prototype's plate takes the panel's scrollHeight, which
@@ -376,44 +371,41 @@ impl DetentApp {
         let flash = self.backup_flash.is_some_and(|t0| self.now - t0 < 1.8);
         let fb = self.focusable("backup", cx);
         let fr = self.focusable("restore", cx);
-        // The helper has no backup request yet: the real app shows none.
-        col = col.when(self.backend.has_backups(), |col| {
-            col.child(
-                div()
-                    .flex()
-                    .gap(px(8.0))
-                    .px(px(14.0))
-                    .py(px(8.0))
-                    .child(
-                        pill_btn("backup", &t)
-                            .track_focus(&fb)
-                            .role(Role::Button)
-                            .aria_label("Back up drivers")
-                            .child("Back up drivers")
-                            .when(flash, |e| {
-                                e.child(icon(Icon::Check, 14.0, 2.2 * 24.0 / 24.0, t.ok))
-                            })
-                            .on_click(cx.listener(|this, _, _, cx| this.back_up(cx))),
-                    )
-                    .child(
-                        pill_btn("restorebk", &t)
-                            .track_focus(&fr)
-                            .role(Role::Button)
-                            .aria_label("Restore backup")
-                            .child("Restore backup")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                let newest = this
-                                    .backend
-                                    .backups()
-                                    .first()
-                                    .map(|b| HistKey::Backup(b.at.0));
-                                this.open_panel(Some(Panel::History), None);
-                                this.hist_open = newest;
-                                cx.notify();
-                            })),
-                    ),
-            )
-        });
+        col = col.child(
+            div()
+                .flex()
+                .gap(px(8.0))
+                .px(px(14.0))
+                .py(px(8.0))
+                .child(
+                    pill_btn("backup", &t)
+                        .track_focus(&fb)
+                        .role(Role::Button)
+                        .aria_label("Back up drivers")
+                        .child("Back up drivers")
+                        .when(flash, |e| {
+                            e.child(icon(Icon::Check, 14.0, 2.2 * 24.0 / 24.0, t.ok))
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| this.back_up(cx))),
+                )
+                .child(
+                    pill_btn("restorebk", &t)
+                        .track_focus(&fr)
+                        .role(Role::Button)
+                        .aria_label("Restore backup")
+                        .child("Restore backup")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            let newest = this
+                                .backend
+                                .backups()
+                                .first()
+                                .map(|b| HistKey::Backup(b.at.0));
+                            this.open_panel(Some(Panel::History), None);
+                            this.hist_open = newest;
+                            cx.notify();
+                        })),
+                ),
+        );
         col = col.child(sw(self, "Auto-update app", self.settings.auto_update, cx));
         let ver = format!("Detent {}", self.version);
         let ready = match &self.app_update {
@@ -494,10 +486,40 @@ impl DetentApp {
                 }
                 s.driver_packs = !s.pack_folders.is_empty();
                 this.settings_changed();
+                this.send_pack_folders(cx);
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    /// Sends the whole pack-folder list to the helper, which asks the person
+    /// to approve new folders in its own window and installs only from the
+    /// ones it keeps (protocol 4, `SetPackFolders`).
+    pub(crate) fn send_pack_folders(&mut self, cx: &mut Context<'_, Self>) {
+        let f = self
+            .backend
+            .set_pack_folders(self.settings.sources.pack_folders.clone());
+        cx.spawn(async move |this, cx| {
+            let kept = f.await;
+            let _ = this.update(cx, |this, cx| {
+                this.trusted_packs = match kept {
+                    Ok(kept) if this.trusted_packs.is_some() => Some(kept),
+                    _ => this.backend.trusted_pack_folders(),
+                };
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// The picked pack folders the helper has not approved (it won't install
+    /// from them until the person approves them in its window).
+    fn untrusted_pack_folders(&self) -> Vec<std::path::PathBuf> {
+        self.trusted_packs
+            .as_ref()
+            .map(|t| self.settings.sources.untrusted_pack_folders(t))
+            .unwrap_or_default()
     }
 
     /// The picked SDIO folders, each with ×, and + to add more.
@@ -534,6 +556,7 @@ impl DetentApp {
                             .child(icon(glyph, 10.0, 1.6, ink)),
                     )
             };
+        let untrusted = self.untrusted_pack_folders();
         let mut g = div().px(px(14.0)).pt(px(4.0)).pb(px(4.0));
         for (k, path) in self
             .settings
@@ -546,6 +569,30 @@ impl DetentApp {
             let f = self.focusable(&format!("pack{k}"), cx);
             let shown = path.display().to_string();
             let label: SharedString = format!("Remove {shown}").into();
+            // A folder the helper hasn't approved: its drivers are offered
+            // but not installed until the person approves it.
+            let approve = untrusted.contains(&path).then(|| {
+                let fa = self.focusable(&format!("approve{k}"), cx);
+                div()
+                    .id(("approve", k))
+                    .role(Role::Button)
+                    .aria_label(SharedString::from(format!("Approve {shown}")))
+                    .track_focus(&fa)
+                    .flex_none()
+                    .h(px(24.0))
+                    .px(px(10.0))
+                    .rounded(px(12.0))
+                    .flex()
+                    .items_center()
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(ink)
+                    .bg(t.p_wash)
+                    .cursor_pointer()
+                    .hover(|s| s.bg(ink).text_color(t.p_onink))
+                    .child("Approve")
+                    .on_click(cx.listener(|this, _, _, cx| this.send_pack_folders(cx)))
+            });
             g =
                 g.child(
                     div()
@@ -564,6 +611,7 @@ impl DetentApp {
                                 .whitespace_nowrap()
                                 .child(shown),
                         )
+                        .children(approve)
                         .child(x_button(("unpack", k), Icon::Remove, label, f).on_click(
                             cx.listener(move |this, _, _, cx| {
                                 let s = &mut this.settings.sources;
@@ -572,6 +620,7 @@ impl DetentApp {
                                     s.driver_packs = false;
                                 }
                                 this.settings_changed();
+                                this.send_pack_folders(cx);
                                 cx.notify();
                             }),
                         )),

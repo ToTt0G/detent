@@ -17,6 +17,7 @@
 //!   no settings are written.
 
 use std::{
+    path::PathBuf,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -39,7 +40,7 @@ use detent_core::{
     },
 };
 use detent_ipc::{
-    ClientKind,
+    ClientKind, RollbackResult,
     client::{ClientError, Connector, HelperClient},
 };
 use detent_sources::Settings;
@@ -502,26 +503,35 @@ impl Backend {
         .boxed()
     }
 
-    /// Whether full driver backups exist on this backend. The helper has no
-    /// backup request yet, so the real app hides them.
-    pub(crate) fn has_backups(&self) -> bool {
-        matches!(self.imp, Imp::Fake(_))
-    }
-
-    /// Full driver backups, newest first.
+    /// Full driver backups, newest first (the real app reads the helper's
+    /// `%ProgramData%\\Detent\\backups`).
     pub(crate) fn backups(&self) -> Vec<Backup> {
-        let Imp::Fake(f) = &self.imp else {
-            return Vec::new();
-        };
-        let mut b = f.backups.lock().map(|b| b.clone()).unwrap_or_default();
-        b.sort_by_key(|x| std::cmp::Reverse(x.at));
-        b
+        match &self.imp {
+            Imp::Real(_) => real_backups()
+                .into_iter()
+                .map(|b| Backup { at: b.at })
+                .collect(),
+            Imp::Fake(f) => {
+                let mut b = f.backups.lock().map(|b| b.clone()).unwrap_or_default();
+                b.sort_by_key(|x| std::cmp::Reverse(x.at));
+                b
+            }
+        }
     }
 
-    /// Backs up every third-party driver.
+    /// Backs up every third-party driver (the helper needs no confirmation:
+    /// it changes no driver).
     pub(crate) fn back_up(&self) -> BoxFuture<'static, Result<(), Failure>> {
-        let Imp::Fake(f) = &self.imp else {
-            return futures::future::ready(Err(unsupported())).boxed();
+        let f = match &self.imp {
+            Imp::Real(r) => {
+                let helper = r.helper.clone();
+                return on_thread("detent-backup", move || {
+                    helper.backup().map(|_| ()).map_err(|e| helper_failure(&e))
+                })
+                .map(|r| r.unwrap_or_else(|| Err(stopped("the backup"))))
+                .boxed();
+            }
+            Imp::Fake(f) => f,
         };
         let backups = f.backups.clone();
         let cfg = f.cfg;
@@ -538,16 +548,78 @@ impl Backend {
         .boxed()
     }
 
-    /// Restores a full backup.
-    pub(crate) fn restore_backup(&self, _at: Timestamp) -> BoxFuture<'static, Result<(), Failure>> {
-        let Imp::Fake(f) = &self.imp else {
-            return futures::future::ready(Err(unsupported())).boxed();
+    /// Restores the full backup made at `at` (the helper confirms in its own
+    /// window); resolves with the devices it put back.
+    pub(crate) fn restore_backup(
+        &self,
+        at: Timestamp,
+    ) -> BoxFuture<'static, Result<Vec<DeviceInstanceId>, Failure>> {
+        let f = match &self.imp {
+            Imp::Real(r) => {
+                let helper = r.helper.clone();
+                return on_thread("detent-restore", move || {
+                    let id = real_backups()
+                        .into_iter()
+                        .find(|b| b.at == at)
+                        .map(|b| b.id)
+                        .ok_or_else(|| {
+                            Failure::new(FailureKind::Other, "that backup is gone", false)
+                        })?;
+                    let results = helper.restore_backup(id).map_err(|e| helper_failure(&e))?;
+                    Ok(results
+                        .into_iter()
+                        .filter(|r| matches!(r.result, RollbackResult::RolledBack(_)))
+                        .map(|r| r.device_instance_id)
+                        .collect())
+                })
+                .map(|r| r.unwrap_or_else(|| Err(stopped("the restore"))))
+                .boxed();
+            }
+            Imp::Fake(f) => f,
         };
         let cfg = f.cfg;
         async move {
             delay(Duration::from_secs(10), cfg).await;
-            Ok(())
+            Ok(Vec::new())
         }
+        .boxed()
+    }
+
+    /// The driver-pack folders the helper installs from (its own list, which
+    /// only it can write). The fake trusts every folder: `None`.
+    pub(crate) fn trusted_pack_folders(&self) -> Option<Vec<PathBuf>> {
+        match &self.imp {
+            Imp::Real(_) => Some(
+                detent_ipc::files::data_dir()
+                    .map(|d| detent_ipc::files::read_pack_folders(&d))
+                    .unwrap_or_default(),
+            ),
+            Imp::Fake(_) => None,
+        }
+    }
+
+    /// Sends the whole picked pack-folder list to the helper, which asks the
+    /// person to approve any new folder in its own window; resolves with the
+    /// list it kept. The fake keeps them all.
+    pub(crate) fn set_pack_folders(
+        &self,
+        folders: Vec<PathBuf>,
+    ) -> BoxFuture<'static, Result<Vec<PathBuf>, Failure>> {
+        let Imp::Real(r) = &self.imp else {
+            return futures::future::ready(Ok(folders)).boxed();
+        };
+        let helper = r.helper.clone();
+        let list = folders
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
+        on_thread("detent-packs", move || {
+            helper
+                .set_pack_folders(list)
+                .map(|kept| kept.into_iter().map(PathBuf::from).collect())
+                .map_err(|e| helper_failure(&e))
+        })
+        .map(|r| r.unwrap_or_else(|| Err(stopped("the helper"))))
         .boxed()
     }
 
@@ -651,6 +723,17 @@ impl Backend {
 
 fn unsupported() -> Failure {
     Failure::new(FailureKind::Other, "not available", false)
+}
+
+fn stopped(what: &str) -> Failure {
+    Failure::new(FailureKind::Other, format!("{what} stopped"), true)
+}
+
+/// The helper's backups, newest first (none off Windows).
+fn real_backups() -> Vec<detent_ipc::files::BackupInfo> {
+    detent_ipc::files::data_dir()
+        .map(|d| detent_ipc::files::list_backups(&d))
+        .unwrap_or_default()
 }
 
 /// Restarts Windows now (`shutdown /r /t 0`; no console window).
