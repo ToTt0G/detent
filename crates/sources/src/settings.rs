@@ -1,0 +1,290 @@
+//! The user's settings file, shared by the app and the CLI:
+//! `%LOCALAPPDATA%\Detent\settings.json` (elsewhere, for development,
+//! `$XDG_CONFIG_HOME/detent/settings.json`). `DETENT_SETTINGS` names another
+//! file (tests, portable use).
+//!
+//! The file is versioned ([`VERSION`]). Unknown fields are ignored and
+//! missing ones take their defaults, so older and newer files both load. A
+//! file written by a newer Detent is never overwritten by this one
+//! ([`Settings::save`] refuses), so going back a version can't lose settings.
+//! A file that can't be read or parsed loads as the defaults, with the reason
+//! (the caller may say so; it is never fatal).
+//!
+//! The elevated helper must not trust this file: it lives in a user-writable
+//! folder. It only says what the person asked for (which sources to search,
+//! which devices to hide), never what is safe to install.
+
+use std::{
+    io,
+    path::{Path, PathBuf},
+};
+
+use serde::{Deserialize, Serialize};
+
+/// The format version this build writes.
+pub const VERSION: u32 = 1;
+
+/// Every setting.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    /// Format version of the file this came from ([`VERSION`] when new).
+    pub version: u32,
+    /// Ask for a restore point before installing.
+    pub restore_point: bool,
+    /// Check for (and download) app updates in the background, daily.
+    pub auto_update: bool,
+    /// Where to look for drivers.
+    pub sources: SourceSettings,
+    /// Device names never offered again (Settings › Ignored).
+    pub ignored: Vec<String>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            version: VERSION,
+            restore_point: true,
+            auto_update: true,
+            sources: SourceSettings::default(),
+            ignored: Vec::new(),
+        }
+    }
+}
+
+/// Which driver sources a scan asks. Windows Update is always asked.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SourceSettings {
+    /// The Microsoft Update Catalog, searched by hardware id.
+    pub catalog: bool,
+    /// NVIDIA's own driver lookup for GeForce/RTX/Quadro GPUs.
+    pub nvidia: NvidiaChannel,
+    /// SDIO driver packs in [`SourceSettings::pack_folders`] (the "Driver
+    /// packs" switch). Without folders there is nothing to search.
+    pub driver_packs: bool,
+    /// SDIO folders the person picked (each holds `drivers\` and `indexes\`).
+    pub pack_folders: Vec<PathBuf>,
+}
+
+impl Default for SourceSettings {
+    fn default() -> Self {
+        Self {
+            catalog: true,
+            nvidia: NvidiaChannel::GameReady,
+            driver_packs: true,
+            pack_folders: Vec::new(),
+        }
+    }
+}
+
+impl SourceSettings {
+    /// Whether driver packs are searched: switched on and some folder picked.
+    #[must_use]
+    pub fn packs_on(&self) -> bool {
+        self.driver_packs && !self.pack_folders.is_empty()
+    }
+}
+
+/// Which NVIDIA drivers to look for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NvidiaChannel {
+    /// Don't ask NVIDIA (Windows Update and the catalog still may offer one).
+    Off,
+    /// Game Ready drivers.
+    #[default]
+    GameReady,
+    /// Studio drivers.
+    Studio,
+}
+
+/// Why the settings file could not be used (the defaults were loaded).
+#[derive(Debug)]
+pub struct LoadProblem {
+    pub path: PathBuf,
+    pub message: String,
+}
+
+impl std::fmt::Display for LoadProblem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.path.display(), self.message)
+    }
+}
+
+/// Where the settings file is.
+#[must_use]
+pub fn default_path() -> Option<PathBuf> {
+    let env = |k: &str| {
+        std::env::var_os(k)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    };
+    if let Some(p) = env("DETENT_SETTINGS") {
+        return Some(p);
+    }
+    let dir = if cfg!(windows) {
+        env("LOCALAPPDATA").map(|d| d.join("Detent"))
+    } else {
+        env("XDG_CONFIG_HOME")
+            .or_else(|| env("HOME").map(|h| h.join(".config")))
+            .map(|d| d.join("detent"))
+    };
+    dir.map(|d| d.join("settings.json"))
+}
+
+impl Settings {
+    /// Parses a settings document (see the module docs for versions).
+    ///
+    /// # Errors
+    /// The text is not a JSON object of the expected shape.
+    pub fn from_json(s: &str) -> Result<Self, serde_json::Error> {
+        let mut out: Self = serde_json::from_str(s)?;
+        if out.version == 0 {
+            out.version = VERSION;
+        }
+        out.ignored.retain(|n| !n.trim().is_empty());
+        out.ignored.dedup();
+        Ok(out)
+    }
+
+    /// The document [`Settings::save`] writes.
+    #[must_use]
+    pub fn to_json(&self) -> String {
+        let mut me = self.clone();
+        me.version = me.version.max(VERSION);
+        serde_json::to_string_pretty(&me).unwrap_or_default() + "\n"
+    }
+
+    /// Loads `path`. A missing file is the defaults; an unreadable or broken
+    /// one is the defaults plus the problem.
+    #[must_use]
+    pub fn load(path: &Path) -> (Self, Option<LoadProblem>) {
+        let problem = |message: String| LoadProblem {
+            path: path.to_owned(),
+            message,
+        };
+        match std::fs::read_to_string(path) {
+            Ok(s) => match Self::from_json(&s) {
+                Ok(me) => (me, None),
+                Err(e) => (Self::default(), Some(problem(e.to_string()))),
+            },
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (Self::default(), None),
+            Err(e) => (Self::default(), Some(problem(e.to_string()))),
+        }
+    }
+
+    /// Loads the file at [`default_path`] (the defaults if there is none).
+    #[must_use]
+    pub fn load_default() -> (Self, Option<LoadProblem>) {
+        match default_path() {
+            Some(p) => Self::load(&p),
+            None => (Self::default(), None),
+        }
+    }
+
+    /// Writes `path` atomically (a temporary file, then a rename), creating
+    /// its folder.
+    ///
+    /// # Errors
+    /// The file was written by a newer Detent (left alone), or the write failed.
+    pub fn save(&self, path: &Path) -> io::Result<()> {
+        if self.version > VERSION {
+            return Err(io::Error::other(format!(
+                "{} was written by a newer Detent (format {}); not overwriting it",
+                path.display(),
+                self.version
+            )));
+        }
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, self.to_json())?;
+        std::fs::rename(&tmp, path).inspect_err(|_| {
+            let _ = std::fs::remove_file(&tmp);
+        })
+    }
+
+    /// Saves to [`default_path`].
+    ///
+    /// # Errors
+    /// See [`Settings::save`]; also when there is no settings folder.
+    pub fn save_default(&self) -> io::Result<()> {
+        let p = default_path().ok_or_else(|| io::Error::other("no settings folder"))?;
+        self.save(&p)
+    }
+
+    /// Whether a device is on the ignored list (by its name, as shown).
+    #[must_use]
+    pub fn is_ignored(&self, device_name: &str) -> bool {
+        self.ignored.iter().any(|n| n == device_name)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_fields_take_defaults_and_unknown_ones_are_ignored() {
+        let s = Settings::from_json(
+            r#"{"version":1,"restore_point":false,"future":42,"sources":{"nvidia":"studio"}}"#,
+        )
+        .unwrap();
+        assert!(!s.restore_point);
+        assert!(s.auto_update);
+        assert!(s.sources.catalog);
+        assert_eq!(s.sources.nvidia, NvidiaChannel::Studio);
+        assert!(s.ignored.is_empty());
+    }
+
+    #[test]
+    fn round_trips_through_a_file() {
+        let dir = std::env::temp_dir().join(format!("detent-settings-{}", std::process::id()));
+        let path = dir.join("nested").join("settings.json");
+        let mut s = Settings::default();
+        s.ignored.push("Logitech USB Receiver".into());
+        s.sources.pack_folders.push(PathBuf::from(r"D:\SDIO"));
+        s.sources.nvidia = NvidiaChannel::Off;
+        s.save(&path).unwrap();
+        let (back, problem) = Settings::load(&path);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(problem.is_none());
+        assert_eq!(back, s);
+        assert!(back.is_ignored("Logitech USB Receiver"));
+    }
+
+    #[test]
+    fn broken_and_missing_files_load_defaults() {
+        let dir = std::env::temp_dir().join(format!("detent-settings-b-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bad = dir.join("settings.json");
+        std::fs::write(&bad, "{ not json").unwrap();
+        let (s, problem) = Settings::load(&bad);
+        let (m, none) = Settings::load(&dir.join("missing.json"));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(s, Settings::default());
+        assert!(problem.is_some());
+        assert_eq!(m, Settings::default());
+        assert!(none.is_none());
+    }
+
+    #[test]
+    fn a_newer_file_is_never_overwritten() {
+        let s = Settings::from_json(r#"{"version":99}"#).unwrap();
+        let path = std::env::temp_dir().join("detent-never-written.json");
+        assert!(s.save(&path).is_err());
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn packs_need_a_folder() {
+        let mut s = SourceSettings::default();
+        assert!(!s.packs_on());
+        s.pack_folders.push(PathBuf::from("x"));
+        assert!(s.packs_on());
+        s.driver_packs = false;
+        assert!(!s.packs_on());
+    }
+}
