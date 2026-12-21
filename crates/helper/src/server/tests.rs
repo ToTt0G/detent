@@ -740,6 +740,58 @@ fn a_device_that_had_no_driver_is_not_offered_for_undo() {
 // ------------------------------------------------- pack folders and backups
 
 #[test]
+fn a_new_driver_server_is_confirmed_a_new_token_and_clearing_are_not() {
+    use detent_ipc::DepotLogin;
+    let e = env(&[false, true], Facts::default());
+    let c = client(&e, ClientKind::Cli);
+    let login = |url: &str, token: &str| {
+        Some(DepotLogin {
+            url: url.into(),
+            token: token.into(),
+        })
+    };
+    // Declined: nothing stored.
+    let r = c.set_depot(login("http://Depot/", "t1"));
+    assert!(
+        matches!(r, Err(ClientError::Helper(ref x)) if x.code == ErrorCode::Declined),
+        "{r:?}"
+    );
+    assert_eq!(e.helper.svc.depot.url(), None);
+    // Approved: stored in canonical form; the window named the server.
+    assert_eq!(
+        c.set_depot(login("http://Depot/", "t1"))
+            .unwrap()
+            .as_deref(),
+        Some("http://depot:8740")
+    );
+    let shown = e.script.shown();
+    assert_eq!(shown[1].action, Action::TrustDepot);
+    assert_eq!(shown[1].lines[0].device.as_str(), "http://depot:8740");
+    assert!(shown[1].body().contains("command line"));
+    // Pairing again with the same server: no window.
+    c.set_depot(login("http://depot:8740", "t2")).unwrap();
+    assert_eq!(e.script.shown().len(), 2);
+    // Bad addresses and tokens are refused before any window.
+    for (url, token) in [
+        ("http://depot/v1", "t"),
+        ("ftp://depot", "t"),
+        ("http://user@depot", "t"),
+        ("http://other", "bad token"),
+    ] {
+        let r = c.set_depot(login(url, token));
+        assert!(
+            matches!(r, Err(ClientError::Helper(ref x)) if x.code == ErrorCode::Invalid),
+            "{url}: {r:?}"
+        );
+    }
+    assert_eq!(e.script.shown().len(), 2);
+    // Clearing: no window.
+    assert_eq!(c.set_depot(None).unwrap(), None);
+    assert_eq!(e.helper.svc.depot.url(), None);
+    assert_eq!(e.script.shown().len(), 2);
+}
+
+#[test]
 fn adding_pack_folders_is_confirmed_removing_is_not() {
     let e = env(&[false, true], Facts::default());
     let c = client(&e, ClientKind::App);

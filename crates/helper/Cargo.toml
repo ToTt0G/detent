@@ -26,6 +26,10 @@ detent-wu.workspace = true
 # source: the helper downloads, re-verifies and installs from them itself.
 detent-catalog = { path = "../catalog" }
 detent-sdio.workspace = true
+# The driver server: its client, offers and bundle checks (never its
+# settings; the helper keeps its own login, see src/depot.rs).
+detent-sources.workspace = true
+detent-depot-proto.workspace = true
 # App self-update: the elevated half (verify and apply a signed release).
 # `main` hands it its arguments first.
 detent-update.workspace = true
@@ -59,6 +63,10 @@ windows = { version = "0.101", features = [
     "Win32_UI_WindowsAndMessaging",
     "Networking_Connectivity",
 ] }
+
+[dev-dependencies]
+# The mock driver server, for the re-resolve tests.
+detent-sources = { workspace = true, features = ["mock-depot"] }
 
 [build-dependencies]
 detent-winres.workspace = true

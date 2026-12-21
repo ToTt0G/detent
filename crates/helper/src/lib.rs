@@ -13,6 +13,7 @@
 //! | [`checked`] | the `Installer` wrapper that re-checks policy right before **every** install and journals before/after |
 //! | [`packages`] | installs driver packages (packs, catalog, NVIDIA): re-verify, signature from the certificate, policy with the INF's facts, install, read back |
 //! | [`sources`] | the helper's own sources: no cache, admin-only staging, by-id lookups, the person's pack folders |
+//! | [`depot`] | the helper's own driver-server login (`depot.json`, admin-only) and its re-resolving source |
 //! | [`confirm`] | what the helper's own confirmation window says |
 //! | [`preflight`] | pending reboot, power, BitLocker, disk, metered, Remote Desktop, WU service, one batch at a time |
 //! | [`journal_store`] | `%ProgramData%\Detent\journal.json`, written atomically |
@@ -29,6 +30,7 @@ pub mod args;
 pub mod backup;
 pub mod checked;
 pub mod confirm;
+pub mod depot;
 pub mod journal_store;
 pub mod log;
 pub mod pack_folders;

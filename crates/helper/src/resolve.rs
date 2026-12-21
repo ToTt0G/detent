@@ -162,6 +162,19 @@ pub fn matches(item: &InstallItem, c: &Candidate) -> bool {
             CandidateSource::Pack { manifest_id: m, .. },
         ) => m == manifest_id,
         (
+            InstallItem::InstallDepotDriver {
+                offer_id,
+                bundle_sha256,
+                hardware_id,
+            },
+            CandidateSource::Depot {
+                offer_id: o,
+                bundle_sha256: b,
+                hardware_id: h,
+                ..
+            },
+        ) => o == offer_id && h == hardware_id && (bundle_sha256.is_none() || b == bundle_sha256),
+        (
             InstallItem::InstallNvidiaDriver {
                 download_id,
                 studio,
@@ -184,6 +197,7 @@ pub fn kind_of(item: &InstallItem) -> SourceKind {
         InstallItem::InstallPackDriver { .. } => SourceKind::Pack,
         InstallItem::InstallCatalogDriver { .. } => SourceKind::Catalog,
         InstallItem::InstallNvidiaDriver { .. } => SourceKind::Nvidia,
+        InstallItem::InstallDepotDriver { .. } => SourceKind::Depot,
     }
 }
 
@@ -203,6 +217,11 @@ fn describe(item: &InstallItem) -> String {
             "NVIDIA {} driver {download_id}",
             if *studio { "Studio" } else { "Game Ready" }
         ),
+        InstallItem::InstallDepotDriver {
+            offer_id,
+            hardware_id,
+            ..
+        } => format!("driver server offer {offer_id} for {hardware_id}"),
     }
 }
 

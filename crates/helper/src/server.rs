@@ -385,6 +385,7 @@ impl Helper {
                 restore_point,
             } => self.install(items, restore_point, client),
             Request::SetPackFolders { folders } => self.set_pack_folders(&folders, client),
+            Request::SetDepot { depot } => self.set_depot(depot, client),
             Request::Backup => self.backup(),
             Request::RestoreBackup { backup } => self.restore_backup(&backup, client),
         }

@@ -5,6 +5,7 @@
 //! |---|---|---|
 //! | `%ProgramData%\Detent` (journal, log) | Administrators | SYSTEM, Administrators: full; Users: read |
 //! | `…\Detent\staging` | Administrators | SYSTEM, Administrators: full; nobody else |
+//! | `…\Detent\depot.json` (the driver server's token) | Administrators | SYSTEM, Administrators: full; nobody else ([`write_private`]) |
 //!
 //! `%ProgramData%` lets every user create folders, so a user could create
 //! `Detent` first and keep control of it as its owner. If either folder
@@ -31,10 +32,10 @@ use windows::{
             PSID, SECURITY_ATTRIBUTES,
         },
         Storage::FileSystem::{
-            BY_HANDLE_FILE_INFORMATION, CreateDirectoryW, CreateFileW, FILE_ATTRIBUTE_DIRECTORY,
-            FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-            FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, GetFileInformationByHandle,
-            OPEN_EXISTING,
+            BY_HANDLE_FILE_INFORMATION, CREATE_NEW, CreateDirectoryW, CreateFileW,
+            FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE,
+            FILE_SHARE_READ, FILE_SHARE_WRITE, GetFileInformationByHandle, OPEN_EXISTING,
         },
         System::Com::CoTaskMemFree,
         UI::Shell::{FOLDERID_ProgramData, KF_FLAG_DEFAULT, SHGetKnownFolderPath},
@@ -47,6 +48,7 @@ use super::security::{SecurityDescriptor, sid_to_string};
 const READ_CONTROL: u32 = 0x0002_0000;
 const WRITE_DAC: u32 = 0x0004_0000;
 const WRITE_OWNER: u32 = 0x0008_0000;
+const GENERIC_WRITE: u32 = 0x4000_0000;
 
 /// The Detent data folder and its staging folder.
 #[derive(Debug, Clone)]
@@ -59,6 +61,8 @@ pub struct DataDirs {
 
 const ROOT_SDDL: &str = "O:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)";
 const STAGING_SDDL: &str = "O:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
+/// A file only SYSTEM and administrators can open.
+const PRIVATE_FILE_SDDL: &str = "O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)";
 
 /// Owners we accept for existing folders.
 const TRUSTED_OWNERS: [&str; 3] = [
@@ -224,6 +228,59 @@ fn secure_dir(dir: &Path, sddl: &str) -> io::Result<()> {
     )))
 }
 
+/// Writes `bytes` to `path` (in a folder only administrators can write)
+/// so that only SYSTEM and administrators can open it: a new temporary
+/// file is created next to it with that security descriptor (protected, so
+/// nothing is inherited from the folder), written, flushed and renamed into
+/// place. A rename on the same volume keeps the descriptor.
+///
+/// # Errors
+/// Creating, writing or renaming failed; the old file stays.
+pub fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    use std::io::Write as _;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let stem = path
+        .file_name()
+        .map_or_else(Default::default, |n| n.to_string_lossy());
+    let tmp = path.with_file_name(format!("{stem}.{}.{seq}.tmp", std::process::id()));
+    let sd = SecurityDescriptor::from_sddl(PRIVATE_FILE_SDDL).map_err(io::Error::other)?;
+    let sa = SECURITY_ATTRIBUTES {
+        nLength: u32::try_from(size_of::<SECURITY_ATTRIBUTES>()).unwrap_or(0),
+        lpSecurityDescriptor: sd.as_ptr().0,
+        bInheritHandle: false.into(),
+    };
+    let name = HSTRING::from(tmp.as_os_str());
+    // SAFETY: `name` is NUL-terminated and `sa` + `sd` outlive the call;
+    // CREATE_NEW never opens an existing file or link.
+    let h = unsafe {
+        CreateFileW(
+            &name,
+            GENERIC_WRITE,
+            Default::default(),
+            Some(&raw const sa),
+            CREATE_NEW,
+            FILE_ATTRIBUTE_NORMAL,
+            None,
+        )
+    }
+    .map_err(io::Error::other)?;
+    // SAFETY: CreateFileW succeeded and handed us ownership of `h`.
+    let mut file = std::fs::File::from(unsafe { OwnedHandle::from_raw_handle(h.0) });
+    let written = file
+        .write_all(bytes)
+        .and_then(|()| file.sync_all())
+        .and_then(|()| {
+            drop(file);
+            std::fs::rename(&tmp, path)
+        });
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    written
+}
+
 /// Creates (or checks and re-locks) `%ProgramData%\Detent` and its staging folder.
 pub fn prepare() -> io::Result<DataDirs> {
     let root = program_data()?.join("Detent");
@@ -245,6 +302,8 @@ mod tests {
     fn sddl_parses() {
         assert!(SecurityDescriptor::from_sddl(ROOT_SDDL).is_ok());
         assert!(SecurityDescriptor::from_sddl(STAGING_SDDL).is_ok());
+        assert!(SecurityDescriptor::from_sddl(PRIVATE_FILE_SDDL).is_ok());
+        assert!(!PRIVATE_FILE_SDDL.contains(";BU)"));
         assert!(!STAGING_SDDL.contains(";BU)"));
     }
 }

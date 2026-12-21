@@ -6,6 +6,7 @@
 //! | Microsoft Update Catalog | the update's details page ([`CatalogLookup`]) | `CatalogSource` |
 //! | NVIDIA | NVIDIA's lookup for the requested channel ([`NvidiaLookup`]) | `NvidiaSource` |
 //! | Driver packs | scan of the trusted pack folders | `PackSource` ([`TrustedPacks`]) |
+//! | Driver server | `GET /v1/offers/{id}`: same hardware id and bundle ([`TrustedDepot`]) | `DepotSource` |
 //!
 //! Every web source runs **without a cache** (a cache in a folder the
 //! person can write would let them feed the helper answers) and downloads
@@ -19,6 +20,9 @@
 //! packs are still read from there as untrusted input: the needed driver
 //! is extracted into staging, and only that copy is verified and
 //! installed. Policy and the signature checks decide what is safe.
+//!
+//! The **driver server** likewise comes from the helper's own, admin-only
+//! `%ProgramData%\Detent\depot.json` ([`crate::depot`]).
 
 use std::{path::PathBuf, sync::Arc};
 
@@ -35,6 +39,7 @@ use detent_sdio::matcher::Target;
 use futures::{FutureExt, future::BoxFuture};
 
 use crate::{
+    depot::TrustedDepot,
     pack_folders::TrustedPacks,
     packages::{BlockingCheck, PackageCheck},
     resolve::ItemLookup,
@@ -61,6 +66,8 @@ pub struct RealSources {
     pub checks: Vec<Arc<dyn PackageCheck>>,
     /// The driver-pack source, which is also the folder list's store.
     pub packs: Arc<TrustedPacks>,
+    /// The driver-server source, which is also the login's store.
+    pub depot: Arc<TrustedDepot>,
 }
 
 impl std::fmt::Debug for RealSources {
@@ -74,8 +81,9 @@ impl std::fmt::Debug for RealSources {
     }
 }
 
-/// Builds every real source: Windows Update, the catalog, NVIDIA and driver
-/// packs (from the trusted folders; none until some are added).
+/// Builds every real source: Windows Update, the catalog, NVIDIA, driver
+/// packs (from the trusted folders; none until some are added) and the
+/// driver server (none until one is set).
 #[must_use]
 pub fn real(cfg: &SourceConfig) -> RealSources {
     let mut catalog = CatalogConfig::new(cfg.target.clone());
@@ -124,6 +132,17 @@ pub fn real(cfg: &SourceConfig) -> RealSources {
         SourceKind::Pack,
         move |cand, staged| p.verify_package(cand, staged),
     )));
+    let depot = Arc::new(TrustedDepot::open(
+        &cfg.data_dir,
+        cfg.target.clone(),
+        cfg.staging.clone(),
+    ));
+    sources.push(depot.clone());
+    let d = depot.clone();
+    checks.push(Arc::new(BlockingCheck::new(
+        SourceKind::Depot,
+        move |cand, staged| d.verify_package(cand, staged),
+    )));
     RealSources {
         sources,
         lookups: vec![
@@ -131,9 +150,11 @@ pub fn real(cfg: &SourceConfig) -> RealSources {
             Arc::new(NvidiaLookup {
                 target: cfg.target.clone(),
             }),
+            depot.clone(),
         ],
         checks,
         packs,
+        depot,
     }
 }
 

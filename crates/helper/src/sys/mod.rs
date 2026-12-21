@@ -169,9 +169,10 @@ pub fn run(args: &Args) -> i32 {
             facts.manufacturer.as_deref(),
         );
         crate::log::line(format!(
-            "sources: Windows {}, {} trusted driver-pack folder(s)",
+            "sources: Windows {}, {} trusted driver-pack folder(s), driver server {}",
             target.build,
-            detent_ipc::files::read_pack_folders(&dir).len()
+            detent_ipc::files::read_pack_folders(&dir).len(),
+            crate::depot::read_login(&dir).map_or_else(|| "none".to_owned(), |l| l.url)
         ));
         Services::real(
             platform,

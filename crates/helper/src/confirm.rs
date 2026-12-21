@@ -36,6 +36,9 @@ pub enum Action {
     TrustFolders,
     /// Put back drivers from a backup.
     RestoreBackup,
+    /// Let the helper install drivers from this driver server (the one
+    /// line's `device` is its address).
+    TrustDepot,
 }
 
 /// One row of the list.
@@ -96,6 +99,7 @@ impl Line {
             Some(SourceKind::Pack) => " (driver pack)",
             Some(SourceKind::Catalog) => " (Microsoft Update Catalog)",
             Some(SourceKind::Nvidia) => " (NVIDIA)",
+            Some(SourceKind::Depot) => " (driver server)",
             None => "",
         };
         let fw = if self.firmware {
@@ -190,6 +194,7 @@ impl Confirmation {
                 }
             }
             Action::RestoreBackup => format!("Restore {drivers} from the backup?"),
+            Action::TrustDepot => "Let Detent install drivers from this driver server?".to_owned(),
             Action::Install => format!("Install {drivers}?"),
             Action::Add => format!("Add {drivers} to the running update?"),
             Action::Rollback => match &self.lines[..] {
@@ -221,6 +226,13 @@ impl Confirmation {
                      is still checked (Microsoft signature, the device it is for) and shown \
                      to you before it installs. Only add folders you trust: anyone who can \
                      change files there can change what Detent offers.\n",
+                );
+            }
+            Action::TrustDepot => {
+                out.push_str(
+                    "Detent will offer drivers from this server. Each driver is still \
+                     checked (Microsoft signature, the device it is for) and shown to you \
+                     before it installs. Only allow a server you run or trust.\n",
                 );
             }
             Action::RestoreBackup => {
@@ -309,7 +321,7 @@ impl Confirmation {
         match self.action {
             Action::Rollback | Action::RestoreBackup => l.rollback_text(),
             Action::Install | Action::Add => l.text(),
-            Action::TrustFolders => l.device.to_string(),
+            Action::TrustFolders | Action::TrustDepot => l.device.to_string(),
         }
     }
 
@@ -320,7 +332,7 @@ impl Confirmation {
             Action::Install => "Install",
             Action::Add => "Add",
             Action::Rollback => "Roll back",
-            Action::TrustFolders => "Allow",
+            Action::TrustFolders | Action::TrustDepot => "Allow",
             Action::RestoreBackup => "Restore",
         }
     }

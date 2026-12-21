@@ -1,5 +1,5 @@
-//! The requests about driver-pack folders and backups
-//! ([`crate::pack_folders`], [`crate::backup`]).
+//! The requests about driver-pack folders, the driver server and backups
+//! ([`crate::pack_folders`], [`crate::depot`], [`crate::backup`]).
 
 use std::path::PathBuf;
 
@@ -12,7 +12,7 @@ use detent_core::{
     source::{Failure, FailureKind, RollbackOutcome},
 };
 use detent_ipc::{
-    ClientKind, DeviceRollback, ErrorCode, IpcError, Response, RollbackResult,
+    ClientKind, DepotLogin, DeviceRollback, ErrorCode, IpcError, Response, RollbackResult,
     files::{self, BackedUpDriver, BackupId, MAX_PACK_FOLDERS},
 };
 use detent_wu::helper::PackageKind;
@@ -109,6 +109,61 @@ impl Helper {
             Ok(Response::PackFolders {
                 folders: clean.iter().map(|p| p.display().to_string()).collect(),
             })
+        })();
+        self.back_to_idle();
+        r
+    }
+
+    pub(super) fn set_depot(
+        &self,
+        login: Option<DepotLogin>,
+        client: ClientKind,
+    ) -> Result<Response, IpcError> {
+        let login = match login {
+            Some(l) => Some(
+                crate::depot::checked(&l)
+                    .map_err(|e| err(ErrorCode::Invalid, e))?
+                    .1,
+            ),
+            None => None,
+        };
+        self.claim(Phase::Confirming)?;
+        let r = (|| {
+            let _guard = self.svc.batch_lock.try_acquire().ok_or_else(busy)?;
+            let current = self.svc.depot.url();
+            // A new server is shown first; a new token for the same server
+            // (pairing again) and clearing are not.
+            if let Some(l) = &login
+                && current.as_deref() != Some(l.url.as_str())
+            {
+                self.confirm(&Confirmation {
+                    action: Action::TrustDepot,
+                    lines: vec![Line {
+                        device: detent_core::device::UntrustedText::new(&l.url),
+                        from: None,
+                        to: None,
+                        source: None,
+                        firmware: false,
+                        extension: false,
+                        display: false,
+                    }],
+                    warnings: Vec::new(),
+                    requested_by: client,
+                    restore_point: false,
+                })?;
+            }
+            let url = login.as_ref().map(|l| l.url.clone());
+            self.svc.depot.replace(login).map_err(|e| {
+                err(
+                    ErrorCode::Internal,
+                    format!("The driver server could not be saved: {e}"),
+                )
+            })?;
+            crate::log::line(format!(
+                "driver server: {}",
+                url.as_deref().unwrap_or("none")
+            ));
+            Ok(Response::Depot { url })
         })();
         self.back_to_idle();
         r

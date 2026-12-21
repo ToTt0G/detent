@@ -5,7 +5,7 @@
 //! |---|---|---|
 //! | Inventory | `detent_wu::DeviceInventory` | `FakeInventory` (prototype scenario) |
 //! | Device read-back | `detent_wu::helper::read_device` | the fake inventory |
-//! | Sources | Windows Update, catalog, NVIDIA, driver packs ([`crate::sources`]) | `FakeSource` × 2 |
+//! | Sources | Windows Update, catalog, NVIDIA, driver packs, driver server ([`crate::sources`]) | `FakeSource` × 2 |
 //! | Installer | [`SystemInstaller`] → WUA, or [`PackageInstaller`] for packages | `FakeInstaller` |
 //!
 //! The confirmation window, preflight facts, batch lock and journal are the
@@ -33,6 +33,7 @@ use crate::{
     backup::{Backups, WindowsDriverStore},
     checked::{DeviceReader, InventoryReader},
     confirm::Confirmer,
+    depot::{DepotStore, MemoryDepot},
     journal_store::JournalStore,
     pack_folders::{MemoryPackFolders, PackFolderStore},
     packages::{PackageInstaller, PackageOps, WindowsPackageOps},
@@ -101,6 +102,8 @@ pub struct Services {
     pub runner: RunnerOptions,
     /// The driver-pack folders the helper may install from.
     pub pack_folders: Arc<dyn PackFolderStore>,
+    /// The driver server the helper may install from.
+    pub depot: Arc<dyn DepotStore>,
     /// Driver backups (`None` in fake mode).
     pub backups: Option<Arc<Backups>>,
 }
@@ -168,6 +171,7 @@ impl Services {
             policy,
             runner: RunnerOptions::default(),
             pack_folders: real.packs,
+            depot: real.depot,
             backups: Some(Arc::new(Backups {
                 data_dir: cfg.data_dir.clone(),
                 staging: cfg.staging.clone(),
@@ -203,6 +207,7 @@ impl Services {
             policy: PolicyOptions::default(),
             runner: RunnerOptions::default(),
             pack_folders: Arc::new(MemoryPackFolders::default()),
+            depot: Arc::new(MemoryDepot::default()),
             backups: None,
         }
     }
@@ -281,6 +286,7 @@ impl Installer for SystemInstaller {
                 candidate.device.clone(),
             ),
             CandidateSource::Pack { .. }
+            | CandidateSource::Depot { .. }
             | CandidateSource::Catalog { .. }
             | CandidateSource::Nvidia { .. } => self.packages.install(candidate, staged).boxed(),
         }
