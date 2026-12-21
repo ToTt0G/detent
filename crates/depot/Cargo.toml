@@ -15,6 +15,29 @@ futures.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+# INF reader (sections, `[Strings]` substitution) for slicing bundles.
+detent-wu.workspace = true
+clap.workspace = true
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "fs", "io-util", "sync", "time", "signal"] }
+tokio-util = { version = "0.7", features = ["io"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio", "tracing"] }
+rusqlite = { version = "0.37", features = ["bundled"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "ansi", "env-filter", "std"] }
+toml = { version = "0.8", default-features = false, features = ["parse", "display"] }
+# Bundles: deterministic zips named by SHA-256.
+zip = { version = "9.10", default-features = false, features = ["deflate"] }
+sha2 = "0.11"
+hex = "0.4"
+tempfile = "3"
+rand = "0.9"
+time = { version = "0.3", features = ["formatting", "parsing"] }
+# The status page's pairing QR code, as SVG.
+qrcode = { version = "0.14", default-features = false, features = ["svg"] }
+
+[dev-dependencies]
+# Plain HTTP client for the end-to-end test (no TLS needed on 127.0.0.1).
+ureq = { version = "3", default-features = false, features = ["json"] }
 
 [lints]
 workspace = true
