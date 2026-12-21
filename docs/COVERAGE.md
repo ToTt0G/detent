@@ -146,6 +146,9 @@ own ids, whether or not the plan chose it):
   - A match on a generic id (`*PNP0103`, `HID_DEVICE_UP:…`, class ids)
     never replaces a working driver.
   - "Better signature" only when the source states the signature.
+  - A working storage controller on Windows' own driver keeps it unless the
+    vendor's version is higher. A real PC had been offered AMD's 2015 AHCI
+    driver 1.3.1.276 over the inbox 10.0.26100 one.
   - An undated candidate from the installed driver's vendor is compared by
     version. Intel's feed has no `DriverVer` dates, so its offers never
     replaced a working Intel driver before.
