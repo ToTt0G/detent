@@ -59,7 +59,10 @@ the sources again, by id where it can: a fresh WUA search; the catalog
 update's details page (`CatalogSource::resolve_update`, one request); NVIDIA's
 lookup on the requested channel; a scan of the folders on its own trusted
 pack-folder list (`%ProgramData%\Detent\pack-folders.json`). Its web sources run **without a
-cache** and download into `%ProgramData%\Detent\staging`.
+cache** and download into `%ProgramData%\Detent\staging`. A driver's staged
+files go once it is installed, the rest of staging when the batch ends, and
+leftovers (staging, and intake files older than an hour) at the helper's
+start-up (`detent_helper::housekeeping`).
 
 ## Without a driver server: the vendors and SDIO
 
@@ -184,13 +187,20 @@ certificate EKUs.
 user agent, no cookies, nothing about the PC but the hardware id being
 searched; at most two requests in flight with 250 ms between starts; at most
 800 requests per scan. Searches are cached for a day and details for a month
-under `%LOCALAPPDATA%\Detent\cache\catalog` (the catalog sends no
-ETag/Last-Modified, so the cache uses fixed lifetimes). The elevated helper
-does not use this cache: the user can write it.
+in `cache\catalog` beside the settings file
+(`%LOCALAPPDATA%\Detent\cache\catalog`, or next to the file
+`DETENT_SETTINGS` names, like every other per-user file; NVIDIA's lookups
+likewise in `cache\nvidia`). The catalog sends no ETag/Last-Modified, so
+the cache uses fixed lifetimes. The elevated helper does not use this
+cache: the user can write it.
 
 **Failure:** if the catalog can't be reached or its pages stop parsing, the
 scan reports **one** soft failure for this source and stops asking; other
-sources carry on.
+sources carry on. Now and then, under load, the catalog answers a search
+with its page frame and nothing else (no results, no "no results" line):
+the scan asks again after 1.5 s, then counts that search as no result,
+logged but not reported. Only a catalog that answers none of a scan's
+searches (four, or all it has if fewer) is reported.
 
 ## NVIDIA (`detent-catalog::nvidia`)
 

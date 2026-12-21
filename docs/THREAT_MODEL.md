@@ -427,7 +427,12 @@ named like a bundle could point the helper at a file the person cannot
 read; making one needs write access to that file, and the helper only
 hashes it and refuses it unless the hash is the one asked for. Filling the
 disk is bounded by the size limits and the person's own quota; the
-unelevated side deletes each bundle after the batch.
+unelevated side deletes each bundle after the batch, and the helper, at
+start-up, removes intake files older than an hour and then the oldest until
+4 GB are left (`housekeeping.rs`; it removes links as links and follows
+none). Staging is emptied whenever the PC-wide batch lock is released
+(every write to it happens under that lock) and at start-up when no batch
+runs; an installed driver's staged files go as soon as it is installed.
 
 *What a malicious vendor feed or torrent can do:* serve a different
 package than its index described. Detent then offers what the INF says,
