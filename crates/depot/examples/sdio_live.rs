@@ -82,29 +82,47 @@ async fn main() {
     );
 
     for pack in packs {
-        let Some(offer) = batch.offers.iter().find(|o| {
-            serde_json::from_value::<SdioLocator>(o.payload.locator.clone())
-                .is_ok_and(|l| l.pack == pack)
-        }) else {
-            println!("{pack}: no offers");
-            continue;
-        };
+        let candidates: Vec<_> = batch
+            .offers
+            .iter()
+            .filter(|o| {
+                serde_json::from_value::<SdioLocator>(o.payload.locator.clone())
+                    .is_ok_and(|l| l.pack == pack)
+            })
+            .collect();
+        println!("{pack}: {} offers", candidates.len());
         let web_before = up.web_seed_bytes();
         let (bt_before, _) = up.torrent_transferred();
         let t = Instant::now();
-        let bundle = up.fetch(&ctx, offer).await.expect("fetch");
+        // The first offer whose package slices (the bundle writer refuses
+        // packages that could never verify).
+        let mut done = None;
+        for offer in candidates {
+            match up.fetch(&ctx, offer).await {
+                Ok(b) => {
+                    done = Some((offer, b));
+                    break;
+                }
+                Err(e) => println!("  {}: {e}", offer.offer_id),
+            }
+        }
         let (bt_after, up_after) = up.torrent_transferred();
         println!(
-            "{}: {} bytes pack; fetched in {:.1}s; web seed {} bytes, torrent {} bytes in, {} out",
-            offer.offer_id,
+            "  {} bytes pack; {:.1}s; web seed {} bytes, torrent {} bytes in, {} out",
             catalog.packs[&pack].file.len,
             t.elapsed().as_secs_f64(),
             up.web_seed_bytes() - web_before,
             bt_after - bt_before,
             up_after
         );
+        let Some((offer, bundle)) = done else {
+            continue;
+        };
         let mut zip = zip::ZipArchive::new(std::fs::File::open(&bundle.path).unwrap()).unwrap();
-        println!("  bundle {} ({} bytes):", bundle.sha256, bundle.size_bytes);
+        println!(
+            "  {} -> bundle {} ({} bytes):",
+            offer.offer_id, bundle.sha256, bundle.size_bytes
+        );
         for i in 0..zip.len() {
             let f = zip.by_index(i).unwrap();
             println!("    {} ({} bytes)", f.name().unwrap_or_default(), f.size());

@@ -411,6 +411,9 @@ impl Swarm {
     pub async fn resume(&self, torrent: Vec<u8>, catalog: &Catalog) -> Result<(), SourceError> {
         let mut inner = self.inner.lock().await;
         let same = inner.info_hash.as_deref() == Some(catalog.info_hash.as_str());
+        if same && inner.torrent.is_some() {
+            return Ok(());
+        }
         inner.torrent_bytes = Some(torrent);
         inner.info_hash = Some(catalog.info_hash.clone());
         let mut gone = Vec::new();
@@ -438,9 +441,7 @@ impl Swarm {
             tracing::info!(pack = %name, "SDIO: pack no longer in the torrent; deleting it");
             delete_pack(&self.pack_path(name))?;
         }
-        if !same || !gone.is_empty() || inner.torrent.is_none() {
-            self.reload(&mut inner).await?;
-        }
+        self.reload(&mut inner).await?;
         self.save(&inner);
         Ok(())
     }

@@ -8,8 +8,9 @@
 //!   ids appear under (`NTamd64.10.0...19041` → amd64 from build 19041),
 //!   one range per architecture, from the lowest build any section allows.
 //!   An architecture counts only if the INF names a catalog Windows would
-//!   use for it (`CatalogFile.NT<arch>`, `.NT` or the plain key):
-//!   without one the package can never verify there. Server-only sections
+//!   use for it (`CatalogFile.NT<arch>`, `.NT` or the plain key) **and**
+//!   SDIO found that catalog in the pack (the index then holds its
+//!   `OSAttr`): without one the package can never verify there. Server-only sections
 //!   (a product type other than workstation) and IA64/ARM32 are left out.
 //!   Hardware ids that end up with no range are dropped, and so is an INF
 //!   with no hardware ids left.
@@ -143,7 +144,12 @@ fn decoration_range(decoration: &str) -> Option<(Option<&'static str>, i32)> {
 
 /// Architectures the INF names a usable catalog for.
 fn catalog_arches(inf: &ListedInf) -> Vec<&'static str> {
-    let has = |f: usize| inf.catalogs.iter().any(|c| c.field == f);
+    // SDIO records a catalog's OSAttr only when the catalog is in the pack.
+    let has = |f: usize| {
+        inf.catalogs
+            .iter()
+            .any(|c| c.field == f && !c.os_attr.trim().is_empty())
+    };
     let generic = has(field::CATALOG_FILE) || has(field::CATALOG_FILE_NT);
     let mut out = Vec::new();
     if generic || has(field::CATALOG_FILE_NTAMD64) {
@@ -306,7 +312,7 @@ mod tests {
                 .map(|&field| ListedCatalog {
                     field,
                     name: "x.cat".into(),
-                    os_attr: String::new(),
+                    os_attr: "2:10.0".into(),
                 })
                 .collect(),
             hwids,
@@ -375,6 +381,10 @@ mod tests {
                 .map(|r| (r.arch.as_str(), r.min_build))
                 .collect();
         assert_eq!(arches, [("amd64", 0), ("arm64", 0), ("x86", 0)]);
+        // A catalog the INF names but the pack lacks (no OSAttr in the index).
+        let mut i = inf(&[field::CATALOG_FILE], vec![hwid("USB\\VID_1", "")]);
+        i.catalogs[0].os_attr.clear();
+        assert!(offer_for(&pack(), "00", &i).is_none());
         // No catalog at all: it could never verify.
         assert!(offer_for(&pack(), "00", &inf(&[], vec![hwid("USB\\VID_1", "")])).is_none());
         let i = inf(&[field::CATALOG_FILE_NTX86], vec![hwid("USB\\VID_1", "nt")]);

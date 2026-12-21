@@ -244,12 +244,20 @@ impl SdioUpstream {
             });
         }
 
-        let due = now().saturating_sub(persisted.last_check) >= CHECK_INTERVAL.as_secs()
-            || state.current.is_none();
+        // A run that stopped between fetching a release's indexes and
+        // recording the release leaves indexes missing: fetch it again.
+        let complete = state.current.as_ref().is_some_and(|c| {
+            c.catalog
+                .packs
+                .values()
+                .all(|p| p.index.is_none() || work.join("indexes").join(p.index_name()).is_file())
+        });
+        let due =
+            !complete || now().saturating_sub(persisted.last_check) >= CHECK_INTERVAL.as_secs();
         let mut new_release = None;
         if due {
             let http = self.http(ctx);
-            let validators = if state.current.is_some() {
+            let validators = if complete {
                 persisted.validators.clone()
             } else {
                 Validators::default()
@@ -261,19 +269,23 @@ impl SdioUpstream {
                     let b = bytes.clone();
                     blocking(move || Catalog::parse(&b)).await?
                 };
-                persisted.validators = validators;
-                let same = state
-                    .current
-                    .as_ref()
-                    .is_some_and(|c| c.catalog.info_hash == parsed.info_hash);
-                if !same {
-                    new_release = Some((parsed, bytes));
+                let same = complete
+                    && state
+                        .current
+                        .as_ref()
+                        .is_some_and(|c| c.catalog.info_hash == parsed.info_hash);
+                if same {
+                    persisted.validators = validators;
+                } else {
+                    new_release = Some((parsed, bytes, validators));
                 }
             }
+            // A new release is recorded (with its validators) only once
+            // its indexes are in, so a failure is retried next time.
             write_atomic(&work.join("state.json"), &json(&persisted)?)?;
         }
 
-        if let Some((catalog, torrent)) = new_release {
+        if let Some((catalog, torrent, validators)) = new_release {
             let old = state.current.as_ref().map(|c| c.catalog.clone());
             let catalog = Arc::new(catalog);
             self.fetch_indexes(self.http(ctx), &work, &catalog).await?;
@@ -290,6 +302,8 @@ impl SdioUpstream {
             write_atomic(&work.join("SDIO_Update.torrent"), &torrent)?;
             write_atomic(&work.join("catalog.json"), &json(catalog.as_ref())?)?;
             write_atomic(&work.join("last-diff.json"), &json(&diff)?)?;
+            persisted.validators = validators;
+            write_atomic(&work.join("state.json"), &json(&persisted)?)?;
             state.current = Some(Current { catalog, torrent });
             state.published = false;
         }
@@ -389,7 +403,7 @@ impl SdioUpstream {
         }
         let loc: SdioLocator = serde_json::from_value(offer.payload.locator.clone())
             .map_err(|e| SourceError::BadData(format!("SDIO locator: {e}")))?;
-        let (catalog, pack) = {
+        let (catalog, torrent, pack) = {
             let state = self.state.lock().await;
             let current = state
                 .current
@@ -403,9 +417,11 @@ impl SdioUpstream {
                 .ok_or_else(|| {
                     SourceError::BadData(format!("{} is no longer in SDIO's torrent", loc.pack))
                 })?;
-            (current.catalog.clone(), pack)
+            (current.catalog.clone(), current.torrent.clone(), pack)
         };
         let swarm = self.swarm(ctx).await?;
+        // The swarm follows the current release (a no-op once it does).
+        swarm.resume(torrent, &catalog).await?;
         let lock = self.pack_lock(&pack.name);
         let guard = lock.lock().await;
         let (pack_path, lease) = self
