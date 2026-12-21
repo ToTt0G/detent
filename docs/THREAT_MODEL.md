@@ -115,6 +115,10 @@ install its own malicious or vulnerable driver.
   minisign signature over the release feed (offline key, not in GitHub) and
   the Authenticode publisher identity (pinned by identity, not by certificate,
   since Artifact Signing certificates rotate every few days).
+- The elevated helper copies the files the app names into a fresh,
+  admin-only folder under `<install>\update-staging` (Users may read only
+  `last-error.txt` there) and checks the copies, so it never hands an
+  unverified copy of an admin-only file to a standard user.
 - CI: pinned action SHAs, `cargo-deny`, provenance attestations, protected
   release environment, OIDC signing with no stored secrets.
 
@@ -139,7 +143,10 @@ install its own malicious or vulnerable driver.
 - Installs run inside the helper, so a UI crash (e.g. while the GPU driver is
   replaced under the renderer) can't interrupt them. The UI re-attaches via the journal.
 - The journal records the driver bound before and after (read back), and Undo
-  uses `DiRollbackDriver` first.
+  uses `DiRollbackDriver` first. Windows Update's "succeeded" only means the
+  package was installed: if the device still uses its old driver afterwards,
+  the item is journaled as failed with "Windows kept X" (with a restart
+  pending, `after` stays empty: nothing is bound yet).
 
 ### T8. Denial of service on the helper
 
@@ -247,6 +254,12 @@ window); on Windows by `scripts/win-tests/helper.ps1` (no admin, `--fake
   `oemNN.inf`) instead of `DiRollbackDriver`, which would roll back the
   *function* driver. A removal cannot itself be undone by Detent (it would
   have to reinstall the package); that is refused with a reason.
+- Undo only reverses the change the journal entry made: the device must
+  still use the driver the entry left (same published INF, provider,
+  version and date), checked when the window opens and again right before
+  acting. If Windows or the user changed it since, or it is already back on
+  the old driver, Detent refuses with what it found. `oemNN.inf` numbers are
+  reused by Windows, so a published name alone never identifies a package.
 - `CreateRestorePoint` needs no confirmation (harmless; Windows limits it to
   one every 24 hours) and gets `Busy` while anything else runs.
 - One batch or rollback at a time on the whole PC: a `Global\` named
