@@ -35,6 +35,12 @@ time = { version = "0.3", features = ["formatting", "parsing"] }
 # The status page's pairing QR code, as SVG.
 qrcode = { version = "0.14", default-features = false, features = ["svg"] }
 
+# Microsoft Update Catalog, NVIDIA, AMD and Intel upstreams (sources/catalog,
+# nvidia, amd, intel): detent-catalog's HTTP client, allow-lists, CAB and 7z
+# extraction; roxmltree (MIT/Apache-2.0) reads Intel's WiX Burn manifests.
+detent-catalog = { path = "../catalog" }
+roxmltree = "0.21"
+
 [dev-dependencies]
 # Plain HTTP client for the end-to-end test (no TLS needed on 127.0.0.1).
 ureq = { version = "3", default-features = false, features = ["json"] }
