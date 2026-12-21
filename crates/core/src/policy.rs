@@ -9,7 +9,12 @@
 //! a candidate only if it would outrank the installed driver under that order,
 //! with these deliberate deviations, each stricter than Windows:
 //!
-//! - WHQL ranks above attestation-signed (Windows treats them alike).
+//! - Between two **candidates**, WHQL ranks above attestation-signed
+//!   (Windows treats them alike). Against the **installed** driver they
+//!   tie: SetupAPI scores an installed attestation-signed driver as WHQL
+//!   (both are signed by "Microsoft Windows Hardware Compatibility
+//!   Publisher"), so the installed side can't be told apart and a vendor's
+//!   newer attestation-signed driver must not lose to its own older one.
 //! - A candidate with an **older date** is never offered, even if it has a
 //!   better signature or match (UniGetUI #6016: Windows Update offering a 2017
 //!   driver over a 2022 one).
@@ -243,10 +248,17 @@ pub fn rank(installed: &InstalledDriver, c: &Candidate) -> Verdict {
     }
     // 1. Signature. An installed signature we could not read is a tie, not
     //    a reason to call every candidate better signed.
+    //    WHQL and attestation compare equal here, as Windows ranks them: the
+    //    installed side comes from SetupAPI, which scores both as WHQL, while
+    //    candidates are classed from their certificate's EKUs (module docs).
+    let windows_trust = |s: SignerClass| match s {
+        SignerClass::Attestation => SignerClass::Whql.trust(),
+        s => s.trust(),
+    };
     let sig = if installed.signer == SignerClass::Unknown {
         Equal
     } else {
-        c.signer.trust().cmp(&installed.signer.trust())
+        windows_trust(c.signer).cmp(&windows_trust(installed.signer))
     };
     if sig == Less {
         return Err(RejectReason::WeakerSignature);
@@ -583,18 +595,57 @@ mod tests {
     }
 
     #[test]
-    fn whql_beats_attestation() {
-        let i = installed("2024-01-01", "1.0", A);
-        assert_eq!(
-            rank(&i, &wu(Some("2024-01-01"), Some("1.0"), W)),
-            Ok(OfferReason::BetterSignature)
-        );
-        // An attestation-signed candidate cannot replace a WHQL driver, even if newer.
+    fn whql_and_attestation_tie_against_the_installed_driver() {
+        // SetupAPI scores an installed attestation-signed driver as WHQL: a
+        // vendor's newer attested driver replaces its older one (REVIEW M17).
         let i = installed("2024-01-01", "1.0", W);
         assert_eq!(
             rank(&i, &wu(Some("2025-01-01"), Some("2.0"), A)),
-            Err(RejectReason::WeakerSignature)
+            Ok(OfferReason::Newer)
         );
+        // A tie on signature is not "better signed": same date and version is not newer.
+        let i = installed("2024-01-01", "1.0", A);
+        assert_eq!(
+            rank(&i, &wu(Some("2024-01-01"), Some("1.0"), W)),
+            Err(RejectReason::NotNewer)
+        );
+        let i = installed("2024-01-01", "1.0", W);
+        assert_eq!(
+            rank(&i, &wu(Some("2024-01-01"), Some("1.0"), A)),
+            Err(RejectReason::NotNewer)
+        );
+        // An older attested driver is still refused on date.
+        assert_eq!(
+            rank(&i, &wu(Some("2023-01-01"), Some("2.0"), A)),
+            Err(RejectReason::Older)
+        );
+        // Attestation still beats a third-party Authenticode signature.
+        let i = installed("2024-01-01", "1.0", SignerClass::Authenticode);
+        assert_eq!(
+            rank(&i, &wu(Some("2024-01-01"), Some("1.0"), A)),
+            Ok(OfferReason::BetterSignature)
+        );
+    }
+
+    #[test]
+    fn whql_beats_attestation_between_candidates() {
+        let d = device("Display", Some(installed("2024-01-01", "1.0", W)));
+        let att = wu(Some("2025-01-01"), Some("2.0"), A);
+        let mut whql = wu(Some("2025-01-01"), Some("2.0"), W);
+        whql.source = CandidateSource::WindowsUpdate {
+            update_id: UpdateId::new("1b4a5f2e-1c3d-4e5f-8a9b-0c1d2e3f4a5b").unwrap(),
+            revision: 1,
+        };
+        whql.id = whql.source.candidate_id();
+        let e = evaluate_all(
+            &[d],
+            [att.clone(), whql.clone()],
+            &Blocklist::default(),
+            PolicyOptions::default(),
+        );
+        assert_eq!(e.offered.len(), 1);
+        assert_eq!(e.offered[0].candidate.id, whql.id);
+        assert!(e.rejected.contains(&(att.id, RejectReason::WeakerSignature)));
     }
 
     #[test]
@@ -945,7 +996,7 @@ mod tests {
     #[test]
     fn lower_version_on_same_or_sentinel_date_is_not_offered_for_better_sig_or_match() {
         // Same real date, stronger signature, LOWER version -> must NOT downgrade.
-        let i = installed("2024-01-01", "2.0", A);
+        let i = installed("2024-01-01", "2.0", SignerClass::Authenticode);
         assert_eq!(
             rank(&i, &wu(Some("2024-01-01"), Some("1.0"), W)),
             Err(RejectReason::NotNewer)
@@ -956,7 +1007,7 @@ mod tests {
             Err(RejectReason::NotNewer)
         );
         // Same sentinel date, stronger signature, lower version -> must NOT downgrade.
-        let i = installed("1968-07-18", "10.1.18.1", A);
+        let i = installed("1968-07-18", "10.1.18.1", SignerClass::Authenticode);
         assert_eq!(
             rank(&i, &wu(Some("1968-07-18"), Some("10.1.17.0"), W)),
             Err(RejectReason::NotNewer)

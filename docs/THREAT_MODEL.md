@@ -97,7 +97,9 @@ install its own malicious or vulnerable driver.
   version, date, provider and hardware ids from the real INF and its catalog,
   and verifies the catalog signature. A poisoned index can't present an old
   driver as new.
-- Policy never offers an older-dated driver and ranks WHQL above attestation.
+- Policy never offers an older-dated driver. Among candidates it ranks WHQL
+  above attestation; against the installed driver the two tie, as Windows
+  ranks them (SetupAPI scores an installed attested driver as WHQL).
 
 ### T4. Loading code from user-writable places
 
