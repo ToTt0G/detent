@@ -239,33 +239,38 @@ impl Journal {
 
     /// Whether `(entry, device)` was undone by a later successful rollback
     /// that has not itself been undone.
+    ///
+    /// A rollback can only undo an earlier entry; one that names itself or a
+    /// later entry (a corrupt journal) is ignored. That rules out cycles, and
+    /// the walk is iterative: a long, corrupt chain can't overflow the stack.
     #[must_use]
     pub fn is_undone(&self, entry: EntryId, device: &DeviceInstanceId) -> bool {
-        let mut visited = Vec::new();
-        self.is_undone_inner(entry, device, &mut visited)
-    }
-
-    fn is_undone_inner(
-        &self,
-        entry: EntryId,
-        device: &DeviceInstanceId,
-        visited: &mut Vec<EntryId>,
-    ) -> bool {
-        if visited.contains(&entry) {
-            return false;
-        }
-        visited.push(entry);
-        let undone = self.entries.iter().any(|e| match &e.kind {
-            EntryKind::Rollback(r) => {
-                r.succeeded
-                    && r.undoes == entry
-                    && &r.device == device
-                    && !self.is_undone_inner(e.id, device, visited)
+        // (rollback, the entry it undoes), newest rollback first: every
+        // rollback that could undo `id` is newer than `id`, so it is settled
+        // before `id` is looked at.
+        let mut chain: Vec<(EntryId, EntryId)> = self
+            .entries
+            .iter()
+            .filter_map(|e| match &e.kind {
+                EntryKind::Rollback(r)
+                    if r.succeeded
+                        && &r.device == device
+                        && r.undoes < e.id
+                        && r.undoes >= entry =>
+                {
+                    Some((e.id, r.undoes))
+                }
+                _ => None,
+            })
+            .collect();
+        chain.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+        let mut undone = std::collections::BTreeSet::new();
+        for (id, undoes) in chain {
+            if !undone.contains(&id) {
+                undone.insert(undoes);
             }
-            EntryKind::Batch(_) => false,
-        });
-        visited.pop();
-        undone
+        }
+        undone.contains(&entry)
     }
 
     /// What can be undone in `entry`, in reverse install order.
@@ -480,5 +485,29 @@ mod tests {
         });
         let _ = j.is_undone(EntryId(2), &dev(2));
         let _ = j.last_undoable();
+    }
+
+    #[test]
+    fn a_long_rollback_chain_is_walked_without_recursion() {
+        let mut j = Journal::default();
+        j.record_batch(BatchRecord {
+            started_at: Timestamp(1),
+            finished_at: None,
+            restore_point: RestorePointStatus::NotRequested,
+            items: Vec::new(),
+            reboot_pending: false,
+        });
+        // Rollback n undoes entry n-1: 100 000 links.
+        for n in 2..=100_001u64 {
+            j.entries.push(Entry {
+                id: EntryId(n),
+                kind: EntryKind::Rollback(rollback(EntryId(n - 1), 1, true)),
+            });
+        }
+        // 100 000 undos in a row: an even number, so the batch stands.
+        assert!(!j.is_undone(EntryId(1), &dev(1)));
+        assert!(j.is_undone(EntryId(2), &dev(1)));
+        assert!(j.is_undone(EntryId(100_000), &dev(1)));
+        assert!(!j.is_undone(EntryId(100_001), &dev(1)));
     }
 }

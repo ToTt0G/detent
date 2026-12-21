@@ -348,13 +348,18 @@ impl Driver {
                         self.restore_point,
                         Some(RestorePointStatus::Created { .. })
                     ) {
+                        // Say which: none was asked for when this batch
+                        // started, or Windows did not create one.
+                        let why = if self.restore_point.is_none() {
+                            "Storage and firmware updates need a restore point, and this batch \
+                             started without one. Install them in a batch of their own."
+                        } else {
+                            "A restore point is required for storage and firmware updates \
+                             and could not be created."
+                        };
                         self.emit(BatchEvent::Rejected {
                             action: c,
-                            error: ActionError::Refused(
-                                "A restore point is required for storage and firmware updates \
-                                 and could not be created."
-                                    .into(),
-                            ),
+                            error: ActionError::Refused(why.into()),
                         });
                         return false;
                     }

@@ -157,15 +157,18 @@ impl Blocklist {
                     .chain(&device.compatible_ids)
                     .any(|h: &HardwareId| h.as_str().starts_with(&p))
             });
+            // A candidate that doesn't say its provider or version can't
+            // prove it is outside an entry's provider or version range: it
+            // stays blocked (fail closed).
             let prov_ok = e.provider.as_ref().is_none_or(|p| {
                 candidate
                     .provider
                     .as_ref()
-                    .is_some_and(|cp| cp.eq_ignore_ascii_case(p))
+                    .is_none_or(|cp| cp.eq_ignore_ascii_case(p))
             });
             let ver_ok = e
                 .versions
-                .is_none_or(|(lo, hi)| candidate.version.is_some_and(|v| (lo..=hi).contains(&v)));
+                .is_none_or(|(lo, hi)| candidate.version.is_none_or(|v| (lo..=hi).contains(&v)));
             hw_ok && prov_ok && ver_ok
         })
     }
@@ -782,6 +785,21 @@ mod tests {
             evaluate(&d, &c, &bl, PolicyOptions::default()),
             Ok(OfferReason::Newer)
         );
+        // No version or no provider: can't prove it's outside the entry (fail closed).
+        let c = wu(Some("2025-01-01"), None, W);
+        assert_eq!(
+            evaluate(&d, &c, &bl, PolicyOptions::default()),
+            Err(RejectReason::Blocklisted("BSOD on resume".into()))
+        );
+        let mut c = wu(Some("2025-01-01"), Some("2.5"), W);
+        c.provider = None;
+        assert_eq!(
+            evaluate(&d, &c, &bl, PolicyOptions::default()),
+            Err(RejectReason::Blocklisted("BSOD on resume".into()))
+        );
+        // Another provider is outside the entry.
+        c.provider = Some("Fabrikam".into());
+        assert!(evaluate(&d, &c, &bl, PolicyOptions::default()).is_ok());
     }
 
     #[test]
