@@ -410,6 +410,7 @@ Hash states (prototype contract): `#idle` `#scanning` `#results` `#detail` `#ins
     - `Roll back` turns amber in place into `Roll back n drivers?` / `Restore every driver?` for 5 s.
     - Every rollback is itself an entry, with an `Undo`.
 11. **Settings:** switches (36 × 20, knob 14, jade when on) for `Restore point`, `Driver packs` and `Auto-update app`.
+    - `Driver server` row (see §14, Driver server).
     - `Ignored` list with ×.
     - `Back up drivers` (✓ flash for 1.8 s) and `Restore backup` (opens the backup in History).
     - Version line: `Detent 1.4.2` plus `Update to 1.5.0` when an update is ready. Applying it shows the veil for 900 ms.
@@ -469,7 +470,7 @@ Driver names, versions, sources, dates and sizes are data.
 - **Groups / categories:** `Display`, `Network`, `Audio`, `System`, `Storage`, `USB`, `Bluetooth`, `Input`, `Printers`, `Sensors`.
 - **List:** `Install all`, `Install n`, `Add all`, `Add n`, `N MB`, `N.N GB`, `<1 MB`.
 - **Undo bead (touch):** `Undo`.
-- **Settings:** `Restore point`, `Driver packs`, `Ignored`, `Back up drivers`, `Restore backup`, `Auto-update app`, `Detent {version}`, `Update to {version}`.
+- **Settings:** `Restore point`, `Driver packs`, `Driver server`, `Pair`, `Pairing…`, `Unpair`, `Notify me about new drivers`, `Copy the pairing link, then press Pair.`, `Ignored`, `Back up drivers`, `Restore backup`, `Auto-update app`, `Detent {version}`, `Update to {version}`.
 - **History:** `Today`, `{d Mon}`, `Full backup`, `{n} drivers`, `Back to {date}`, `Roll back`, `Roll back n driver(s)?`, `Restore`, `Restore every driver?`, `Undo`, `after restart` (§14).
 
 Accessible-only strings (not visible):
@@ -510,6 +511,11 @@ Choices made while wiring the app to the real PC (2026-12-21). They extend the s
 - **Backups.** `Back up drivers` asks the helper for a full backup (protocol 4, `Backup`; no confirmation, it changes no driver) and `Restore backup` opens the newest in History, whose `Restore` asks the helper to put it back (`RestoreBackup`, confirmed in the helper's window). History lists the helper's backups from `%ProgramData%\Detent\backups`.
 - **Extension drivers** (`Class=Extension`) install beside a device's own driver, and are never shown as a change, or a downgrade, of the function driver's version. A new extension shows as new: no old version (the dotted circle in the list, the "missing" dots on the arc). An update of an installed extension from the same provider reads old → new like any driver, from that extension's version. A device can have one function-driver arc and one extension arc.
 - **Driver packs switch.** It reads on only when packs are on and there is a folder to search; the default settings (packs on, no folders) show it off with no folder rows.
+- **Driver server** (the person's own depot, `docs/DEPOT.md`). One row under the driver packs, shaped like a switch row (46 high, 14 px label):
+  - **Not paired:** `Driver server` and a `Pair` pill (12 px semibold, 24 high, `wash`, like `Approve`); the whole row presses it. Pair takes the `detent://pair?…` link Windows opened Detent with (Settings opens with it ready), else the link (or address and code) on the clipboard; with neither, one 12 px `mute` line says `Copy the pairing link, then press Pair.` GPUI has no text field, so there is no field to paste into. While pairing the pill reads `Pairing…` at half opacity. The helper's own window asks the person to allow the server; declined or failed, the reason shows on the same line and nothing changes.
+  - **Paired:** `Driver server`, the server's host (13 px `mute`, ellipsis) and an `Unpair` pill. Below it the switch `Notify me about new drivers` (a per-user scheduled task running `detent-app.exe --notify` at logon and every 4 hours; on after pairing when it can be set up).
+  - Pairing turns the Update Catalog, NVIDIA and driver packs off (the server covers them) and unpairing puts them back; Windows Update stays on. Scans include the server while paired; its updates read `Driver server` as their source.
+  - The notification: one toast, `{device}: {version} is ready` for one new driver, `{n} driver updates are ready` for several; clicking it opens Detent.
 - **Fidelity pass (2026-12-21).** Matching the app to the prototype frame by frame settled these (see `FIDELITY.md` for what GPUI cannot match):
   - "CSS `ease`" is the browser's `ease` keyword, cubic-bezier(.25, .1, .25, 1); the prototype's fades with no timing function use it (veil, front, panel, slot, tooltip, switch colour). `ease` in §10 is still cubic-bezier(.2, .7, .2, 1).
   - Labels hide at once when a panel opens (the plate covers them in the prototype).

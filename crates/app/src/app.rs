@@ -45,6 +45,9 @@ pub(crate) struct Options {
     pub reduced_motion: bool,
     /// Use this scheme instead of following the OS (screenshots).
     pub scheme: Option<Scheme>,
+    /// A `detent://pair` link Windows opened the app with: Settings opens
+    /// with it ready for Pair.
+    pub pair_link: Option<String>,
 }
 
 /// The panels the plate morphs into.
@@ -292,6 +295,12 @@ pub(crate) struct DetentApp {
     pub sw_flip: Option<(&'static str, f64)>,
     /// The helper's own pack-folder list (`None`: the fake trusts all).
     pub trusted_packs: Option<Vec<std::path::PathBuf>>,
+    /// A pairing link to use for Pair (from `--url`), else the clipboard.
+    pub pair_link: Option<String>,
+    /// Pairing, unpairing or switching notifications is under way.
+    pub server_busy: bool,
+    /// Why the last driver-server action did not happen.
+    pub server_note: Option<String>,
     pub app_update: AppUpdate,
     pub update_dot_at: f64,
     pub version: String,
@@ -470,6 +479,9 @@ impl DetentApp {
             backup_busy: false,
             sw_flip: None,
             trusted_packs,
+            pair_link: opts.pair_link.clone(),
+            server_busy: false,
+            server_note: None,
             app_update: AppUpdate::None,
             update_dot_at: -10.0,
             version: env!("CARGO_PKG_VERSION").to_owned(),
@@ -495,6 +507,10 @@ impl DetentApp {
                 app.say("Restart needed".into());
             }
             None => app.at(0.25, Timer::AutoScan),
+        }
+        if opts.pair_link.is_some() && opts.state.is_none() {
+            // A pairing link: Settings, with it ready for Pair.
+            app.open_panel(Some(Panel::Settings), None);
         }
         if real && opts.state.is_none() {
             // Out of the first scan's way.

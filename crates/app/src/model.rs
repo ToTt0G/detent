@@ -103,6 +103,7 @@ impl Driver {
                 detent_core::device::SourceKind::Pack => "Driver pack",
                 detent_core::device::SourceKind::Catalog => "Update Catalog",
                 detent_core::device::SourceKind::Nvidia => "NVIDIA",
+                detent_core::device::SourceKind::Depot => "Driver server",
             },
             st: St::Pend,
             dl: 0.0,

@@ -19,6 +19,14 @@
 //! - `--theme=light|dark`: use that scheme instead of following the OS.
 //! - `--size WxH`: initial window size in logical px (screenshots).
 //! - `--help`: these flags.
+//!
+//! Started by Windows:
+//! - `--notify`: the scheduled task's run: asks the paired driver server
+//!   for new drivers, shows one notification and exits, with no window
+//!   (`detent_sources::depot::notify`).
+//! - `--url <link>`: a `detent://` link (the notification's click, or a
+//!   pairing link from the driver server). A pairing link opens Settings
+//!   with it ready for Pair.
 
 // GUI subsystem on Windows so no console window flashes up in release builds.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
@@ -63,6 +71,8 @@ struct Args {
     backend: Option<BackendKind>,
     opts: Options,
     size: (f32, f32),
+    /// `--notify`: check the driver server and exit.
+    notify: bool,
 }
 
 const USAGE: &str = "\
@@ -78,6 +88,8 @@ detent-app [options]: Detent's desktop app (this PC by default on Windows)
   --reduced-motion             behave as if Windows asked for less motion
   --theme=light|dark           instead of following Windows
   --size WxH                   initial window size in logical px
+  --notify                     check the driver server, notify, exit
+  --url <detent://…>           open a link (pairing opens Settings)
   -h, --help                   this text";
 
 fn parse_args() -> Result<Args, String> {
@@ -87,8 +99,10 @@ fn parse_args() -> Result<Args, String> {
             state: None,
             reduced_motion: false,
             scheme: None,
+            pair_link: None,
         },
         size: (960.0, 640.0),
+        notify: false,
     };
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
@@ -116,6 +130,17 @@ fn parse_args() -> Result<Args, String> {
             };
             out.opts.state =
                 Some(DevState::parse(&v).ok_or_else(|| format!("unknown state: {v}"))?);
+        } else if a == detent_sources::depot::desktop::NOTIFY_ARG {
+            out.notify = true;
+        } else if a == "--url" || a.starts_with("--url=") {
+            let v = match a.strip_prefix("--url=") {
+                Some(v) => v.to_owned(),
+                None => it.next().ok_or("--url needs a link")?,
+            };
+            // Only pairing links carry anything; `detent://open` just opens.
+            out.opts.pair_link = detent_sources::depot::PairLink::parse(&v)
+                .is_ok()
+                .then_some(v);
         } else if a == "--reduced-motion" {
             out.opts.reduced_motion = true;
         } else if let Some(v) = a.strip_prefix("--theme=") {
@@ -172,6 +197,48 @@ impl Render for DetentApp {
     }
 }
 
+/// `--notify`: the scheduled task's run. No window; 0 when it checked (or
+/// nothing is paired), 1 on failure.
+fn notify() -> i32 {
+    use detent_core::source::Inventory as _;
+    use detent_sources::depot::{desktop, notify};
+    let (settings, problem) = detent_sources::Settings::load_default();
+    if let Some(p) = problem {
+        eprintln!("detent-app: settings: {p}");
+        return 1;
+    }
+    if !settings.depot.as_ref().is_some_and(|d| d.notify) {
+        return 0;
+    }
+    let Some(state) = notify::state_path() else {
+        return 1;
+    };
+    let devices = match futures::executor::block_on(detent_wu::DeviceInventory.devices()) {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("detent-app: devices: {}", e.message);
+            return 1;
+        }
+    };
+    let target = detent_sources::target::this_pc();
+    let facts = detent_wu::system::system_facts_blocking();
+    let _ = desktop::register_app_id();
+    match notify::run(
+        &settings,
+        &devices,
+        &target,
+        &facts,
+        &state,
+        &desktop::show_toast,
+    ) {
+        Ok(_) => 0,
+        Err(e) => {
+            eprintln!("detent-app: notify: {e}");
+            1
+        }
+    }
+}
+
 fn main() {
     // Velopack's install/update/uninstall hooks exit here; sets the
     // AppUserModelID the Start-menu shortcut uses (taskbar grouping).
@@ -183,6 +250,22 @@ fn main() {
             std::process::exit(2);
         }
     };
+    if args.notify {
+        std::process::exit(notify());
+    }
+    if cfg!(windows)
+        && args.backend.is_none_or(|b| b == BackendKind::Real)
+        && args.opts.state.is_none()
+    {
+        // Per user: `detent://` links open this exe; the notification's
+        // sender has a name even for a copy outside the installer.
+        if let Ok(exe) = std::env::current_exe()
+            && let Err(e) = detent_sources::depot::desktop::register_url_scheme(&exe)
+        {
+            eprintln!("detent-app: detent:// links: {e}");
+        }
+        let _ = detent_sources::depot::desktop::register_app_id();
+    }
     application().run(move |cx: &mut App| {
         if let Err(e) = fonts::register(cx) {
             eprintln!("detent-app: fonts: {e}");

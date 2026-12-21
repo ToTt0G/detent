@@ -11,7 +11,8 @@
 //!   starts it with the session's one UAC prompt and shows its own
 //!   confirmation window); History from the journal the helper writes;
 //!   settings persisted in `%LOCALAPPDATA%\Detent\settings.json`; app
-//!   updates from `detent-update`.
+//!   updates from `detent-update`; the driver server (pairing through
+//!   `detent_sources::depot::pairing`, notifications as a scheduled task).
 //! - **Fake** (`--fake[=…]`, and always off Windows): `detent_core::fake`,
 //!   run in-process through `LocalRunner`. Nothing on the PC changes and
 //!   no settings are written.
@@ -40,10 +41,13 @@ use detent_core::{
     },
 };
 use detent_ipc::{
-    ClientKind, RollbackResult,
+    ClientKind, DepotLogin, RollbackResult,
     client::{ClientError, Connector, HelperClient},
 };
-use detent_sources::Settings;
+use detent_sources::{
+    DepotSettings, Settings,
+    depot::{PairLink, desktop, pairing},
+};
 use futures::{FutureExt, future::BoxFuture};
 
 /// Which fake data set (`--fake=prototype|30|300`).
@@ -383,7 +387,7 @@ impl Backend {
                 })
                 .cloned()
                 .collect(),
-            Imp::Real(r) => detent_sources::build(&s.sources, &r.target),
+            Imp::Real(r) => detent_sources::build(s, &r.target),
         }
     }
 
@@ -717,6 +721,94 @@ impl Backend {
         .boxed()
     }
 
+    /// Pairs with `link`'s driver server: the server, then the helper (its
+    /// own window asks the person to allow it), then the settings file;
+    /// then notifications, when the scheduled task can be set up. Resolves
+    /// with the settings as saved. The fake pairs `settings` in memory.
+    pub(crate) fn pair_depot(
+        &self,
+        link: PairLink,
+        settings: Settings,
+    ) -> BoxFuture<'static, Result<Settings, String>> {
+        let Imp::Real(r) = &self.imp else {
+            let mut s = settings;
+            s.pair_depot(DepotSettings {
+                url: link.endpoint.base(),
+                token: "fake".into(),
+                device_id: "fake-pc".into(),
+                name: "Home server".into(),
+                notify: true,
+                sources_before: None,
+            });
+            return futures::future::ready(Ok(s)).boxed();
+        };
+        let helper = r.helper.clone();
+        on_thread("detent-pair", move || {
+            let path = settings_path()?;
+            let set = depot_setter(&helper);
+            let name = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Windows PC".into());
+            pairing::pair(&link, &name, &path, &set).map_err(|e| e.to_string())?;
+            if notify_task(true).is_ok() {
+                let _ = pairing::set_notify(&path, true);
+            }
+            Ok(Settings::load(&path).0)
+        })
+        .map(|r| r.unwrap_or_else(|| Err("Pairing stopped.".into())))
+        .boxed()
+    }
+
+    /// Unpairs: the token is revoked, the helper forgets the server, the
+    /// source switches come back, the notification task goes. Resolves with
+    /// the settings as saved.
+    pub(crate) fn unpair_depot(
+        &self,
+        settings: Settings,
+    ) -> BoxFuture<'static, Result<Settings, String>> {
+        let Imp::Real(r) = &self.imp else {
+            let mut s = settings;
+            s.unpair_depot();
+            return futures::future::ready(Ok(s)).boxed();
+        };
+        let helper = r.helper.clone();
+        on_thread("detent-unpair", move || {
+            let path = settings_path()?;
+            let set = depot_setter(&helper);
+            let u = pairing::unpair(&path, &set)?;
+            for n in &u.notes {
+                eprintln!("detent-app: unpair: {n}");
+            }
+            if let Err(e) = notify_task(false) {
+                eprintln!("detent-app: unpair: {e}");
+            }
+            Ok(Settings::load(&path).0)
+        })
+        .map(|r| r.unwrap_or_else(|| Err("Unpairing stopped.".into())))
+        .boxed()
+    }
+
+    /// Turns new-driver notifications on (the scheduled task) or off.
+    pub(crate) fn set_depot_notify(
+        &self,
+        on: bool,
+        settings: Settings,
+    ) -> BoxFuture<'static, Result<Settings, String>> {
+        if !self.is_real() {
+            let mut s = settings;
+            if let Some(d) = s.depot.as_mut() {
+                d.notify = on;
+            }
+            return futures::future::ready(Ok(s)).boxed();
+        }
+        on_thread("detent-notify-task", move || {
+            let path = settings_path()?;
+            notify_task(on)?;
+            pairing::set_notify(&path, on)?;
+            Ok(Settings::load(&path).0)
+        })
+        .map(|r| r.unwrap_or_else(|| Err("Stopped.".into())))
+        .boxed()
+    }
+
     /// Restarts the PC (only ever after the person clicked Restart). The
     /// fake only waits.
     pub(crate) fn restart(&self) -> BoxFuture<'static, Result<(), Failure>> {
@@ -812,6 +904,36 @@ impl Backend {
         })
         .map(|r| r.unwrap_or_else(|| Err(unsupported())))
         .boxed()
+    }
+}
+
+fn settings_path() -> Result<PathBuf, String> {
+    detent_sources::settings::default_path().ok_or_else(|| "Detent has no settings folder.".into())
+}
+
+/// Sets or clears the helper's driver server (waiting out a busy helper).
+fn depot_setter(helper: &HelperClient) -> impl Fn(Option<(&str, &str)>) -> Result<(), String> {
+    let helper = helper.clone();
+    move |l| {
+        let login = l.map(|(url, token)| DepotLogin {
+            url: url.to_owned(),
+            token: token.to_owned(),
+        });
+        patient(|| helper.set_depot(login.clone()))
+            .map(drop)
+            .map_err(|e| e.to_string())
+    }
+}
+
+/// Installs or removes the per-user task that runs `detent-app.exe
+/// --notify` at logon and every 4 hours.
+fn notify_task(on: bool) -> Result<(), String> {
+    if on {
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let _ = desktop::register_app_id();
+        desktop::install_task(&exe)
+    } else {
+        desktop::remove_task()
     }
 }
 
@@ -940,4 +1062,32 @@ fn past_journal(now: u64) -> Journal {
         boot_time: None,
     });
     j
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    /// The notification's sender is the Start-menu shortcut's id, which
+    /// Velopack sets from `detent-update`'s.
+    #[test]
+    fn notifications_use_the_shortcuts_app_id() {
+        assert_eq!(desktop::APP_USER_MODEL_ID, detent_update::APP_USER_MODEL_ID);
+    }
+
+    #[test]
+    fn the_fake_pairs_and_unpairs_in_memory() {
+        let b = Backend::new(BackendKind::Fake(FakeSet::Prototype));
+        let link = PairLink::parse("detent://pair?url=https://server&code=AB-12").unwrap();
+        let s = futures::executor::block_on(b.pair_depot(link, Settings::default())).unwrap();
+        let d = s.depot.clone().unwrap();
+        assert_eq!(d.url, "https://server:443");
+        assert!(d.notify);
+        assert!(!s.sources.catalog);
+        let s = futures::executor::block_on(b.set_depot_notify(false, s)).unwrap();
+        assert!(!s.depot.as_ref().unwrap().notify);
+        let s = futures::executor::block_on(b.unpair_depot(s)).unwrap();
+        assert!(s.depot.is_none() && s.sources.catalog);
+    }
 }
