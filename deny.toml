@@ -8,7 +8,13 @@ all-features = true
 [advisories]
 version = 2
 yanked = "deny"
-ignore = []
+ignore = [
+    # ringbuf < 0.5.2: Consumer::skip/clear double-drop when an element's Drop
+    # panics. Only librqbit-utp (the depot's torrent client) uses it, with
+    # `u8` elements, whose Drop does nothing and cannot panic. Remove once
+    # librqbit-utp moves to ringbuf 0.5.2+.
+    { id = "RUSTSEC-2026-0293", reason = "only u8 elements (librqbit-utp); Drop cannot panic" },
+]
 
 [licenses]
 version = 2
