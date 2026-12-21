@@ -20,10 +20,11 @@ use crate::{
 pub mod amd;
 pub mod catalog;
 pub mod dell;
+pub mod hp;
 pub mod intel;
 pub mod nvidia;
 pub mod sdio;
-// hp, lenovo: not yet
+// lenovo: not yet
 // What the Dell, HP and Lenovo upstreams share.
 pub(crate) mod oem;
 
@@ -158,6 +159,7 @@ pub fn upstreams(cfg: &Config) -> Vec<Upstream> {
         DAILY,
     ));
     out.push(Upstream::new(cfg, dell::DellUpstream::new(), DAILY));
-    // hp, lenovo: not yet.
+    out.push(Upstream::new(cfg, hp::HpUpstream::new(), DAILY));
+    // lenovo: not yet.
     out
 }
