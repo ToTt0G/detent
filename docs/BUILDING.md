@@ -15,9 +15,13 @@ On the Windows PC:
 
 ```powershell
 scp t3dev@basement-server:/srv/t3/repos/detent/dist/windows/* .
-.\detent.exe updates
-.\detent-app.exe
+.\detent.exe updates          # this PC: every source in the settings file
+.\detent-app.exe              # this PC (add --fake for made-up data)
 ```
+
+Both read and the app writes `%LOCALAPPDATA%\Detent\settings.json` (sources,
+driver pack folders, ignored devices). `DETENT_SETTINGS=<file>` points both at
+another file, e.g. a throwaway one for tests.
 
 ## One-time setup (Linux)
 
@@ -105,13 +109,22 @@ cargo xtask icons                        # checks assets/icon/detent.ico
 # A single crate for Windows
 XWIN_ACCEPT_LICENSE=1 cargo xwin check --target x86_64-pc-windows-msvc -p detent-wu
 
-# Fake data from the CLI (Linux or Windows)
-cargo run -p detent-cli -- updates
-cargo run -p detent-cli -- updates --fake-set 300 --json
+# Fake data from the CLI (Linux or Windows; off Windows --fake is required)
+cargo run -p detent-cli -- updates --fake
+cargo run -p detent-cli -- updates --fake=300 --json
+
+# The app with fake data (Linux needs X11; Xvfb works for screenshots)
+cargo run -p detent-app -- --fake
+cargo run -p detent-app -- --state results --theme=light --size 960x640
 ```
 
 `detent-app` is excluded from Linux clippy/test because GPUI on Linux needs
 X11/Wayland development libraries; it is checked by the Windows build.
+
+The app and the CLI default to **this PC** on Windows (real devices, every
+driver source, the elevated helper for installs) and to fakes elsewhere.
+`--fake[=prototype|30|300|N]` picks fake data on Windows too; nothing on the
+PC changes then. App `--state` stills use fakes unless `--real` is given.
 
 ## Notes on the binaries
 

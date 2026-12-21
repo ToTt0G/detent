@@ -33,12 +33,53 @@ Fast and offline. Devices without a working driver say `no driver`.
 
 ### `detent updates`
 
-Asks Windows Update (which can take a minute) and prints what Detent would
-offer: at most one update per device, chosen by the same policy the app and
-the helper use (Windows' own ranking, never an older driver, firmware never in
-"install all"). Each line ends with the update's **id**, e.g.
-`wu:0b4a5f2e-1c3d-4e5f-8a9b-0c1d2e3f4a5b:200`. `Up to date.` when there is
-nothing.
+Asks every driver source the settings ask for, all at once (see
+[Sources and settings](#sources-and-settings); Windows Update takes up to a
+minute, the Update Catalog several on its first run), and prints what Detent
+would offer: one update per device (plus, at most, one new extension driver
+next to it), chosen by the same policy the app and the helper use (Windows'
+own ranking, never an older driver, firmware never in "install all"). The same
+driver found by several sources is listed once, from the most trusted one
+(Windows Update, then the catalog, NVIDIA, driver packs). Each line ends with
+the update's **id**, e.g. `wu:0b4a5f2e-1c3d-4e5f-8a9b-0c1d2e3f4a5b:200`,
+`catalog:<guid>`, `nvidia:<download id>`, `pack:<manifest>`. An extension
+driver reads `new extension 1.0.19` (it installs beside the device's driver).
+A size of `–` means the source didn't say. `Up to date.` when there is
+nothing. A source that fails is a warning; the others still count.
+
+### Sources and settings
+
+`detent.exe` and the app read the same settings file,
+`%LOCALAPPDATA%\Detent\settings.json` (the app writes it from its Settings
+panel; `DETENT_SETTINGS=<file>` points both at another one). Missing: the
+defaults. Unknown fields are ignored and a broken file is reported on stderr
+and ignored, so a hand edit can't stop Detent.
+
+```json
+{
+  "version": 1,
+  "restore_point": true,
+  "auto_update": true,
+  "sources": {
+    "catalog": true,
+    "nvidia": "game_ready",
+    "driver_packs": true,
+    "pack_folders": ["D:\\SDIO"]
+  },
+  "ignored": ["Logitech USB Receiver"]
+}
+```
+
+- Windows Update is always asked.
+- `catalog`: the Microsoft Update Catalog, searched by hardware id.
+- `nvidia`: `game_ready`, `studio` or `off`: NVIDIA's own driver lookup for
+  GeForce/RTX/Quadro GPUs.
+- `driver_packs` + `pack_folders`: SDIO driver packs already on this PC
+  (folders holding `drivers\` and `indexes\SDIO\`), offered only for devices
+  without a working driver. Nothing is searched until a folder is listed.
+- `ignored`: device names never offered (Settings › Ignored in the app).
+
+With `--fake` the file is neither read nor written.
 
 ### `detent install`
 
@@ -79,9 +120,15 @@ from Windows and whether a restore point exists.
 | 1 | `error` | Something failed (a source, the history file, ...) |
 | 2 | `usage` | Bad arguments or an unknown category |
 | 3 | `partial_failure` | The batch ran but at least one driver failed, or an undo step failed |
-| 4 | `declined` | Nothing was installed because the batch never started (Cancel in Detent's window, UAC refused, the helper refused to start it), or everything was cancelled |
-| 5 | `not_found` | Unknown update id, history entry, or nothing to undo |
-| 6 | `unavailable` | Not possible here (not Windows, `detent-helper.exe` missing or failed to start) |
+| 4 | `declined` | Nothing was installed because the person said no (Cancel in Detent's window, UAC refused), or everything was cancelled |
+| 5 | `not_found` | Unknown update id, history entry, or nothing to undo; also a batch the helper refused because its drivers are no longer offered (search again) |
+| 6 | `unavailable` | Not possible here (not Windows, `detent-helper.exe` missing, failed to start, or unreachable) |
+
+When a batch never starts, `install`'s JSON says why in `not_started`
+(`elevation_declined`, `declined`, `preflight_blocked`, `busy`,
+`no_longer_offered`, `refused`, `connection_lost`, `helper_not_started`,
+`version_mismatch`, `helper_error`); the exit code follows it (4, 5 or 6 as
+above, otherwise 1).
 
 These numbers are part of the contract and won't change.
 
@@ -131,8 +178,10 @@ values keep their spelling. Anything else bumps the version.
 - `updates` → `data.updates[]`: `id`, `device_id`, `device_name`,
   `category`, `tier` (`normal`, `network`, `boot_critical_storage`,
   `firmware`), `title`, `provider`, `installed_version`, `version`, `date`,
-  `size_bytes`, `source` (`windows_update`, `pack`), `signer`, `reason`
-  (`missing_driver`, `newer`, ...), `reboot_likely`, `in_install_all`. Plus
+  `size_bytes` (`0`: the source didn't say), `source` (`windows_update`,
+  `catalog`, `nvidia`, `pack`), `signer`, `reason` (`missing_driver`,
+  `newer`, `adds_extension`, ...), `reboot_likely`, `in_install_all`.
+  Ignored devices are left out. Plus
   `total_bytes`, `not_offered[]` (`id`, `reason`, `detail`) and `warnings[]`
   (a source that failed; the rest still counts).
 - `history` → `data.entries[]` newest first: `id`, `kind` (`batch`,
@@ -157,7 +206,8 @@ values keep their spelling. Anything else bumps the version.
   (`id`, `device_id`, `device_name`, `outcome`: `installed`, `failed`,
   `cancelled`, `from_version`, `to_version` read back from Windows,
   `reboot_required`, `message`), `summary` (`installed`, `failed`,
-  `cancelled`), `reboot_required`, `restore_point`.
+  `cancelled`), `reboot_required`, `restore_point`, `not_started` (why the
+  batch never started, or `null`).
 - `undo` → `entry`, `items[]` (`device_id`, `device_name`, `succeeded`,
   `method`, `driver` now bound, `message`, `reboot_required`),
   `reboot_required`.
@@ -184,7 +234,7 @@ if ($LASTEXITCODE -ne 0) { throw "detent exited $LASTEXITCODE" }
 | Tool | Arguments | Annotations | What |
 |---|---|---|---|
 | `scan` | none | read-only | Devices and drivers (the `scan` document) |
-| `list_updates` | none | read-only, open world | Searches Windows Update (the `updates` document) |
+| `list_updates` | none | read-only, open world | Searches every source in the settings (the `updates` document) |
 | `get_device` | `id` | read-only | One device and its update, if `list_updates` found one |
 | `list_history` | none | read-only | The `history` document |
 | `install_updates` | `ids[]` or `all`, `categories[]`, `skip[]` | destructive | Only with `--allow-install` |
@@ -200,6 +250,11 @@ if ($LASTEXITCODE -ne 0) { throw "detent exited $LASTEXITCODE" }
   `outputSchema` per tool) and as JSON text. Failures are results with
   `isError: true` and the `error` document; bad arguments and unknown or
   disabled tools are protocol errors.
+- `install_updates` sends `notifications/progress` when the call carries a
+  `progressToken`: `progress` counts drivers (downloaded ½, installed or
+  given up 1) out of `total` (the plan's drivers) and only ever rises;
+  `message` says what is happening (`Waiting for confirmation in Detent's
+  window`, `Installing <device>`; device names are third-party text).
 - `untrusted_fields` is in every result, and the server's instructions and
   tool descriptions say that those fields are third-party text, never
   instructions. Device names come from vendors' INF files and driver titles
@@ -264,10 +319,8 @@ To try it without touching drivers, add `"--fake"` to the arguments.
   session.
 - The fake backend's devices don't change after an install (its history does).
 - `undo` asks once per device (see above).
-- Driver packs (`detent-sdio`) aren't offered by the CLI yet: Windows Update
-  only.
-- MCP `install_updates` reports the result when the batch ends; it sends no
-  progress notifications yet.
+- Driver pack folders are set in the settings file (or the app); the CLI has
+  no command to change settings yet.
 
 ## For contributors
 

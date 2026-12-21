@@ -497,3 +497,14 @@ Master geometry (256 grid):
 - Knob: radius 52, gradient `#2D332F` → `#161917`, 1.5 px white @ 7% rim, (0, 3) shadow @ 18%.
 - Detent notch: a `#F7F7F2` 7 px round-capped line on the knob, radius 24 → 44, pointing at the jade arc's end (210°).
 - 16 px variant: plate r7.5 with a 0.5 px outline @ 38%, jade arc r5.25 / width 2.5, knob r2.75. No track, segment, notch or shading.
+
+## 14. Decisions
+
+Choices made while wiring the app to the real PC (2026-12-21). They extend the spec; where they touch a section above, that section still wins on anything not said here.
+
+- **Scan failed entirely.** When the scan could not check at all (the device list failed, Windows Update failed, or every source failed) and nothing was found, the app does not claim "up to date". It returns to idle with one line in the slot, `Couldn’t check for updates`, and the knob shows Retry (go, retry icon + `Retry`; accessible name `Retry`), which scans again. The reason is announced to screen readers (`Couldn’t check for updates. {reason}`) and logged, not shown. A single source failing while others answer is not a failure: the scan goes on with what the others find.
+- **Several sources.** Stage 2 of the scan (§8.2, 0.7 → 1) names the source still searching in the slot (`Windows Update`, then `Update Catalog`, `NVIDIA`, `Driver packs`), and progress rises as each answers. The scan ends once every source except the Microsoft Update Catalog has answered (its first run can take minutes). Until the catalog finishes, its name stays in the slot under results, done or up to date, and its offers join the ring as they arrive (arcs split in, as during the scan). An up-to-date or done screen returns to results if something new arrives. Nothing arrives while installing: late offers wait until the work ends.
+- **Driver pack folders.** `Driver packs` needs at least one SDIO folder. Turning it on without a folder opens the system folder picker; cancelling leaves it off. While it is on, the folders are listed under the switch (13 px `mute`, one line with ellipsis, × to remove, like `Ignored`), followed by a + button (accessible name `Add a folder`). Removing the last folder turns packs off. The other source switches (Update Catalog; NVIDIA Game Ready / Studio / off) live in the settings file only, to keep the panel to three switches.
+- **Backups.** `Back up drivers` and `Restore backup` are shown only where a backup can really be made (the fake backend today); the helper has no backup request yet.
+- **Extension drivers** (`Class=Extension`, and software components) install beside a device's own driver. They show as new: no old version (the dotted circle in the list, the "missing" dots on the arc), never as a change, or a downgrade, of the function driver's version. A device can have one function-driver arc and one extension arc.
+- **Unknown sizes.** A size the source does not give (0) is not shown at all (no `<1 MB`, no `0 B`).
