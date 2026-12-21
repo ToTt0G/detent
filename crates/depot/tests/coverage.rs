@@ -35,7 +35,7 @@ use std::{
 
 use detent_core::{
     device::{Device, UntrustedText},
-    ids::{DeviceInstanceId, HardwareId},
+    ids::{ClassGuid, DeviceInstanceId, HardwareId},
     version::DriverDate,
 };
 use detent_depot::{
@@ -205,15 +205,21 @@ fn generic(id: &str) -> bool {
     }
 }
 
+/// The Display class: a GPU without its vendor's driver runs on Windows'
+/// Microsoft Basic Display Adapter, and NVIDIA's lookup reads only
+/// Display-class devices.
+const DISPLAY_CLASS: &str = "{4d36e968-e325-11ce-bfc1-08002be10318}";
+
 fn device(n: usize, spec: &Spec) -> Device {
     let (hw, compat) = expand(&spec.id, spec.class.as_deref(), &spec.also);
     let ids = |v: Vec<String>| v.into_iter().map(|h| HardwareId::new(h).unwrap()).collect();
+    let gpu = spec.category.starts_with("gpu-");
     Device {
         instance_id: DeviceInstanceId::new(format!("COVERAGE\\{n:04}")).unwrap(),
         hardware_ids: ids(hw),
         compatible_ids: ids(compat),
-        class_guid: None,
-        class_name: None,
+        class_guid: gpu.then(|| ClassGuid::new(DISPLAY_CLASS).unwrap()),
+        class_name: gpu.then(|| "Display".to_owned()),
         name: UntrustedText::new(&spec.name),
         manufacturer: Some(UntrustedText::new(&spec.vendor)),
         installed: None,
