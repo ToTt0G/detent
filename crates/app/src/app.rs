@@ -546,13 +546,13 @@ impl DetentApp {
         }));
     }
 
-    /// Follows keyboard focus (GPUI has no focus events on plain elements):
-    /// what is focused, and whether it got there by keyboard.
     /// Focus came from the keyboard (focus rings and keyboard-only reveals).
     pub(crate) fn keyboard(&self, window: &Window) -> bool {
         self.key_seen && window.last_input_was_keyboard()
     }
 
+    /// Follows keyboard focus (GPUI has no focus events on plain elements):
+    /// what is focused, and whether it got there by keyboard.
     fn sync_focus(&mut self, window: &Window) {
         let kb = self.keyboard(window);
         // Keyboard-visible focus: a key pressed while the knob already holds
