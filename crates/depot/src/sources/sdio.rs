@@ -733,9 +733,9 @@ mod tests {
     }
 
     fn upstream(http: &Arc<FakeHttp>) -> SdioUpstream {
-        let up = SdioUpstream::new(&TorrentConfig {
-            upload_limit_kib: 0,
-            ..TorrentConfig::default()
+        let up = SdioUpstream::with_swarm(SwarmConfig {
+            upload_bps: 0,
+            ..SwarmConfig::default()
         });
         let dyn_http: Arc<dyn Http> = http.clone();
         up.http.set(dyn_http).ok().unwrap();

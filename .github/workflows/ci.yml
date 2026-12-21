@@ -61,6 +61,11 @@ jobs:
         run: cargo clippy -p detent-app --locked -- -D warnings
       - if: ${{ !cancelled() }}
         run: cargo test --workspace --exclude detent-app --exclude detent-depot --locked --no-fail-fast
+      # The depot's PC half (its upstreams, which Detent runs without a
+      # depot); the server is tested on Linux only.
+      - name: Tests (depot upstreams, the PC half)
+        if: ${{ !cancelled() }}
+        run: cargo test -p detent-depot --no-default-features --features upstreams --locked --no-fail-fast
       - if: ${{ !cancelled() }}
         run: cargo build --release --locked -p detent-app -p detent-cli -p detent-helper
       - if: ${{ success() }}

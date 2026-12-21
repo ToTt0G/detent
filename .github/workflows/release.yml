@@ -87,6 +87,7 @@ jobs:
         run: |
           cargo clippy --workspace --all-targets --locked -- -D warnings
           cargo test --workspace --exclude detent-app --exclude detent-depot --locked
+          cargo test -p detent-depot --no-default-features --features upstreams --locked
       - name: Build (fxc.exe from the runner's Windows SDK)
         run: cargo build --release --locked -p detent-app -p detent-cli -p detent-helper
       - name: Stage binaries
