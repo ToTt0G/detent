@@ -192,6 +192,7 @@ fn seed_journal(s: &FakeScenario) -> Journal {
             outcome: ItemOutcome::Installed {
                 reboot_required: false,
             },
+            extension: Some(false),
         }],
         reboot_pending: false,
         boot_time: None,
@@ -393,6 +394,7 @@ fn batch_record(
                     .find(|(id, _)| id == &it.id)
                     .and_then(|(_, o)| o.bound_after.clone()),
                 outcome,
+                extension: Some(offer.candidate.is_extension()),
             })
         })
         .collect();

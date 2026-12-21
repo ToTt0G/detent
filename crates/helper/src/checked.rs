@@ -173,6 +173,7 @@ impl CheckedInstaller {
             before,
             after,
             outcome,
+            extension: Some(extension),
         };
         self.journal("an install", |b| {
             b.items.push(item);

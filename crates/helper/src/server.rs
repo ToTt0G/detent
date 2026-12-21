@@ -51,7 +51,7 @@ use std::{
 
 use detent_core::{
     batch::{self, Selection, SkipSet},
-    device::{Device, InstalledDriver},
+    device::{Device, InstalledDriver, UntrustedText},
     ids::{CandidateId, DeviceInstanceId, EntryId},
     journal::{
         BatchRecord, EntryKind, ItemOutcome, Journal, RestorePointStatus, RollbackMethod,
@@ -777,6 +777,17 @@ impl Helper {
             })
         });
         let Some(target) = target else {
+            // Installed on a device that had no driver: say so plainly.
+            if let Some(name) = self.svc.journal.read(|j| {
+                j.entries.iter().rev().find_map(|e| {
+                    cannot_undo(j, e.id)
+                        .into_iter()
+                        .find(|(d, _)| d == device)
+                        .map(|(_, n)| n)
+                })
+            }) {
+                return Err(err(ErrorCode::Policy, no_previous_text(name.as_str())));
+            }
             return Err(err(
                 ErrorCode::NotFound,
                 "Detent has no record of changing this device's driver, so it won't roll it back.",
@@ -817,7 +828,10 @@ impl Helper {
         client: ClientKind,
     ) -> Result<Response, IpcError> {
         let _guard = self.svc.batch_lock.try_acquire().ok_or_else(busy)?;
-        let mut targets = self.svc.journal.read(|j| j.undo_targets(entry));
+        let (mut targets, mut cant) = self
+            .svc
+            .journal
+            .read(|j| (j.undo_targets(entry), cannot_undo(j, entry)));
         // One undo per device (a batch may have changed a device's driver
         // and added an extension; the newest change is undone).
         let mut seen = Vec::new();
@@ -826,7 +840,12 @@ impl Helper {
             seen.push(t.device.clone());
             new
         });
-        if targets.is_empty() {
+        cant.retain(|(d, _)| {
+            let new = !seen.contains(d);
+            seen.push(d.clone());
+            new
+        });
+        if targets.is_empty() && cant.is_empty() {
             return Err(err(
                 ErrorCode::NotFound,
                 format!("Detent's history has nothing left to undo in entry {entry}."),
@@ -841,12 +860,16 @@ impl Helper {
         // not shown in the window as if it could be undone).
         let (steps, no_previous): (Vec<_>, Vec<_>) =
             planned.into_iter().partition(UndoStep::has_previous);
-        let not_undone = no_previous.into_iter().map(|step| DeviceRollback {
-            result: RollbackResult::Failed {
-                message: no_previous_text(step.target.device_name.as_str()),
-            },
-            device_instance_id: step.target.device,
-        });
+        let not_undone = no_previous
+            .into_iter()
+            .map(|step| (step.target.device, step.target.device_name))
+            .chain(cant)
+            .map(|(device, name)| DeviceRollback {
+                result: RollbackResult::Failed {
+                    message: no_previous_text(name.as_str()),
+                },
+                device_instance_id: device,
+            });
         if steps.is_empty() {
             let names: Vec<_> = not_undone
                 .filter_map(|d| match d.result {
@@ -1076,6 +1099,26 @@ struct UndoStep {
     undo: Undo,
 }
 
+/// Devices in batch `entry` that got a function driver while they had none
+/// (`BatchItem::can_undo` is false) and were not changed again since:
+/// Detent can't undo those, but says why when asked.
+fn cannot_undo(j: &Journal, entry: EntryId) -> Vec<(DeviceInstanceId, UntrustedText)> {
+    let Some(EntryKind::Batch(b)) = j.get(entry).map(|e| &e.kind) else {
+        return Vec::new();
+    };
+    let mut out: Vec<(DeviceInstanceId, UntrustedText)> = Vec::new();
+    for i in b.items.iter().rev() {
+        if matches!(i.outcome, ItemOutcome::Installed { .. })
+            && !i.can_undo()
+            && !j.is_undone(entry, &i.device)
+            && !out.iter().any(|(d, _)| d == &i.device)
+        {
+            out.push((i.device.clone(), i.device_name.clone()));
+        }
+    }
+    out
+}
+
 /// Why a device that had no driver before cannot be undone by Detent.
 fn no_previous_text(device: &str) -> String {
     format!(
@@ -1272,6 +1315,7 @@ mod undo_tests {
                 outcome: ItemOutcome::Installed {
                     reboot_required: false,
                 },
+                extension: None,
             }],
             reboot_pending: false,
             boot_time: None,

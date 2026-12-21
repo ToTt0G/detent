@@ -323,6 +323,7 @@ impl Helper {
                         message: f.message.clone(),
                     },
                 },
+                extension: Some(step.entry.extension),
             };
             if let Err(e) = self.svc.journal.update(|j| {
                 if let Some(b) = j.batch_mut(journal_entry) {

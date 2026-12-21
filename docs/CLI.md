@@ -192,8 +192,11 @@ values keep their spelling. Anything else bumps the version.
   `rollback`), `at`, `finished_at` (RFC 3339 UTC), `restore_point`
   (`status`: `created`, `skipped`, `failed`, `not_requested`), `undoes`,
   `method`, `items[]` (`device_id`, `device_name`, `update_id`, `before`,
-  `after`, `outcome`, `message`, `reboot_required`), `reboot_pending`,
-  `undoable`. Plus `last_undoable` and `pending_reboot`.
+  `after`, `outcome`, `message`, `reboot_required`), `reboot_pending`
+  (a restart is still needed: Windows has not restarted since the batch),
+  `undoable`. Plus `last_undoable` (newest entry with something Detent can
+  undo; a driver installed on a device that had none can't be) and
+  `pending_reboot`.
 - `install_event` (one per line) → `data.event` is one of
   - `plan`: `items[]` in install order, `excluded[]` (`skipped`,
     `firmware_needs_explicit_choice`, `not_selected`), `total_bytes`,

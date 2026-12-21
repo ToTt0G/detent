@@ -71,6 +71,22 @@ pub struct BatchItem {
     /// Bound driver after (read back). `None` = not installed / not read yet.
     pub after: Option<InstalledDriver>,
     pub outcome: ItemOutcome,
+    /// What the install changed: `Some(true)` an extension driver (then
+    /// `before`/`after` are that extension), `Some(false)` the device's
+    /// function driver. `None` in journals written before it was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extension: Option<bool>,
+}
+
+impl BatchItem {
+    /// Whether Detent can undo this install, as far as the journal can
+    /// tell: not a function driver installed on a device that had none
+    /// (Windows' Roll Back has nothing to go back to). An older item
+    /// without [`BatchItem::extension`] is left to the helper to decide.
+    #[must_use]
+    pub fn can_undo(&self) -> bool {
+        !(self.extension == Some(false) && self.before.is_none())
+    }
 }
 
 /// An install batch.
@@ -316,7 +332,7 @@ impl Journal {
             EntryKind::Batch(b) => b
                 .items
                 .iter()
-                .filter(|i| matches!(i.outcome, ItemOutcome::Installed { .. }))
+                .filter(|i| matches!(i.outcome, ItemOutcome::Installed { .. }) && i.can_undo())
                 .map(|i| UndoTarget {
                     entry,
                     device: i.device.clone(),
@@ -324,12 +340,18 @@ impl Journal {
                     restores: i.before.clone(),
                 })
                 .collect(),
-            EntryKind::Rollback(r) if r.succeeded => vec![UndoTarget {
-                entry,
-                device: r.device.clone(),
-                device_name: r.device_name.clone(),
-                restores: r.before.clone(),
-            }],
+            // Removing an extension can't be undone by Detent (it would
+            // have to reinstall the package): not offered.
+            EntryKind::Rollback(r)
+                if r.succeeded && r.method != RollbackMethod::RemoveAndRescan =>
+            {
+                vec![UndoTarget {
+                    entry,
+                    device: r.device.clone(),
+                    device_name: r.device_name.clone(),
+                    restores: r.before.clone(),
+                }]
+            }
             EntryKind::Rollback(_) => Vec::new(),
         };
         out.retain(|t| !self.is_undone(entry, &t.device));
@@ -387,6 +409,7 @@ mod tests {
             before: Some(drv("6.0.9549.1")),
             after: Some(drv("6.0.9733.1")),
             outcome,
+            extension: None,
         };
         BatchRecord {
             started_at: Timestamp(1_766_000_000),
@@ -445,6 +468,42 @@ mod tests {
         assert_eq!(j.last_undoable(), Some(b));
         assert_eq!(j.pending_reboot(None), Some(b));
         assert_eq!(j.pending_reboot(Some(Timestamp(1_765_990_000))), Some(b));
+    }
+
+    #[test]
+    fn installs_that_cannot_be_undone_do_not_hold_undo() {
+        let mut j = Journal::default();
+        let older = j.record_batch(batch());
+        // Newer batch: a function driver on a device that had none, and an
+        // extension added where there was none.
+        let mut b = batch();
+        b.items.truncate(2);
+        b.items[0].before = None;
+        b.items[0].extension = Some(false);
+        b.items[1].before = None;
+        b.items[1].extension = Some(true);
+        let newer = j.record_batch(b);
+        let t = j.undo_targets(newer);
+        assert_eq!(t.len(), 1);
+        assert_eq!(t[0].device, dev(2));
+        // Once the extension is undone (removed), Undo moves on to the
+        // older batch instead of pointing at the new one for ever.
+        let mut rb = rollback(newer, 2, true);
+        rb.method = RollbackMethod::RemoveAndRescan;
+        let removed = j.record_rollback(rb);
+        assert!(j.undo_targets(newer).is_empty());
+        // A removed extension can't be put back by Detent: not offered.
+        assert!(j.undo_targets(removed).is_empty());
+        assert_eq!(j.last_undoable(), Some(older));
+        // An older journal without the field keeps the item (the helper decides).
+        let mut legacy = batch();
+        legacy.items[0].before = None;
+        let mut j2 = Journal::default();
+        let l = j2.record_batch(legacy);
+        assert_eq!(j2.undo_targets(l).len(), 2);
+        let json = j2.to_json().unwrap();
+        assert!(!json.contains("\"extension\""));
+        assert_eq!(Journal::from_json(&json).unwrap(), j2);
     }
 
     #[test]

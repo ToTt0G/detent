@@ -912,6 +912,7 @@ fn past_journal(now: u64) -> Journal {
         outcome: ItemOutcome::Installed {
             reboot_required: false,
         },
+        extension: Some(false),
     };
     let at = |days: u64| Timestamp(now.saturating_sub(days * DAY));
     j.record_batch(BatchRecord {

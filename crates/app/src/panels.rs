@@ -1621,6 +1621,7 @@ mod tests {
             before: Some(drv("1.0.0.0")),
             after: after.map(drv),
             outcome,
+            extension: None,
         }
     }
 

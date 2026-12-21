@@ -1336,6 +1336,7 @@ impl DetentApp {
                 before: self.before.get(&it.id).cloned().flatten(),
                 after: self.backend.bound(&d.offer.candidate.device),
                 outcome: ItemOutcome::Installed { reboot_required },
+                extension: Some(d.offer.candidate.is_extension()),
             };
             self.backend.update_batch(entry, |b| {
                 b.items.push(item);

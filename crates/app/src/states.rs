@@ -298,6 +298,7 @@ impl DetentApp {
                     outcome: ItemOutcome::Installed {
                         reboot_required: false,
                     },
+                    extension: Some(d.offer.candidate.is_extension()),
                 };
                 self.backend.update_batch(e, |b| {
                     b.items.push(item);
