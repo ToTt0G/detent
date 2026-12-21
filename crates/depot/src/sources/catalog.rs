@@ -146,6 +146,11 @@ fn offer(
         return None;
     }
     let class = det.driver_class.as_deref().map(str::trim).unwrap_or("");
+    let title = if det.title.is_empty() {
+        row_title.to_owned()
+    } else {
+        det.title.clone()
+    };
     Some(IndexedOffer {
         offer_id: format!("catalog:{update}"),
         upstream: UpstreamKind::Catalog,
@@ -161,19 +166,14 @@ fn offer(
         version: det.version.or(row_version),
         date: det.version_date,
         provider: det.provider.clone(),
-        // The catalog names the class; policy reads its GUID (a storage
-        // class keeps the driver off a depot: Windows Update only).
+        // Policy reads the class GUID: a storage class keeps the driver off
+        // a depot (Windows Update only).
         class_guid: if class.eq_ignore_ascii_case("Extension") {
             shared::class(shared::EXTENSION_CLASS)
         } else {
-            detent_core::category::class_info(None, Some(class))
-                .and_then(|row| shared::class(row.guid))
+            inf_class(&title).and_then(|row| shared::class(row.guid))
         },
-        title: if det.title.is_empty() {
-            row_title.to_owned()
-        } else {
-            det.title.clone()
-        },
+        title,
         firmware: class.eq_ignore_ascii_case("Firmware") || det.classification.contains("Firmware"),
         score_hint: None,
         payload: PayloadRef {
@@ -182,6 +182,22 @@ fn offer(
             storable: true,
         },
     })
+}
+
+/// The INF setup class a catalog title names.
+///
+/// The details page's "Driver Class" is the catalog's own grouping
+/// (`OtherHardware`, `Video`, `Sound`, `Storage`): Intel's VMD driver, a
+/// SCSIAdapter driver, is `OtherHardware`. The title carries the INF's
+/// class: `Intel Corporation - SCSIAdapter - 20.2.4.1019`,
+/// `AMD - HDC - 3/19/2015 12:00:00 AM - 1.3.1.276`, or
+/// `Advanced Micro Devices, Inc. SCSIAdapter Driver Update (9.5.0.201)`.
+fn inf_class(title: &str) -> Option<&'static detent_core::category::ClassInfo> {
+    let name = match title.split_once(" - ") {
+        Some((_, rest)) => rest.split(" - ").next()?,
+        None => title.split_once(" Driver Update")?.0.rsplit(' ').next()?,
+    };
+    detent_core::category::class_info(None, Some(name.trim()))
 }
 
 /// The update a catalog offer's payload names.
@@ -440,8 +456,12 @@ pub(crate) mod tests {
         assert_eq!(o.os[0].min_build, 18362);
         assert_eq!(o.version.unwrap().to_string(), "6.0.9126.1");
         assert_eq!(o.title, det.title);
-        // MEDIA, from the details' driver class.
-        assert!(o.class_guid.is_some() && !o.firmware);
+        // MEDIA, from the title.
+        assert_eq!(
+            o.class_guid.as_ref().unwrap().as_str(),
+            "{4d36e96c-e325-11ce-bfc1-08002be10318}"
+        );
+        assert!(!o.firmware);
         assert_eq!(o.payload.upstream_bytes, Some(1234));
         assert!(o.payload.storable);
         assert_eq!(update_of(&o).unwrap(), uid());
@@ -461,19 +481,37 @@ pub(crate) mod tests {
             detent_core::device::EXTENSION_CLASS_GUID
         );
         assert_eq!(o.os[0].min_build, 10240);
-        // A storage driver carries its class, so policy sees its tier.
-        det.driver_class = Some("SCSIAdapter".into());
-        let o = offer(&uid(), "", None, None, &det).unwrap();
+        // A storage driver carries its INF class, from the title (the
+        // catalog files Intel's VMD driver under "OtherHardware"), so
+        // policy sees its tier.
+        det.driver_class = Some("OtherHardware".into());
+        let tier = |title: &str| {
+            let mut det = det.clone();
+            det.title = title.into();
+            let o = offer(&uid(), "", None, None, &det).unwrap();
+            detent_core::category::tier_for(o.class_guid.as_ref(), None)
+        };
+        for title in [
+            "Intel Corporation - SCSIAdapter - 20.2.4.1019",
+            "AMD - HDC - 3/19/2015 12:00:00 AM - 1.3.1.276",
+            "Advanced Micro Devices, Inc. SCSIAdapter Driver Update (9.5.0.201)",
+        ] {
+            assert_eq!(
+                tier(title),
+                detent_core::policy::Tier::BootCriticalStorage,
+                "{title}"
+            );
+        }
         assert_eq!(
-            detent_core::category::tier_for(o.class_guid.as_ref(), None),
-            detent_core::policy::Tier::BootCriticalStorage
+            tier("Marvell - Net - 3.1.7.0"),
+            detent_core::policy::Tier::Network
         );
-        det.driver_class = Some("MEDIA".into());
-        let o = offer(&uid(), "", None, None, &det).unwrap();
+        let class = |title: &str| inf_class(title).map(|r| r.name);
         assert_eq!(
-            o.class_guid.unwrap().as_str(),
-            "{4d36e96c-e325-11ce-bfc1-08002be10318}"
+            class("Realtek Semiconductor Corp. MEDIA Driver Update (6.0.10066.1)"),
+            Some("MEDIA")
         );
+        assert_eq!(class("Some Vendor driver"), None);
         det.driver_class = Some("Firmware".into());
         assert!(offer(&uid(), "", None, None, &det).unwrap().firmware);
         // Not a driver, no client product, no known architecture.
