@@ -339,6 +339,7 @@ fn offers(json: &str, store: bool) -> Result<Vec<IndexedOffer>, SourceError> {
                                 .then(|| shared::class(shared::DISPLAY_CLASS))
                                 .flatten(),
                             title: p.name.clone(),
+                            model_titles: Default::default(),
                             firmware: false,
                             score_hint: None,
                             payload: PayloadRef {

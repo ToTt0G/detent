@@ -70,6 +70,7 @@ fn offer(id: &str, hwid: &str, version: &str, date: (u16, u8, u8)) -> IndexedOff
         provider: Some("Advanced Micro Devices, Inc.\u{202e}".into()),
         class_guid: None,
         title: "AMD Radeon\u{0007} driver".into(),
+        model_titles: Default::default(),
         firmware: false,
         score_hint: None,
         payload: PayloadRef {
@@ -230,6 +231,21 @@ fn offers_become_candidates_best_first() {
     // Nothing newer than what is installed: nothing.
     let none = candidates_for(&inv, &offers[..1]);
     assert!(none.is_empty());
+}
+
+#[test]
+fn a_candidate_names_the_model_it_matched() {
+    // One INF for many models: the device's own model, not the first.
+    let inv = inventory(vec![device()]);
+    let mut o = offer("sdio:p.7z/a/b.inf", BROAD, "31.0.2.0", (2025, 2, 1));
+    o.upstream = UpstreamKind::Sdio;
+    o.title = "AMD Radeon RX 6400".into();
+    o.hardware_ids.insert(0, HardwareId::new(r"PCI\VEN_1002&DEV_743F").unwrap());
+    o.model_titles
+        .insert(HardwareId::new(BROAD).unwrap(), "AMD Radeon RX 6800\u{0007}".into());
+    let got = candidates_for(&inv, &[o]);
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].0.title.as_str(), "AMD Radeon RX 6800");
 }
 
 #[test]

@@ -467,6 +467,11 @@ impl Depot {
             .map(|mut o| {
                 o.hardware_ids.truncate(MAX_OFFER_HWIDS);
                 o.title = UntrustedText::new(&o.title).as_str().to_owned();
+                let ids = &o.hardware_ids;
+                o.model_titles.retain(|id, _| ids.contains(id));
+                for t in o.model_titles.values_mut() {
+                    *t = UntrustedText::new(&*t).as_str().to_owned();
+                }
                 o.provider = o
                     .provider
                     .map(|p| UntrustedText::new(p).as_str().to_owned());
@@ -787,7 +792,7 @@ impl Depot {
             date: p.offer.date,
             provider: p.offer.provider.clone(),
             class_guid: p.offer.class_guid.clone(),
-            title: p.offer.title.clone(),
+            title: p.offer.title_for(&p.hardware_id).to_owned(),
             firmware: p.offer.firmware,
             payload,
         }

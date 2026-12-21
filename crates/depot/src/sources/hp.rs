@@ -259,6 +259,7 @@ fn reference_offers(
             provider: Some("HP".into()),
             class_guid,
             title: format!("{name} {version_text}"),
+            model_titles: Default::default(),
             firmware,
             score_hint: None,
             payload: PayloadRef {

@@ -331,6 +331,7 @@ fn component_offers(comp: Node<'_, '_>) -> Vec<IndexedOffer> {
                 provider: Some("Dell".into()),
                 class_guid: None,
                 title: format!("{name} {vendor_version} ({dell_version})"),
+                model_titles: Default::default(),
                 firmware,
                 score_hint: None,
                 payload: PayloadRef {

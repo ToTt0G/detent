@@ -380,6 +380,7 @@ fn listing(json: &str, slug: &str, osid: u32) -> Result<Listing, SourceError> {
                     .chars()
                     .take(200)
                     .collect(),
+                model_titles: Default::default(),
                 firmware: false,
                 score_hint: None,
                 payload: PayloadRef {
@@ -422,6 +423,7 @@ fn content_offers(slug: &str, pkg: &ContentPackage, infs: &[InfRecord]) -> Vec<I
                 provider: r.provider.clone(),
                 class_guid: r.class_guid.clone(),
                 title: r.title.clone(),
+                model_titles: Default::default(),
                 firmware: r.firmware,
                 score_hint: None,
                 payload: PayloadRef {

@@ -174,6 +174,7 @@ fn offer(
             inf_class(&title).and_then(|row| shared::class(row.guid))
         },
         title,
+        model_titles: Default::default(),
         firmware: class.eq_ignore_ascii_case("Firmware") || det.classification.contains("Firmware"),
         score_hint: None,
         payload: PayloadRef {

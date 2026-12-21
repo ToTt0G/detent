@@ -358,7 +358,7 @@ fn candidate(
         signer: SignerClass::Attestation,
         match_rank: Some(match_rank),
         class_guid: offer.class_guid.clone(),
-        title: UntrustedText::new(&offer.title),
+        title: UntrustedText::new(offer.title_for(hwid)),
         reboot_likely: false,
     })
 }

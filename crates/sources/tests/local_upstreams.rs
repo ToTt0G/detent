@@ -65,6 +65,7 @@ fn offer(upstream: UpstreamKind, id: &str, hwid: &str) -> IndexedOffer {
         provider: Some("Vendor".into()),
         class_guid: None,
         title: format!("{id} driver"),
+        model_titles: Default::default(),
         firmware: false,
         score_hint: None,
         payload: PayloadRef {

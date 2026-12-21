@@ -178,6 +178,16 @@ pub fn is_firmware(inf: &ListedInf) -> bool {
             .any(|h| h.hwid.to_ascii_uppercase().starts_with("UEFI\\"))
 }
 
+/// `s` as display text: no control characters, at most 200 characters,
+/// trimmed.
+fn display_text(s: &str) -> String {
+    s.trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(200)
+        .collect()
+}
+
 /// The offer for one INF of `pack`, or `None` if nothing in it is usable.
 #[must_use]
 pub fn offer_for(pack: &CatalogPack, info_hash: &str, inf: &ListedInf) -> Option<IndexedOffer> {
@@ -190,6 +200,8 @@ pub fn offer_for(pack: &CatalogPack, info_hash: &str, inf: &ListedInf) -> Option
     let mut ranges: BTreeMap<&'static str, i32> = BTreeMap::new();
     let mut hardware_ids: Vec<HardwareId> = Vec::new();
     let mut score: Option<u32> = None;
+    // Each id's model title, in INF order (an id's first model wins).
+    let mut first_models: Vec<(HardwareId, String)> = Vec::new();
     for h in &inf.hwids {
         let Some((arch, build)) = decoration_range(&h.decoration) else {
             continue;
@@ -209,7 +221,11 @@ pub fn offer_for(pack: &CatalogPack, info_hash: &str, inf: &ListedInf) -> Option
             let min = ranges.entry(a).or_insert(build);
             *min = (*min).min(build);
         }
+        let desc = display_text(&h.description);
         if !hardware_ids.contains(&id) {
+            if !desc.is_empty() {
+                first_models.push((id.clone(), desc));
+            }
             hardware_ids.push(id);
         }
         if h.feature != 0xFF {
@@ -219,15 +235,14 @@ pub fn offer_for(pack: &CatalogPack, info_hash: &str, inf: &ListedInf) -> Option
     if hardware_ids.is_empty() {
         return None;
     }
-    let title = inf
-        .hwids
-        .iter()
-        .map(|h| h.description.trim())
-        .find(|d| !d.is_empty())
-        .unwrap_or(&inf.file_name)
-        .chars()
-        .filter(|c| !c.is_control())
-        .take(200)
+    let title = first_models
+        .first()
+        .map_or_else(|| display_text(&inf.file_name), |(_, t)| t.clone());
+    // `title` is the first model's; every other model keeps its own, so a
+    // device is shown the model it matched.
+    let model_titles: BTreeMap<HardwareId, String> = first_models
+        .into_iter()
+        .filter(|(_, t)| *t != title)
         .collect();
     let locator = SdioLocator {
         pack: pack.name.clone(),
@@ -254,6 +269,7 @@ pub fn offer_for(pack: &CatalogPack, info_hash: &str, inf: &ListedInf) -> Option
         provider: Some(inf.provider.trim().to_owned()).filter(|p| !p.is_empty()),
         class_guid: ClassGuid::new(inf.class_guid.trim()).ok(),
         title,
+        model_titles,
         firmware: is_firmware(inf),
         score_hint: score,
         payload: PayloadRef {
@@ -370,6 +386,51 @@ mod tests {
                 info_hash: "ab".repeat(20),
             }
         );
+    }
+
+    #[test]
+    fn each_model_keeps_its_own_title() {
+        // One INF for many GPUs: the first model must not name the others.
+        let model = |id: &str, desc: &str| {
+            let mut h = hwid(id, "ntamd64");
+            h.description = desc.into();
+            h
+        };
+        let i = inf(
+            &[field::CATALOG_FILE_NTAMD64],
+            vec![
+                model("PCI\\VEN_10DE&DEV_1380", " NVIDIA GeForce GTX 750 Ti "),
+                model("PCI\\VEN_10DE&DEV_1C03", "NVIDIA GeForce GTX 1060 6GB"),
+                model("PCI\\VEN_10DE&DEV_1381", "NVIDIA GeForce GTX 750 Ti"),
+                model("PCI\\VEN_10DE&DEV_1C02", ""),
+                // An id's first model wins.
+                model("PCI\\VEN_10DE&DEV_1C03", "Something else"),
+            ],
+        );
+        let o = offer_for(&pack(), "00", &i).unwrap();
+        let id = |s: &str| HardwareId::new(s).unwrap();
+        assert_eq!(o.title, "NVIDIA GeForce GTX 750 Ti");
+        assert_eq!(
+            o.title_for(&id("PCI\\VEN_10DE&DEV_1C03")),
+            "NVIDIA GeForce GTX 1060 6GB"
+        );
+        assert_eq!(
+            o.title_for(&id("PCI\\VEN_10DE&DEV_1381")),
+            "NVIDIA GeForce GTX 750 Ti"
+        );
+        // No model title: the INF's.
+        assert_eq!(
+            o.title_for(&id("PCI\\VEN_10DE&DEV_1C02")),
+            "NVIDIA GeForce GTX 750 Ti"
+        );
+        // Only titles that differ from `title` are kept.
+        assert_eq!(o.model_titles.len(), 1);
+        // No description anywhere: the INF's file name.
+        let i = inf(
+            &[field::CATALOG_FILE_NTAMD64],
+            vec![model("PCI\\VEN_10DE&DEV_1C02", " ")],
+        );
+        assert_eq!(offer_for(&pack(), "00", &i).unwrap().title, "rt64.inf");
     }
 
     #[test]

@@ -341,7 +341,7 @@ fn candidate(device: &Device, offer: &IndexedOffer, hwid: &HardwareId) -> Option
         signer: SignerClass::Attestation,
         match_rank: device.match_rank_of(hwid),
         class_guid: offer.class_guid.clone(),
-        title: UntrustedText::new(&offer.title),
+        title: UntrustedText::new(offer.title_for(hwid)),
         reboot_likely: false,
     })
 }

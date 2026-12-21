@@ -1180,6 +1180,7 @@ pub(crate) mod tests {
             provider: Some("Acme".into()),
             class_guid: None,
             title: format!("Acme {version}"),
+            model_titles: Default::default(),
             firmware: false,
             score_hint: None,
             payload: PayloadRef {

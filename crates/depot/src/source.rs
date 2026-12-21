@@ -5,7 +5,10 @@
 //! payloads downloaded). A [`Fetcher`] turns one offer's [`PayloadRef`] into a
 //! bundle on the shelf. Both treat everything upstream sends as untrusted.
 
-use std::path::{Path, PathBuf};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
 
 use detent_core::{
     ids::{ClassGuid, HardwareId},
@@ -105,6 +108,14 @@ pub struct IndexedOffer {
     pub class_guid: Option<ClassGuid>,
     /// Display title. Untrusted.
     pub title: String,
+    /// Titles of the models the package lists, by hardware id, where a
+    /// model's title is not `title`. An INF lists many models (one NVIDIA
+    /// INF names hundreds of GPUs) and `title` is only its first, so a
+    /// device is shown the model it matched ([`IndexedOffer::title_for`]).
+    /// Empty when the title names the package (catalog, vendor feeds).
+    /// Untrusted.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub model_titles: BTreeMap<HardwareId, String>,
     /// Firmware package.
     pub firmware: bool,
     /// SDIO-style match quality hints, if the upstream has them
@@ -112,6 +123,15 @@ pub struct IndexedOffer {
     pub score_hint: Option<u32>,
     /// How to get the files.
     pub payload: PayloadRef,
+}
+
+impl IndexedOffer {
+    /// The title for a device matched on `hwid`: its model's, else
+    /// [`IndexedOffer::title`].
+    #[must_use]
+    pub fn title_for(&self, hwid: &HardwareId) -> &str {
+        self.model_titles.get(hwid).map_or(&self.title, String::as_str)
+    }
 }
 
 /// How a fetcher gets an offer's files. Opaque to everything but that

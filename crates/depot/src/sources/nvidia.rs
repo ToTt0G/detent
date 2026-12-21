@@ -204,6 +204,7 @@ fn offers(answers: &[Answer], size_of: &dyn Fn(&str) -> Option<u64>) -> Vec<Inde
                 provider: Some("NVIDIA".into()),
                 class_guid: shared::class(shared::DISPLAY_CLASS),
                 title: format!("{} {}", d.name, d.version),
+                model_titles: Default::default(),
                 firmware: false,
                 score_hint: None,
                 payload: PayloadRef {

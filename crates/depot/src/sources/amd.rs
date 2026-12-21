@@ -219,6 +219,7 @@ fn channel_offers(channel: &str, json: &str) -> Result<Vec<IndexedOffer>, Source
             title: format!("{} {}", d.edition.trim(), d.externalbuildversion.trim())
                 .trim()
                 .to_owned(),
+            model_titles: Default::default(),
             firmware: false,
             score_hint: None,
             payload: PayloadRef {

@@ -46,6 +46,7 @@ pub(crate) fn fixture_offer(n: u32, date: &str) -> IndexedOffer {
         provider: Some("Intel".into()),
         class_guid: None,
         title: format!("Intel Wi-Fi {n}"),
+        model_titles: Default::default(),
         firmware: false,
         score_hint: Some(1),
         payload: PayloadRef {

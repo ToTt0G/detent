@@ -220,6 +220,7 @@ fn descriptor_offer(xml: &str, url: &str) -> Result<Option<IndexedOffer>, Source
         provider: Some("Lenovo".into()),
         class_guid: None,
         title: format!("{title} {version_text}"),
+        model_titles: Default::default(),
         firmware,
         score_hint: None,
         payload: PayloadRef {
