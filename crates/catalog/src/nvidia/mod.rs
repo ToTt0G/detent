@@ -694,7 +694,10 @@ mod tests {
         let url = lookup_url("1C03", &target, true);
         let body = fixture("nvidia/gtx1060-game-ready.json");
         t.route("GET", &url, 206, body.clone());
-        let d = src.lookup_for("1C03", &target, true, false).unwrap().unwrap();
+        let d = src
+            .lookup_for("1C03", &target, true, false)
+            .unwrap()
+            .unwrap();
         assert_eq!(d.version.to_string(), "582.78");
         // A body cut short does not parse: an error, not "no driver".
         t.route("GET", &url, 206, body[..body.len() / 2].to_owned());
