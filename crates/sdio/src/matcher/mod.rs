@@ -680,9 +680,12 @@ fn sort(m: &mut [Match<'_>]) {
         m.swap(i, best);
     }
     for i in 0..n.saturating_sub(1) {
+        if m[i].dup {
+            continue;
+        }
         let sect = m[i].entry.section();
         for j in i + 1..n {
-            if m[j].is_dup_of(&m[i], &sect) {
+            if !m[j].dup && m[j].is_dup_of(&m[i], &sect) {
                 m[j].dup = true;
             }
         }

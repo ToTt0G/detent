@@ -147,8 +147,28 @@ fn scan_dir(
 /// `getindexfilename`: `DP_X_1.7z` in `drivers\a b` → `DP_X_1_a_b.bin`.
 #[must_use]
 pub fn index_file_name(pack_name: &str, rel_dir: &str) -> String {
-    let stem = &pack_name[..pack_name.len().saturating_sub(3)];
+    let stem = if is_7z(pack_name) {
+        &pack_name[..pack_name.len() - 3]
+    } else {
+        pack_name
+    };
     format!("{stem}{rel_dir}.bin").replace(['\\', ' '], "_")
+}
+
+#[cfg(windows)]
+fn is_plain_file(path: &Path) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+    fs::symlink_metadata(path).is_ok_and(|m| {
+        m.is_file()
+            && !m.file_type().is_symlink()
+            && m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
+    })
+}
+
+#[cfg(not(windows))]
+fn is_plain_file(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && !m.file_type().is_symlink())
 }
 
 fn load_pack(path: &Path, rel_dir: &str, index_dirs: &[PathBuf]) -> Result<Pack, PackError> {
@@ -163,7 +183,7 @@ fn load_pack(path: &Path, rel_dir: &str, index_dirs: &[PathBuf]) -> Result<Pack,
     let index_path = index_dirs
         .iter()
         .map(|d| d.join(&file))
-        .find(|p| p.is_file())
+        .find(|p| is_plain_file(p))
         .ok_or_else(|| PackError::NoIndex(path.to_owned()))?;
     let mut bytes = Vec::new();
     fs::File::open(&index_path)
@@ -214,6 +234,8 @@ mod tests {
             index_file_name("DP_LAN_1.7z", "\\sub dir\\x"),
             "DP_LAN_1_sub_dir_x.bin"
         );
+        // Non-ASCII strings without `.7z` must not slice inside a UTF-8 char.
+        assert_eq!(index_file_name("caf\u{e9}01", ""), "caf\u{e9}01.bin");
     }
 
     #[test]

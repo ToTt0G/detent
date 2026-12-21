@@ -37,8 +37,8 @@ use crate::{
     error::PackError,
     extract::safe_relative,
     index::field,
-    inf::{self, MAX_INF_SIZE},
-    matcher::{Arch, Target, decor_score, os_attr_allows, section_type},
+    inf::{self, CP1252_HIGH, MAX_INF_SIZE},
+    matcher::{Arch, Target, os_attr_allows},
 };
 
 /// Which `CatalogFile*` field Windows uses for `arch`, among those the INF
@@ -55,6 +55,100 @@ pub fn windows_catalog_field(names: &dyn Fn(usize) -> bool, arch: Arch) -> Optio
         .find(|&n| names(n))
 }
 
+/// Specificity rank of an applicable models-section decoration, ordered the
+/// way Windows SetupAPI ranks TargetOSVersion decorations: architecture match
+/// first (`NTamd64`/`NTx86` > `NT` > undecorated), then highest
+/// `(major, minor, build)`, then product-type specificity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct DecorationRank {
+    arch: u8,
+    major: u32,
+    minor: u32,
+    build: u32,
+    has_product: bool,
+}
+
+impl DecorationRank {
+    const UNDECORATED: Self = Self {
+        arch: 0,
+        major: 0,
+        minor: 0,
+        build: 0,
+        has_product: false,
+    };
+}
+
+/// Parses a non-negative INF TargetOSVersion field (decimal or `0x` hex;
+/// signs like `-1` or `+1` are rejected).
+fn parse_decor_num(s: Option<&str>) -> Result<Option<u32>, ()> {
+    match s.map(str::trim) {
+        None | Some("") => Ok(None),
+        Some(s) => {
+            if let Some(h) = s.strip_prefix("0x") {
+                if h.is_empty() || !h.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return Err(());
+                }
+                u32::from_str_radix(h, 16).map(Some).map_err(|_| ())
+            } else {
+                if !s.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(());
+                }
+                s.parse::<u32>().map(Some).map_err(|_| ())
+            }
+        }
+    }
+}
+
+/// Evaluates whether a models-section decoration (`NTamd64.10.0...19041`)
+/// applies to `t` and returns its Windows specificity rank.
+fn decoration_rank(decoration: &[u8], t: &Target) -> Option<DecorationRank> {
+    let d = std::str::from_utf8(decoration).ok()?;
+    let d = d.trim().to_ascii_lowercase();
+    let rest = d.strip_prefix("nt")?;
+    let mut parts = rest.split('.');
+    let arch = match parts.next().unwrap_or("") {
+        "" => 1,
+        "amd64" if t.arch == Arch::Amd64 => 2,
+        "x86" if t.arch == Arch::X86 => 2,
+        _ => return None, // arm, arm64, ia64, wrong arch, or garbage
+    };
+    let major = parse_decor_num(parts.next()).ok()?;
+    let minor = parse_decor_num(parts.next()).ok()?;
+    let product = parse_decor_num(parts.next()).ok()?;
+    let _suite = parse_decor_num(parts.next()).ok()?;
+    let build = parse_decor_num(parts.next()).ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let os_major = if t.major == 11 {
+        10
+    } else {
+        u32::try_from(t.major).ok()?
+    };
+    let os_minor = u32::try_from(t.minor).ok()?;
+    let os_build = u32::try_from(t.build).ok()?;
+    let wanted_major = major.unwrap_or(0);
+    let wanted_minor = minor.unwrap_or(0);
+    if (wanted_major, wanted_minor) > (os_major, os_minor) {
+        return None;
+    }
+    // VER_NT_WORKSTATION = 1; Detent runs on client Windows.
+    if product.is_some_and(|p| p != 1) {
+        return None;
+    }
+    let wanted_build = build.unwrap_or(0);
+    if wanted_build > os_build {
+        return None;
+    }
+    Some(DecorationRank {
+        arch,
+        major: wanted_major,
+        minor: wanted_minor,
+        build: wanted_build,
+        has_product: product.is_some(),
+    })
+}
+
 /// Whether a models-section decoration (`NTamd64.10.0...19041`, the text
 /// after the models name) applies to `t`, read strictly the way Windows
 /// reads a TargetOSVersion: `NT[arch][.major[.minor[.producttype[.suite
@@ -64,62 +158,7 @@ pub fn windows_catalog_field(names: &dyn Fn(usize) -> bool, arch: Arch) -> Optio
 /// undecorated one); the install-time check must not be.
 #[must_use]
 pub fn decoration_applies(decoration: &[u8], t: &Target) -> bool {
-    let Ok(d) = std::str::from_utf8(decoration) else {
-        return false;
-    };
-    let d = d.trim().to_ascii_lowercase();
-    let Some(rest) = d.strip_prefix("nt") else {
-        return false;
-    };
-    let mut parts = rest.split('.');
-    let arch = parts.next().unwrap_or("");
-    let arch_ok = match arch {
-        "" => true,
-        "amd64" => t.arch == Arch::Amd64,
-        "x86" => t.arch == Arch::X86,
-        _ => false, // arm, arm64, ia64, or garbage
-    };
-    if !arch_ok {
-        return false;
-    }
-    let num = |s: Option<&str>| -> Result<Option<i64>, ()> {
-        match s.map(str::trim) {
-            None | Some("") => Ok(None),
-            Some(s) => {
-                let v = match s.strip_prefix("0x") {
-                    Some(h) => i64::from_str_radix(h, 16),
-                    None => s.parse(),
-                };
-                v.map(Some).map_err(|_| ())
-            }
-        }
-    };
-    let (Ok(major), Ok(minor), Ok(product), Ok(_suite), Ok(build)) = (
-        num(parts.next()),
-        num(parts.next()),
-        num(parts.next()),
-        num(parts.next()),
-        num(parts.next()),
-    ) else {
-        return false;
-    };
-    if parts.next().is_some() {
-        return false;
-    }
-    let os_major = if t.major == 11 {
-        10
-    } else {
-        i64::from(t.major)
-    };
-    let wanted = (major.unwrap_or(0), minor.unwrap_or(0));
-    if wanted > (os_major, i64::from(t.minor)) {
-        return false;
-    }
-    // VER_NT_WORKSTATION = 1; Detent runs on client Windows.
-    if product.is_some_and(|p| p != 1) {
-        return false;
-    }
-    build.is_none_or(|b| b <= i64::from(t.build))
+    decoration_rank(decoration, t).is_some()
 }
 
 /// What the candidate (from the index) says the package is.
@@ -162,10 +201,37 @@ pub struct VerifiedPackage {
     pub hardware_ids: Vec<HardwareId>,
 }
 
-/// Bytes as text: ASCII as is, other bytes as Latin-1 (INF text is in the
-/// ANSI code page; only display strings are non-ASCII in practice).
+/// Decodes Windows-1252 bytes (the ANSI code page SDIO indexes INFs in)
+/// into UTF-8. Bytes `0x80..=0x9F` map through the cp1252 table instead of
+/// Latin-1 C1 control characters, matching how Windows displays INF strings
+/// and how [`crate::inf`] converts UTF-16 INFs.
+#[must_use]
+pub fn decode_cp1252(b: &[u8]) -> String {
+    b.iter()
+        .map(|&c| {
+            if (0x80..=0x9F).contains(&c) {
+                CP1252_HIGH[usize::from(c - 0x80)]
+            } else {
+                char::from(c)
+            }
+        })
+        .collect()
+}
+
 pub(crate) fn text(b: &[u8]) -> String {
-    b.iter().map(|&c| char::from(c)).collect()
+    decode_cp1252(b)
+}
+
+#[cfg(windows)]
+fn is_reparse_point(meta: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+    meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+}
+
+#[cfg(not(windows))]
+fn is_reparse_point(_meta: &fs::Metadata) -> bool {
+    false
 }
 
 fn mismatch(
@@ -194,13 +260,12 @@ fn resolve(dir: &Path, rel: &str) -> Result<PathBuf, PackError> {
             .filter_map(Result::ok)
             .find(|e| e.file_name().to_string_lossy().to_lowercase() == want)
             .ok_or_else(|| PackError::Mismatch(format!("{rel} is not in the extracted package")))?;
-        // A folder on the way must be a real one: a link (or junction)
-        // would lead outside the package.
+        // A folder on the way must be a real one: a link (or junction /
+        // reparse point) would lead outside the package.
         if i < last {
-            let kind = found
-                .file_type()
-                .map_err(|e| PackError::io(found.path(), e))?;
-            if !kind.is_dir() || kind.is_symlink() {
+            let meta =
+                fs::symlink_metadata(found.path()).map_err(|e| PackError::io(found.path(), e))?;
+            if !meta.is_dir() || meta.file_type().is_symlink() || is_reparse_point(&meta) {
                 return Err(PackError::Mismatch(format!(
                     "{rel} is not inside a plain folder of the package"
                 )));
@@ -209,7 +274,7 @@ fn resolve(dir: &Path, rel: &str) -> Result<PathBuf, PackError> {
         cur = found.path();
     }
     let meta = fs::symlink_metadata(&cur).map_err(|e| PackError::io(&cur, e))?;
-    if !meta.is_file() {
+    if !meta.is_file() || meta.file_type().is_symlink() || is_reparse_point(&meta) {
         return Err(PackError::Mismatch(format!("{rel} is not a regular file")));
     }
     Ok(cur)
@@ -278,29 +343,20 @@ pub fn verify_package(
     }
 
     // Model lines in the sections Windows would use on this system: per
-    // manufacturer, those with the best decoration score (0 = not for us).
+    // manufacturer, those with the highest TargetOSVersion rank.
     let mut ids: Vec<Vec<u8>> = Vec::new();
     for m in &parsed.manufacturers {
-        let score = |pos: usize| {
+        let rank = |pos: usize| -> Option<DecorationRank> {
             if pos == 0 {
-                return 1; // the undecorated section
+                return Some(DecorationRank::UNDECORATED);
             }
             let decoration = m.sections.get(pos).map_or(&[][..], Vec::as_slice);
-            if !decoration_applies(decoration, target) {
-                return 0;
-            }
-            // SDIO's table orders the ones that apply (most specific wins);
-            // one it doesn't know still applies, least specifically.
-            match section_type(&m.section_name(pos)) {
-                Some(t) => decor_score(Some(t), target),
-                None => 1,
-            }
+            decoration_rank(decoration, target)
         };
-        let best = (0..m.sections.len()).map(score).max().unwrap_or(0);
-        if best == 0 {
+        let Some(best) = (0..m.sections.len()).filter_map(rank).max() else {
             continue;
-        }
-        for model in m.models.iter().filter(|md| score(md.sect_pos) == best) {
+        };
+        for model in m.models.iter().filter(|md| rank(md.sect_pos) == Some(best)) {
             for id in &model.hwids {
                 if !ids.contains(id) {
                     ids.push(id.clone());
@@ -494,6 +550,11 @@ pub(crate) mod tests {
             "NTamd64.11.0",
             "NTamd64.10.0.3",
             "NTamd64.10.0.2",
+            "NTamd64.-1",
+            "NTamd64.10.-1",
+            "NTamd64.10.0...-5",
+            "NTamd64.+10.0",
+            "NTamd64.10.0.0x",
             "ntcore",
             "foo",
             "NTamd64.ten",
@@ -501,6 +562,57 @@ pub(crate) mod tests {
         ] {
             assert!(!decoration_applies(bad.as_bytes(), &t), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn decorations_rank_by_target_os_version() {
+        let t = Target::windows_x64(26200);
+        // Newer builds beat older builds, including builds not in SDIO's fixed table.
+        let inf = "[Version]\r\nClass=Net\r\nClassGuid={4D36E972-E325-11CE-BFC1-08002BE10318}\r\n\
+            Provider=\"Acme\"\r\nCatalogFile.NTamd64=x.cat\r\nDriverVer=01/02/2024,1.2.3.4\r\n\
+            [Manufacturer]\r\n\"Acme\"=M,NTamd64.10.0,NTamd64.10.0...22000,NTamd64.10.0...26100,NTamd64.10.0...26150\r\n\
+            [M.NTamd64.10.0]\r\nD=I,PCI\\VEN_1&DEV_0\r\n\
+            [M.NTamd64.10.0...22000]\r\nD=I,PCI\\VEN_1&DEV_1\r\n\
+            [M.NTamd64.10.0...26100]\r\nD=I,PCI\\VEN_1&DEV_2\r\n\
+            [M.NTamd64.10.0...26150]\r\nD=I,PCI\\VEN_1&DEV_3\r\n\
+            [I.NT]\r\n";
+        let d = setup("verify-build-rank", inf, "2:10.0");
+        let mut c = claim();
+        c.hwid = "PCI\\VEN_1&DEV_3".into();
+        let v = verify_package(&d, &c, &t).unwrap();
+        let ids: Vec<_> = v.hardware_ids.iter().map(HardwareId::as_str).collect();
+        assert_eq!(ids, ["PCI\\VEN_1&DEV_3"]);
+        // On build 26100, 26150 does not apply and 26100 strictly beats 22000.
+        let mut c2 = claim();
+        c2.hwid = "PCI\\VEN_1&DEV_2".into();
+        let v2 = verify_package(&d, &c2, &Target::windows_x64(26100)).unwrap();
+        let ids2: Vec<_> = v2.hardware_ids.iter().map(HardwareId::as_str).collect();
+        assert_eq!(ids2, ["PCI\\VEN_1&DEV_2"]);
+        let mut c_old = claim();
+        c_old.hwid = "PCI\\VEN_1&DEV_1".into();
+        assert!(verify_package(&d, &c_old, &Target::windows_x64(26100)).is_err());
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn decode_cp1252_maps_high_bytes() {
+        // 0x80=€, 0x92=’, 0x96=–, 0x99=™
+        assert_eq!(
+            decode_cp1252(&[b'A', 0x96, b'B', 0x92, b's', 0x99, b' ', 0x80]),
+            "A\u{2013}B\u{2019}s\u{2122} \u{20AC}"
+        );
+        // UTF-16 INF provider round-trips through unicode_to_ansi and decode_cp1252.
+        let utf16_inf = "[Version]\r\nClass=Net\r\nClassGuid={4D36E972-E325-11CE-BFC1-08002BE10318}\r\n\
+            Provider=\"Acme\u{2122}\"\r\nCatalogFile.NTamd64=x.cat\r\nDriverVer=01/02/2024,1.2.3.4\r\n\
+            [Manufacturer]\r\n\"Acme\u{2122}\"=M,NTamd64.10.0\r\n\
+            [M.NTamd64.10.0]\r\nD=I,PCI\\VEN_1&DEV_2\r\n[I.NT]\r\n";
+        let mut raw = vec![0xFF, 0xFE];
+        for u in utf16_inf.encode_utf16() {
+            raw.extend_from_slice(&u.to_le_bytes());
+        }
+        let parsed = inf::parse(&raw);
+        let provider = parsed.fields[field::PROVIDER].as_deref().map(text);
+        assert_eq!(provider.as_deref(), Some("Acme\u{2122}"));
     }
 
     #[test]

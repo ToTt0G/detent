@@ -129,17 +129,19 @@ fn unicode_to_ansi(raw: &[u8]) -> Vec<u8> {
     .collect()
 }
 
+/// Windows-1252 characters for bytes `0x80..=0x9F`.
+pub(crate) const CP1252_HIGH: [char; 32] = [
+    '€', '\u{81}', '‚', 'ƒ', '„', '…', '†', '‡', 'ˆ', '‰', 'Š', '‹', 'Œ', '\u{8d}', 'Ž', '\u{8f}',
+    '\u{90}', '‘', '’', '“', '”', '•', '–', '—', '˜', '™', 'š', '›', 'œ', '\u{9d}', 'ž', 'Ÿ',
+];
+
 fn to_cp1252(c: char) -> u8 {
-    const HIGH: [char; 32] = [
-        '€', '\u{81}', '‚', 'ƒ', '„', '…', '†', '‡', 'ˆ', '‰', 'Š', '‹', 'Œ', '\u{8d}', 'Ž',
-        '\u{8f}', '\u{90}', '‘', '’', '“', '”', '•', '–', '—', '˜', '™', 'š', '›', 'œ', '\u{9d}',
-        'ž', 'Ÿ',
-    ];
     let n = u32::from(c);
     if n < 0x80 || (0xA0..=0xFF).contains(&n) {
         return u8::try_from(n).unwrap_or(b'?');
     }
-    HIGH.iter()
+    CP1252_HIGH
+        .iter()
         .position(|&h| h == c)
         .and_then(|i| u8::try_from(0x80 + i).ok())
         .unwrap_or(b'?')
@@ -371,9 +373,12 @@ impl Parser {
         let mut found = false;
         let mut v = beg;
         while v < end && out.len() < MAX_SUBSTITUTED {
-            while s.at(Src::Buf, v) != b'%' && v < end {
+            while s.at(Src::Buf, v) != b'%' && v < end && out.len() < MAX_SUBSTITUTED {
                 out.push(s.at(Src::Buf, v));
                 v += 1;
+            }
+            if out.len() >= MAX_SUBSTITUTED {
+                break;
             }
             if s.at(Src::Buf, v) == b'%' {
                 let mut p = v + 1;
@@ -388,12 +393,14 @@ impl Parser {
                         end: p,
                     });
                     if let Some(i) = s.lookup(&key) {
-                        out.extend_from_slice(&s.strings[i]);
+                        let room = MAX_SUBSTITUTED.saturating_sub(out.len());
+                        let val = &s.strings[i];
+                        out.extend_from_slice(&val[..val.len().min(room)]);
                         v = p + 1;
                         found = true;
                     }
                 }
-                if v < end {
+                if v < end && out.len() < MAX_SUBSTITUTED {
                     out.push(s.at(Src::Buf, v));
                     v += 1;
                 }

@@ -216,6 +216,7 @@ fn extract_into(
         files: Vec::new(),
         bytes: 0,
     };
+    let mut actual_decoded: u64 = 0;
     // Empty files have no block.
     for &i in &wanted {
         let e = &archive.files[i];
@@ -226,6 +227,7 @@ fn extract_into(
                 &mut std::io::empty(),
                 0,
                 &mut out,
+                &mut actual_decoded,
                 total,
                 progress,
                 cancel,
@@ -254,15 +256,25 @@ fn extract_into(
                 }
                 if !wanted.contains(&i) && entry.has_stream() && i < last {
                     // Decoded only to reach the files after it: read it
-                    // here, so cancelling works in the middle of a large one.
+                    // here, so cancelling and runtime byte limits work in
+                    // the middle of a large one.
                     let mut buf = [0u8; 64 * 1024];
                     loop {
                         if cancel.load(Ordering::Relaxed) {
                             failure = Some(PackError::Cancelled);
                             return Ok(false);
                         }
-                        if reader.read(&mut buf)? == 0 {
+                        let n = reader.read(&mut buf)?;
+                        if n == 0 {
                             break;
+                        }
+                        actual_decoded = actual_decoded.saturating_add(n as u64);
+                        if actual_decoded > MAX_DECODED_BYTES {
+                            failure = Some(archive_err(
+                                pack,
+                                &"the driver folder's archive blocks are implausibly large",
+                            ));
+                            return Ok(false);
                         }
                     }
                 }
@@ -274,6 +286,7 @@ fn extract_into(
                         reader,
                         entry.size(),
                         &mut out,
+                        &mut actual_decoded,
                         total,
                         progress,
                         cancel,
@@ -314,6 +327,7 @@ fn write_entry(
     reader: &mut dyn Read,
     size: u64,
     out: &mut Extracted,
+    actual_decoded: &mut u64,
     total: u64,
     progress: &dyn Fn(u64, u64),
     cancel: &AtomicBool,
@@ -342,7 +356,11 @@ fn write_entry(
             break;
         }
         written += n as u64;
-        if written > size {
+        *actual_decoded = actual_decoded.saturating_add(n as u64);
+        if written > size
+            || out.bytes.saturating_add(n as u64) > MAX_EXTRACT_BYTES
+            || *actual_decoded > MAX_DECODED_BYTES
+        {
             return Err(PackError::Mismatch(format!(
                 "{name}: more data than the pack declares"
             )));
