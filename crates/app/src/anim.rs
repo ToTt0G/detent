@@ -50,6 +50,55 @@ pub(crate) struct Seeker {
     pub on: bool,
 }
 
+/// A CSS-style transition: when the target changes, the value runs from
+/// where it is to the new target over a fixed time along an easing curve
+/// (the prototype animates the knob with CSS transitions, not approaches).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Tween {
+    from: f32,
+    to: f32,
+    at: f64,
+    secs: f32,
+    curve: fn(f32) -> f32,
+}
+
+impl Tween {
+    /// At rest at `v`; later changes take `secs` along `curve`.
+    pub(crate) fn new(v: f32, secs: f32, curve: fn(f32) -> f32) -> Self {
+        Self {
+            from: v,
+            to: v,
+            at: f64::NEG_INFINITY,
+            secs,
+            curve,
+        }
+    }
+
+    /// The value at `now`.
+    pub(crate) fn value(&self, now: f64) -> f32 {
+        #[allow(clippy::cast_possible_truncation, reason = "seconds")]
+        let k = ((now - self.at) as f32 / self.secs).clamp(0.0, 1.0);
+        self.from + (self.to - self.from) * (self.curve)(k)
+    }
+
+    /// Retargets (from the current value), or jumps when `snap`. Returns the
+    /// value at `now` and notes in `st` whether it is still moving.
+    pub(crate) fn go(&mut self, target: f32, now: f64, snap: bool, st: &mut Settle) -> f32 {
+        if snap {
+            *self = Self::new(target, self.secs, self.curve);
+        } else if (target - self.to).abs() > f32::EPSILON {
+            self.from = self.value(now);
+            self.to = target;
+            self.at = now;
+        }
+        #[allow(clippy::cast_possible_truncation, reason = "seconds")]
+        if ((now - self.at) as f32) < self.secs {
+            st.moving = true;
+        }
+        self.value(now)
+    }
+}
+
 /// Tracks whether anything moved this frame, so the app can stop asking for
 /// frames when everything has settled (idle CPU ≈ 0).
 #[derive(Debug, Default)]

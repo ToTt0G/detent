@@ -777,6 +777,12 @@ pub(crate) fn ease(t: f32) -> f32 {
     cubic_bezier(0.2, 0.7, 0.2, 1.0, t)
 }
 
+/// CSS's `ease` keyword: cubic-bezier(.25, .1, .25, 1), the default timing of
+/// a transition with none given.
+pub(crate) fn css_ease(t: f32) -> f32 {
+    cubic_bezier(0.25, 0.1, 0.25, 1.0, t)
+}
+
 /// The undo bead's spring: cubic-bezier(.3, 1.4, .5, 1).
 pub(crate) fn spring(t: f32) -> f32 {
     cubic_bezier(0.3, 1.4, 0.5, 1.0, t)

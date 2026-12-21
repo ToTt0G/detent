@@ -16,6 +16,21 @@ use crate::{
     theme::alpha,
 };
 
+/// CSS `.wc:focus-visible{outline: 2px solid ink; outline-offset: -3px}`:
+/// a square 2 px ring from 1 to 3 px inside the button.
+fn bar_ring(on: bool, ink: gpui::Hsla) -> Option<gpui::Div> {
+    on.then(|| {
+        div()
+            .absolute()
+            .top(px(1.0))
+            .left(px(1.0))
+            .right(px(1.0))
+            .bottom(px(1.0))
+            .border_2()
+            .border_color(ink)
+    })
+}
+
 const PANELS: [(Panel, Icon, &str); 3] = [
     (Panel::Settings, Icon::Settings, "Settings"),
     (Panel::History, Icon::History, "History"),
@@ -50,6 +65,7 @@ impl DetentApp {
             }
             bar = bar.child(self.toolbar_button(j, p, ic, name, cx));
         }
+        let bf = self.bar_focus;
         let wc = |id: &'static str, label: &'static str, ic: Icon, close: bool| {
             let (hover_bg, hover_fg) = if close {
                 (t.close_bg, t.close_fg)
@@ -79,6 +95,7 @@ impl DetentApp {
                         .group_hover(id, gpui::Styled::visible)
                         .child(icon(ic, 10.0, 1.1, hover_fg)),
                 )
+                .children(bar_ring(bf == Some(if close { 4 } else { 3 }), t.ink))
         };
         bar.child(
             div()
@@ -174,6 +191,7 @@ impl DetentApp {
                         .shadow(vec![crate::theme::shadow(t.bg, 0.0, 0.0, 2.0 * dot)]),
                 )
             })
+            .children(bar_ring(self.bar_focus == Some(j), t.ink))
             .when(tip_v > 0.0, |e| e.child(tooltip(name, tip_v, &self.theme)))
             .on_hover(cx.listener(move |this, on: &bool, _, cx| {
                 this.sync();
@@ -194,25 +212,49 @@ impl DetentApp {
         if open {
             return 0.0;
         }
-        let since = match self.tip {
-            Some((k, t0)) if k == j => t0 + 0.45,
-            _ => return 0.0,
+        let hover = match self.tip {
+            Some((k, t0)) if k == j => Some(t0 + 0.45),
+            _ => None,
+        };
+        let focus = match self.tip_focus {
+            Some((k, t0)) if k == j => Some(t0),
+            _ => None,
+        };
+        let since = match (hover, focus) {
+            (Some(a), Some(b)) => a.min(b),
+            (Some(a), None) | (None, Some(a)) => a,
+            (None, None) => return 0.0,
         };
         if self.reduce {
             return if self.now >= since { 1.0 } else { 0.0 };
         }
+        // CSS `transition: opacity .1s, transform .1s` (the `ease` keyword).
         #[allow(clippy::cast_possible_truncation, reason = "a fraction")]
-        let v = ((self.now - since) / 0.1).clamp(0.0, 1.0) as f32;
+        let v = geom::css_ease(((self.now - since) / 0.1) as f32);
         v
     }
 
     /// Keyboard focus shows a toolbar button's tooltip at once.
     pub(crate) fn toolbar_focus(&mut self, window: &Window) {
-        self.tip = None;
-        for j in 0..3 {
-            if self.focus.toolbar[j].is_focused(window) && self.keyboard(window) {
-                self.tip = Some((j, self.now - 0.45));
+        // Keyboard focus on a title-bar button: which one shows its ring.
+        let kb = self.keyboard(window);
+        let handles = [
+            &self.focus.toolbar[0],
+            &self.focus.toolbar[1],
+            &self.focus.toolbar[2],
+            &self.focus.min,
+            &self.focus.close,
+        ];
+        self.bar_focus = handles.iter().position(|h| kb && h.is_focused(window));
+        // Its tooltip shows at once (a 100 ms fade from when focus arrived).
+        let j = self.bar_focus.filter(|&j| j < 3);
+        match (j, self.tip_focus) {
+            (Some(j), Some((k, _))) if j == k => {}
+            (Some(j), _) => {
+                self.tip_focus = Some((j, self.now));
+                self.hold(0.12);
             }
+            (None, _) => self.tip_focus = None,
         }
     }
 
@@ -224,6 +266,8 @@ impl DetentApp {
         } else {
             ((self.now - t0) / 0.35).clamp(0.0, 1.0) as f32
         };
+        // CSS `transition: opacity .35s`: the default `ease` timing.
+        let k = crate::geom::css_ease(k);
         let a = if on { k } else { 1.0 - k };
         if a <= 0.0 {
             return None;
@@ -252,7 +296,7 @@ fn tooltip(name: &'static str, v: f32, t: &crate::theme::Theme) -> impl IntoElem
             .py(px(4.0))
             .rounded(px(7.0))
             .bg(t.plate)
-            .shadow(t.bead_shadow())
+            .shadow(t.tip_shadow())
             .text_size(px(12.0))
             .line_height(px(16.0))
             .font_weight(FontWeight::MEDIUM)

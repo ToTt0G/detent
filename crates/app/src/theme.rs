@@ -145,7 +145,22 @@ impl Theme {
         ]
     }
 
-    /// The smaller shadow of the undo bead and tooltips.
+    /// A toolbar tooltip's shadow, as the prototype draws it:
+    /// `0 0 0 1px edge, 0 8px 16px -10px shadow`.
+    pub(crate) fn tip_shadow(&self) -> Vec<BoxShadow> {
+        vec![
+            shadow(self.edge, 0.0, 0.0, 1.0),
+            BoxShadow {
+                color: self.shadow,
+                offset: point(px(0.), px(8.)),
+                blur_radius: px(8.), // CSS blur 16
+                spread_radius: px(-10.),
+                inset: false,
+            },
+        ]
+    }
+
+    /// The smaller shadow of the undo bead.
     pub(crate) fn bead_shadow(&self) -> Vec<BoxShadow> {
         vec![
             shadow(self.edge, 0.0, 0.0, 1.0),

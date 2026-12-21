@@ -252,6 +252,22 @@ impl DetentApp {
 
     // ---------- settings ----------
 
+    /// How far switch `name`'s last flip has got: the knob slides over
+    /// 160 ms (`--ease`), the track's colour over 150 ms (CSS `ease`).
+    fn switch_flip(&self, name: &str) -> (f32, f32) {
+        match self.sw_flip {
+            Some((n, t0)) if n == name && !self.reduce => {
+                #[allow(clippy::cast_possible_truncation, reason = "seconds")]
+                let dt = (self.now - t0) as f32;
+                (
+                    crate::geom::ease((dt / 0.16).clamp(0.0, 1.0)),
+                    crate::geom::css_ease(dt / 0.15),
+                )
+            }
+            _ => (1.0, 1.0),
+        }
+    }
+
     fn render_settings(&mut self, cx: &mut Context<'_, Self>) -> impl IntoElement + use<> {
         let t = self.theme;
         let mut col = div()
@@ -271,8 +287,9 @@ impl DetentApp {
                 .aria_toggled(if on { Toggled::True } else { Toggled::False })
                 .track_focus(&f)
                 .child(name)
-                .child(switch(on, &t))
+                .child(switch(on, this.switch_flip(name), &t))
                 .on_click(cx.listener(move |this, _, _, cx| {
+                    this.sync();
                     match name {
                         "Restore point" => this.settings.restore_point ^= true,
                         "Driver packs" => {
@@ -287,6 +304,7 @@ impl DetentApp {
                         }
                         _ => this.settings.auto_update ^= true,
                     }
+                    this.sw_flip = Some((name, this.now));
                     this.settings_changed();
                     cx.notify();
                 }))
@@ -865,11 +883,10 @@ impl DetentApp {
             .bg(t.plate)
             .shadow(vec![shadow(t.p_line, 0.0, 1.0, 0.0)])
             .child(
-                div()
-                    .font_family(fonts::NUM)
+                crate::dial::tracked(&head_text, 22.0, -0.02)
+                    .font_family(fonts::NUM_TEXT)
                     .font_weight(FontWeight::MEDIUM)
-                    .text_size(px(22.0))
-                    .child(head_text),
+                    .text_size(px(22.0)),
             )
             .when(pend > 0 && can_add, |e| {
                 e.child(
@@ -1457,22 +1474,34 @@ fn pill_btn(id: &'static str, t: &Theme) -> Stateful<Div> {
         .hover(|s| s.bg(gpui::hsla(0.0, 0.0, 0.5, 0.2)))
 }
 
-fn switch(on: bool, t: &Theme) -> impl IntoElement + use<> {
+/// A switch; `flip` is how far its last flip has got (slide, colour), 1 at
+/// rest.
+fn switch(on: bool, flip: (f32, f32), t: &Theme) -> impl IntoElement + use<> {
+    let (slide, tint) = flip;
+    let (from, to) = if on { (t.pend, t.ok) } else { (t.ok, t.pend) };
     div()
         .flex_none()
         .relative()
         .w(px(36.0))
         .h(px(20.0))
         .rounded(px(10.0))
-        .bg(if on { t.ok } else { t.pend })
+        .bg(crate::theme::mix(from, to, tint))
         .child(
             div()
                 .absolute()
                 .top(px(3.0))
-                .left(px(if on { 19.0 } else { 3.0 }))
+                .left(px(if on {
+                    3.0 + 16.0 * slide
+                } else {
+                    19.0 - 16.0 * slide
+                }))
                 .size(px(14.0))
                 .rounded_full()
                 .bg(t.plate)
-                .shadow(vec![shadow(gpui::hsla(0.0, 0.0, 0.0, 0.25), 0.0, 1.0, 0.0)]),
+                // CSS `0 1px 2px` (GPUI's blur radius is a sigma: half).
+                .shadow(vec![gpui::BoxShadow {
+                    blur_radius: px(1.0),
+                    ..shadow(gpui::hsla(0.0, 0.0, 0.0, 0.25), 0.0, 1.0, 0.0)
+                }]),
         )
 }

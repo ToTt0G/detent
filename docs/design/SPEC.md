@@ -437,13 +437,15 @@ Hash states (prototype contract): `#idle` `#scanning` `#results` `#detail` `#ins
 | seal | rate 6 | exponential |
 | up-to-date ring fill | rate 4.5 | exponential |
 | slot text change | 120 ms rise from 3 px | `ease` |
-| plate ↔ panel morph | 440 ms (front fades out over 120 ms; panel fades in over 200 ms after 200 ms) | `ease` |
+| plate ↔ panel morph | 440 ms (front fades out over 120 ms, back in over 200 ms; panel fades in over 200 ms after 200 ms, out over 150 ms; slot out and in over 200 ms) | `ease` (the fades: CSS `ease`) |
 | chevron | 160 ms | `ease` |
 | list mark, button hover | 100 ms | linear |
 | undo bead | 250 ms spring, after 300 ms | `cubic-bezier(.3, 1.4, .5, 1)` |
 | echo | 900 ms | linear |
 | restart pulse | 2.1 s (2 cycles), then hold | cosine |
-| veil | 350 ms | linear |
+| veil | 350 ms | CSS `ease` |
+| settings switch | knob slides 160 ms; track colour 150 ms | `ease`; CSS `ease` |
+| tooltip | 100 ms rise from 3 px, after 450 ms on hover (at once on keyboard focus) | CSS `ease` |
 
 Queueing many at once: each arc pops 30 ms after the previous (capped at 300 ms; no pop above 60 items).
 
@@ -508,4 +510,11 @@ Choices made while wiring the app to the real PC (2026-12-21). They extend the s
 - **Backups.** `Back up drivers` and `Restore backup` are shown only where a backup can really be made (the fake backend today); the helper has no backup request yet.
 - **Extension drivers** (`Class=Extension`) install beside a device's own driver, and are never shown as a change, or a downgrade, of the function driver's version. A new extension shows as new: no old version (the dotted circle in the list, the "missing" dots on the arc). An update of an installed extension from the same provider reads old → new like any driver, from that extension's version. A device can have one function-driver arc and one extension arc.
 - **Driver packs switch.** It reads on only when packs are on and there is a folder to search; the default settings (packs on, no folders) show it off with no folder rows.
+- **Fidelity pass (2026-12-21).** Matching the app to the prototype frame by frame settled these (see `FIDELITY.md` for what GPUI cannot match):
+  - "CSS `ease`" is the browser's `ease` keyword, cubic-bezier(.25, .1, .25, 1); the prototype's fades with no timing function use it (veil, front, panel, slot, tooltip, switch colour). `ease` in §10 is still cubic-bezier(.2, .7, .2, 1).
+  - Labels hide at once when a panel opens (the plate covers them in the prototype).
+  - Nothing has focus at launch: the first Tab goes to Settings, as in the prototype.
+  - Tooltips take the prototype's own shadow (1 px edge, 0 8 px 16 px −10 px), not the bead's (§2).
+  - After a restart the done seal waits 420 ms before closing.
+  - A label's version and source wrap onto two lines when they don't fit beside the dial (CSS `white-space: normal` on `.dv`); the wrapped source keeps its 8 px indent.
 - **Unknown sizes.** A size the source does not give (0) is not shown at all (no `<1 MB`, no `0 B`).

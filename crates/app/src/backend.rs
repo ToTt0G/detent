@@ -170,24 +170,15 @@ fn on_thread<T: Send + 'static>(
 /// The helper connection, or one that explains why there is none.
 fn helper_client() -> HelperClient {
     #[cfg(windows)]
-    {
-        match detent_ipc::client::PipeConnector::new() {
-            Ok(c) => return HelperClient::new(Arc::new(c), ClientKind::App),
-            Err(e) => {
-                return HelperClient::new(
-                    Arc::new(NoHelper(format!(
-                        "Can\u{2019}t reach Detent\u{2019}s helper: {e}"
-                    ))),
-                    ClientKind::App,
-                );
-            }
-        }
-    }
+    let connector: Arc<dyn Connector> = match detent_ipc::client::PipeConnector::new() {
+        Ok(c) => Arc::new(c),
+        Err(e) => Arc::new(NoHelper(format!(
+            "Can\u{2019}t reach Detent\u{2019}s helper: {e}"
+        ))),
+    };
     #[cfg(not(windows))]
-    HelperClient::new(
-        Arc::new(NoHelper("Installing needs Windows".into())),
-        ClientKind::App,
-    )
+    let connector: Arc<dyn Connector> = Arc::new(NoHelper("Installing needs Windows".into()));
+    HelperClient::new(connector, ClientKind::App)
 }
 
 /// A connector that can't connect (no pipe on this PC).

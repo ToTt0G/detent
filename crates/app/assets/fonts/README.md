@@ -10,6 +10,8 @@ Latin-subset instances of two variable fonts, made by `build-fonts.sh`.
 | `InstrumentSans-SemiBold.ttf` | Instrument Sans 600 | same | same |
 | `BricolageGrotesque-Medium.ttf` | Bricolage Grotesque 500, opsz 96 | `ofl/bricolagegrotesque/BricolageGrotesque[opsz,wdth,wght].ttf` | SIL OFL 1.1 ([OFL-BricolageGrotesque.txt](OFL-BricolageGrotesque.txt)) |
 | `BricolageGrotesque-SemiBold.ttf` | Bricolage Grotesque 600, opsz 14 | same | same |
+| `BricolageGrotesque-Regular.ttf` | Bricolage Grotesque 400, opsz 96 | same | same |
+| `BricolageGrotesqueText-Medium.ttf` | Bricolage Grotesque **Text** 500, opsz 22 | same | same |
 
 Copyright: © The Instrument Sans Project Authors; © The Bricolage Grotesque
 Project Authors. Neither font declares a Reserved Font Name, so the modified
@@ -17,8 +19,11 @@ Project Authors. Neither font declares a Reserved Font Name, so the modified
 texts above must ship with the app (packaging: include both OFL files).
 
 Why static instances? GPUI cannot set variation axes, and SPEC §3 uses only these
-five weight/optical-size pairs. The 400 Bricolage weight the prototype uses for
-the knob's `~`/`<` prefix is drawn with the 500 instance.
+weight/optical-size pairs: the knob's numerals (500, opsz 96) and their `~`/`<`
+prefix (400, opsz 96), small numerals (600, opsz 14) and the list head's 22 px
+count (500, opsz 22, as browsers pick opsz = font size). That last one has its
+own family name, `Bricolage Grotesque Text`, because a family can hold only one
+500 instance.
 
 The script also rewrites each file's family/style names (legacy, typographic and
 WWS: `Bricolage Grotesque` / `Medium`) and drops the STAT table. The instancer

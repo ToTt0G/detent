@@ -28,7 +28,7 @@ use futures::{StreamExt, channel::mpsc};
 use gpui::{App, Context, FocusHandle, Focusable, KeyDownEvent, ScrollHandle, Task, Window};
 
 use crate::{
-    anim::{ArcAnim, LabelAnim, Seeker, Settle},
+    anim::{ArcAnim, LabelAnim, Seeker, Settle, Tween},
     backend::Backend,
     geom::{self, Columns, Dims, Key, LabelPos, Layout, LayoutParams, Level, Side},
     model::{Activate, Effect, KnobAction, Mode, Model, St},
@@ -161,6 +161,9 @@ pub(crate) struct DetentApp {
     pub ring_full_t: f32,
     pub ring_alpha: f32,
     pub echo_at: Option<f64>,
+    /// After a restart the ring shows its gaps for 420 ms before it seals
+    /// (and the echo follows 520 ms later), as the veil lifts.
+    pub seal_after: f64,
     pub restart_at: f64,
     pub rest: Layout,
     pub level: Level,
@@ -187,6 +190,11 @@ pub(crate) struct DetentApp {
     pub rove: Option<Key>,
     pub knob_hot: bool,
     pub knob_focus_visible: bool,
+    /// The title-bar button with keyboard focus (0–2 toolbar, 3 Minimize,
+    /// 4 Close), for its focus ring.
+    pub bar_focus: Option<usize>,
+    /// Toolbar tooltip shown by keyboard focus: (button, since).
+    pub tip_focus: Option<(usize, f64)>,
     knob_focused: bool,
     /// A key has been pressed in this window. GPUI reports "last input was
     /// keyboard" before any input at all, which would light focus rings and
@@ -205,6 +213,9 @@ pub(crate) struct DetentApp {
     pub knob_fill: f32,
     pub knob_alt: f32,
     pub knob_scale: f32,
+    knob_fill_tw: Tween,
+    knob_alt_tw: Tween,
+    knob_scale_tw: Tween,
     pub slot_text: String,
     pub slot_at: f64,
     pub bead_since: Option<f64>,
@@ -264,6 +275,8 @@ pub(crate) struct DetentApp {
     pub hist_busy: bool,
     pub backup_flash: Option<f64>,
     pub backup_busy: bool,
+    /// The settings switch last flipped, and when (its knob slides 160 ms).
+    pub sw_flip: Option<(&'static str, f64)>,
     pub app_update: AppUpdate,
     pub update_dot_at: f64,
     pub version: String,
@@ -351,6 +364,7 @@ impl DetentApp {
             ring_full_t: 0.0,
             ring_alpha: 1.0,
             echo_at: None,
+            seal_after: f64::NEG_INFINITY,
             restart_at: -10.0,
             rest: Layout::default(),
             level: Level::Drivers,
@@ -371,6 +385,8 @@ impl DetentApp {
             rove: None,
             knob_hot: false,
             knob_focus_visible: false,
+            bar_focus: None,
+            tip_focus: None,
             knob_focused: false,
             key_seen: false,
             ring_focused: false,
@@ -384,6 +400,9 @@ impl DetentApp {
             knob_fill: 0.0,
             knob_alt: 0.0,
             knob_scale: 1.0,
+            knob_fill_tw: Tween::new(0.0, 0.24, geom::ease),
+            knob_alt_tw: Tween::new(0.0, 0.14, geom::css_ease),
+            knob_scale_tw: Tween::new(1.0, 0.14, geom::ease),
             slot_text: String::new(),
             slot_at: -10.0,
             bead_since: None,
@@ -428,6 +447,7 @@ impl DetentApp {
             hist_busy: false,
             backup_flash: None,
             backup_busy: false,
+            sw_flip: None,
             app_update: AppUpdate::None,
             update_dot_at: -10.0,
             version: env!("CARGO_PKG_VERSION").to_owned(),
@@ -444,7 +464,10 @@ impl DetentApp {
             // Out of the first scan's way.
             app.at(20.0, Timer::UpdateCheck);
         }
-        app.focus.knob.focus(window, cx);
+        // Like the prototype, nothing has focus at launch: the first Tab
+        // lands on Settings (the title bar comes first), and keys still
+        // reach the root.
+        app.focus.root.focus(window, cx);
         app
     }
 
@@ -635,7 +658,11 @@ impl DetentApp {
                 if mode == Mode::UpToDate {
                     self.ring_full_t = 1.0;
                 }
-                let d = self.ms(0.52);
+                let wait = (self.seal_after - self.now).max(0.0);
+                if wait > 0.0 {
+                    self.at(wait, Timer::Redraw);
+                }
+                let d = self.ms(wait + 0.52);
                 self.at(d, Timer::Echo);
             }
             Mode::Results if was == Mode::Scanning => self.arm_app_update(),
@@ -754,12 +781,15 @@ impl DetentApp {
         }
         self.m.tick_install(now);
 
-        let seal_t = if self.m.mode == Mode::Done && self.m.sealable() {
+        let seal_t = if self.m.mode == Mode::Done && self.m.sealable() && now >= self.seal_after {
             1.0
         } else {
             0.0
         };
         st.go(&mut self.seal, seal_t, dt, 6.0, snap);
+        if !self.reduce && self.sw_flip.is_some_and(|(_, t0)| now - t0 < 0.16) {
+            st.moving = true;
+        }
         let seek_t = if self.m.mode == Mode::Scanning && self.seeker.is_some_and(|s| s.on) {
             #[allow(clippy::cast_precision_loss, reason = "small counts")]
             let v = (360.0 / (self.found as f32 + 1.0)).clamp(16.0, 360.0);
@@ -882,13 +912,15 @@ impl DetentApp {
         } else {
             0.0
         };
-        st.go(&mut self.knob_fill, fill, dt, 16.0, snap);
+        // CSS: background .24s var(--ease).
+        self.knob_fill = self.knob_fill_tw.go(fill, now, snap, &mut st);
         let alt = if knob.alt.is_some() && engaged {
             1.0
         } else {
             0.0
         };
-        st.go(&mut self.knob_alt, alt, dt, 22.0, snap);
+        // CSS: opacity .14s (ease), transform .14s var(--ease).
+        self.knob_alt = self.knob_alt_tw.go(alt, now, snap, &mut st);
         let scale = if self.knob_down && !knob.disabled {
             0.97
         } else if self.knob_hot && knob.go {
@@ -896,7 +928,8 @@ impl DetentApp {
         } else {
             1.0
         };
-        st.go(&mut self.knob_scale, scale, dt, 24.0, snap);
+        // CSS: transform .14s var(--ease).
+        self.knob_scale = self.knob_scale_tw.go(scale, now, snap, &mut st);
 
         // Slot and bead.
         let slot = self.slot_words();
@@ -1255,11 +1288,15 @@ impl DetentApp {
         self.ring_full = 0.0;
         self.ring_full_t = 0.0;
         self.seek_v = 360.0;
+        // The prototype rebuilds the ring here and snaps that frame: the
+        // seeker appears at full size (then pulses) and the knob's scan
+        // track is there at once.
         self.seeker = Some(Seeker {
             a: -86.0,
-            size: 0.0,
+            size: 1.0,
             on: true,
         });
+        self.scan_a = 1.0;
         self.found = 0;
         self.scan_p = 0.0;
         self.scan_t = 0.0;
@@ -1781,6 +1818,7 @@ impl DetentApp {
                 app.veil = Some((app.now, false));
                 app.hold(0.4);
                 if ok {
+                    app.seal_after = app.now + app.ms(0.42);
                     app.m.restarted();
                 }
                 cx.notify();

@@ -7,8 +7,10 @@
 #   bricolagegrotesque/BricolageGrotesque[opsz,wdth,wght].ttf
 # GPUI cannot set variation axes, so we bake the instances SPEC §3 uses:
 #   Instrument Sans 400 / 500 / 600 (wdth 100)
-#   Bricolage Grotesque 500 at opsz 96 (knob numerals) and 600 at opsz 14
-#   (small numerals: queue numbers, list numbers)
+#   Bricolage Grotesque 500 and 400 at opsz 96 (knob numerals and their
+#   `~`/`<` prefix), 600 at opsz 14 (small numerals: queue numbers, list
+#   numbers), and 500 at opsz 22 as the separate family "Bricolage Grotesque
+#   Text" (the list head's 22 px count: browsers pick opsz = font size)
 # Needs python3-fonttools (fontTools.subset, fontTools.varLib.instancer).
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -24,9 +26,12 @@ curl -fsSL -o OFL-BricolageGrotesque.txt "$base/bricolagegrotesque/OFL.txt"
 # Latin + the punctuation and symbols the UI shows (…, –, →, ×, ✓ are drawn as
 # paths, but keep the text forms for data such as device names).
 unicodes="U+0020-007E,U+00A0-00FF,U+0131,U+0152-0153,U+02C6,U+02DA,U+02DC,U+2013-2014,U+2018-201E,U+2022,U+2026,U+2030,U+2039-203A,U+20AC,U+2122,U+2190-2193,U+2212"
-inst() { # src out axes...
+inst() { # src out axes... (NONAMES=1: skip --update-name-table, for an
+  # optical size with no STAT value; names() below sets the names anyway)
   local src=$1 out=$2; shift 2
-  python3 -m fontTools.varLib.instancer "$src" "$@" --update-name-table -q -o "$work/i.ttf"
+  local upd=--update-name-table
+  [ -n "${NONAMES:-}" ] && upd=
+  python3 -m fontTools.varLib.instancer "$src" "$@" $upd -q -o "$work/i.ttf"
   python3 -m fontTools.subset "$work/i.ttf" --unicodes="$unicodes" --layout-features='kern,liga,tnum,lnum,case' \
     --name-IDs='*' --name-languages='*' --output-file="$out"
 }
@@ -57,9 +62,13 @@ inst "$work/inst.ttf" InstrumentSans-Medium.ttf wght=500 wdth=100
 inst "$work/inst.ttf" InstrumentSans-SemiBold.ttf wght=600 wdth=100
 inst "$work/bric.ttf" BricolageGrotesque-Medium.ttf wght=500 wdth=100 opsz=96
 inst "$work/bric.ttf" BricolageGrotesque-SemiBold.ttf wght=600 wdth=100 opsz=14
+inst "$work/bric.ttf" BricolageGrotesque-Regular.ttf wght=400 wdth=100 opsz=96
+NONAMES=1 inst "$work/bric.ttf" BricolageGrotesqueText-Medium.ttf wght=500 wdth=100 opsz=22
 names InstrumentSans-Regular.ttf 'Instrument Sans' Regular
 names InstrumentSans-Medium.ttf 'Instrument Sans' Medium
 names InstrumentSans-SemiBold.ttf 'Instrument Sans' SemiBold
 names BricolageGrotesque-Medium.ttf 'Bricolage Grotesque' Medium
 names BricolageGrotesque-SemiBold.ttf 'Bricolage Grotesque' SemiBold
+names BricolageGrotesque-Regular.ttf 'Bricolage Grotesque' Regular
+names BricolageGrotesqueText-Medium.ttf 'Bricolage Grotesque Text' Medium
 ls -l ./*.ttf

@@ -297,7 +297,7 @@ impl DetentApp {
         let d = self.dims;
         let t = self.theme;
         let scene = self.scene();
-        let front = (1.0 - self.panel_amount()).clamp(0.0, 1.0);
+        let front = self.front_opacity();
         let mut stage = div()
             .relative()
             .flex_1()
@@ -314,13 +314,21 @@ impl DetentApp {
                 .left_0()
                 .size_full(),
             );
-        if front > 0.01 {
+        if front > 0.001 {
             stage = stage
                 .child(self.render_ring_a11y(cx))
                 .child(self.render_knob(front, cx))
-                .child(self.render_bead(front, cx))
-                .children(self.render_labels(window, cx))
-                .child(self.render_slot(front));
+                .child(self.render_bead(front, cx));
+        }
+        // The names hide at once when a panel opens (CSS visibility).
+        if self.panel.is_none() {
+            stage = stage.children(self.render_labels(window, cx));
+        } else {
+            self.lab_rects.clear();
+        }
+        let slot = self.slot_opacity();
+        if slot > 0.001 {
+            stage = stage.child(self.render_slot(slot));
         }
         stage
             .child(self.render_live())
@@ -806,6 +814,19 @@ impl DetentApp {
                 let skippable = m.ids_of(k).iter().any(|&i| m.skippable(i));
                 if let Key::Driver(i) = k {
                     let dr = &m.drivers[i];
+                    let vr_w = measure(
+                        window,
+                        dr.from.as_deref().unwrap_or("\u{2013}"),
+                        12.0,
+                        FontWeight::NORMAL,
+                    ) + 21.0
+                        + measure(window, &dr.to, 12.0, FontWeight::MEDIUM);
+                    let src_w = measure(window, dr.source, 12.0, FontWeight::NORMAL);
+                    // The prototype puts a space and an 8 px margin between
+                    // them (on the source; on the version on the left side).
+                    let gap = 8.0 + measure(window, "x x", 12.0, FontWeight::NORMAL)
+                        - measure(window, "xx", 12.0, FontWeight::NORMAL);
+                    let dv_wraps = !failed && vr_w + gap + src_w > max_w;
                     let line2: AnyElement = if failed {
                         div()
                             .text_color(t.red)
@@ -836,25 +857,30 @@ impl DetentApp {
                                     .child(dr.to.clone()),
                             );
                         let src = div().opacity(o).child(dr.source);
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(8.0))
-                            .child(vr)
-                            .child(src)
-                            .into_any_element()
+                        // The prototype's version and source wrap onto two
+                        // lines when they don't fit beside each other.
+                        let row = div().flex().items_center();
+                        if dv_wraps {
+                            row.flex_col()
+                                .map(|e| {
+                                    if p.side == Side::Left {
+                                        e.items_end()
+                                    } else {
+                                        e.items_start()
+                                    }
+                                })
+                                .child(vr.when(p.side == Side::Left, |e| e.ml(px(8.0))))
+                                .child(src.when(p.side == Side::Right, |e| e.ml(px(8.0))))
+                                .into_any_element()
+                        } else {
+                            row.gap(px(gap)).child(vr).child(src).into_any_element()
+                        }
                     };
-                    width = width.max(
-                        measure(
-                            window,
-                            dr.from.as_deref().unwrap_or("\u{2013}"),
-                            12.0,
-                            FontWeight::NORMAL,
-                        ) + 21.0
-                            + measure(window, &dr.to, 12.0, FontWeight::MEDIUM)
-                            + 8.0
-                            + measure(window, dr.source, 12.0, FontWeight::NORMAL),
-                    );
+                    width = width.max(if dv_wraps {
+                        vr_w.max(src_w) + 8.0
+                    } else {
+                        vr_w + gap + src_w
+                    });
                     lines = lines.child(
                         div()
                             .mt(px(1.0))
@@ -864,7 +890,7 @@ impl DetentApp {
                             .text_color(t.mute)
                             .child(line2),
                     );
-                    height += 17.0;
+                    height += if dv_wraps { 33.0 } else { 17.0 };
                 }
                 if hot && skippable && self.panel.is_none() {
                     let all = m
@@ -921,17 +947,43 @@ impl DetentApp {
         if self.panel.is_some() { e } else { 1.0 - e }
     }
 
-    /// Panel content opacity: out over 120 ms; in over 200 ms after 200 ms.
+    /// Panel content opacity (CSS `ease`): in over 200 ms after 200 ms; out
+    /// over 150 ms.
     pub(crate) fn panel_opacity(&self) -> f32 {
         if self.reduce {
             return if self.panel.is_some() { 1.0 } else { 0.0 };
         }
-        let dt = self.now - self.morph_at;
-        #[allow(clippy::cast_possible_truncation, reason = "a fraction")]
+        #[allow(clippy::cast_possible_truncation, reason = "seconds")]
+        let dt = (self.now - self.morph_at) as f32;
         if self.panel.is_some() {
-            ((dt - 0.2) / 0.2).clamp(0.0, 1.0) as f32
+            geom::css_ease((dt - 0.2) / 0.2)
         } else {
-            (1.0 - dt / 0.12).clamp(0.0, 1.0) as f32
+            1.0 - geom::css_ease(dt / 0.15)
+        }
+    }
+
+    /// The dial's face (knob, bead) while a panel opens or closes (CSS
+    /// `ease`): it fades out over the first 120 ms of the morph and back in
+    /// over 200 ms, both starting at once; the plate keeps morphing.
+    pub(crate) fn front_opacity(&self) -> f32 {
+        self.morph_fade(0.12, 0.2)
+    }
+
+    /// The slot under the dial: out and in over 200 ms (CSS `ease`).
+    pub(crate) fn slot_opacity(&self) -> f32 {
+        self.morph_fade(0.2, 0.2)
+    }
+
+    fn morph_fade(&self, out_s: f32, in_s: f32) -> f32 {
+        if self.reduce {
+            return if self.panel.is_some() { 0.0 } else { 1.0 };
+        }
+        #[allow(clippy::cast_possible_truncation, reason = "seconds")]
+        let dt = (self.now - self.morph_at) as f32;
+        if self.panel.is_some() {
+            1.0 - geom::css_ease(dt / out_s)
+        } else {
+            geom::css_ease(dt / in_s)
         }
     }
 }
@@ -979,16 +1031,27 @@ fn skip_button(
         }))
 }
 
+/// `text` as a row of one-glyph boxes, each followed by `em`·size of extra
+/// space: CSS `letter-spacing` (GPUI has no tracking). Like CSS, the space
+/// also follows the last glyph. Kerning between the glyphs is lost, which
+/// tabular numerals don't use anyway.
+pub(crate) fn tracked(text: &str, size: f32, em: f32) -> Div {
+    let mut row = div().flex().flex_row();
+    for ch in text.chars() {
+        row = row.child(div().mr(px(em * size)).child(ch.to_string()));
+    }
+    row
+}
+
 /// The knob's content for one face.
 fn knob_face(face: &Face, d: f32, cs: f32, fg: Hsla, t: &Theme, lift: bool) -> Div {
     let num = |text: &str, size: f32, color: Hsla| {
-        div()
+        tracked(text, size, -0.04)
             .font_family(fonts::NUM)
             .font_weight(FontWeight::MEDIUM)
             .text_size(px(size))
             .line_height(px(size))
             .text_color(color)
-            .child(text.to_owned())
     };
     let size_for = |text: &str| {
         let n = text.chars().count();
@@ -1003,9 +1066,11 @@ fn knob_face(face: &Face, d: f32, cs: f32, fg: Hsla, t: &Theme, lift: bool) -> D
     };
     let big = d * 0.13 * cs;
     let word = |w: &'static str| {
+        // The knob's content has CSS `line-height: 1`.
         div()
             .mt(px(8.0 * cs))
             .text_size(px(13.0 * cs))
+            .line_height(px(13.0 * cs))
             .font_weight(FontWeight::SEMIBOLD)
             .child(w)
     };
@@ -1035,16 +1100,25 @@ fn knob_face(face: &Face, d: f32, cs: f32, fg: Hsla, t: &Theme, lift: bool) -> D
                 .child(
                     div()
                         .flex()
-                        .items_baseline()
+                        .items_start()
                         .min_h(px(size))
                         .child(
+                            // CSS aligns the half-size prefix (its own
+                            // line box: line-height 1) on the numeral's
+                            // baseline. GPUI's flex has no baseline
+                            // alignment, so place it by the metrics: a
+                            // Bricolage line box of height h has its baseline
+                            // h·(1 + ascent − descent)/2 from the top
+                            // (0.93, 0.27), so the prefix's top sits
+                            // size·(1 + 0.93 − 0.27)/4 below the numeral's.
                             div()
+                                .mt(px(size * 0.415))
                                 .mr(px(size * 0.03))
                                 .opacity(0.7)
                                 .font_family(fonts::NUM)
-                                .font_weight(FontWeight::MEDIUM)
+                                .font_weight(FontWeight::NORMAL)
                                 .text_size(px(size * 0.5))
-                                .line_height(px(size))
+                                .line_height(px(size * 0.5))
                                 .child(p.to_owned()),
                         )
                         .when(!n.is_empty(), |e| e.child(num(n, size, fg))),
@@ -1053,6 +1127,7 @@ fn knob_face(face: &Face, d: f32, cs: f32, fg: Hsla, t: &Theme, lift: bool) -> D
                     div()
                         .mt(px(4.0 * cs))
                         .text_size(px(13.0 * cs))
+                        .line_height(px(13.0 * cs))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(if lift { fg } else { mix(t.p_mute, fg, 0.0) })
                         .child(unit.clone()),
@@ -1145,7 +1220,8 @@ fn paint_scene(
         let pts = geom::leader(c, l.m, r0, d.d / 2.0 + 14.0, l.end, l.vis * (2.0 - l.vis));
         let a = ra * l.vis * if l.hot { 0.8 } else { 0.36 };
         p.stroke_cap(window, &pts, false, 1.0, al(t.ink, a), gpui::LineCap::Butt);
-        p.disc(window, pts[0], 1.6, al(t.p_ink, ra * l.vis));
+        // The prototype fills the dot under the line's own alpha.
+        p.disc(window, pts[0], 1.6, al(t.ink, a));
     }
 
     // Arcs; a finished ring is one seamless circle.

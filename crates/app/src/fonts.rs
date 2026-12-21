@@ -10,15 +10,20 @@ use gpui::{App, Font, FontFallbacks, FontFeatures, FontStyle, FontWeight, Shared
 
 /// Family of every piece of text.
 pub(crate) const TEXT: &str = "Instrument Sans";
-/// Family of numerals (knob count, ETA, queue numbers, list head).
+/// Family of numerals (knob count and ETA at opsz 96, queue numbers at opsz 14).
 pub(crate) const NUM: &str = "Bricolage Grotesque";
+/// Bricolage Grotesque at opsz 22, for the list head's 22 px count: browsers
+/// set the optical size to the font size, and opsz 96 there reads too tight.
+pub(crate) const NUM_TEXT: &str = "Bricolage Grotesque Text";
 
-const FILES: [&[u8]; 5] = [
+const FILES: [&[u8]; 7] = [
     include_bytes!("../assets/fonts/InstrumentSans-Regular.ttf"),
     include_bytes!("../assets/fonts/InstrumentSans-Medium.ttf"),
     include_bytes!("../assets/fonts/InstrumentSans-SemiBold.ttf"),
     include_bytes!("../assets/fonts/BricolageGrotesque-Medium.ttf"),
     include_bytes!("../assets/fonts/BricolageGrotesque-SemiBold.ttf"),
+    include_bytes!("../assets/fonts/BricolageGrotesque-Regular.ttf"),
+    include_bytes!("../assets/fonts/BricolageGrotesqueText-Medium.ttf"),
 ];
 
 /// Registers the bundled fonts with GPUI's text system.
