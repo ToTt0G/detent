@@ -342,11 +342,12 @@ trusted no more than a driver pack.
   names (case-insensitive), at most 20 000 entries, 2 GiB a file and 6 GiB in
   all, counted as written. The manifest (`detent-bundle.json`) must name
   this offer and its INF (or, for a vendor package, several, at most 256,
-  every path held to the same rules). The INF installed is the first that
-  passes every driver-package check above (INF facts including the
-  device's hardware id on a model line for this Windows, catalog `OSAttr`,
-  file hashes, `WinVerifyTrust`, signer from the certificate, policy,
-  read-back); none passing installs nothing.
+  every path held to the same rules). The INF used is the first whose
+  facts match the offer (version, date, provider, class, the device's
+  hardware id on a model line for this Windows) and whose catalog's
+  `OSAttr` fits; none matching installs nothing. That INF then goes through
+  every other driver-package check above (file hashes, `WinVerifyTrust`,
+  signer from the certificate, policy, read-back).
 - **Policy** treats depot drivers like driver packs for boot-critical
   storage (Windows Update only) and refuses firmware from a depot.
 
