@@ -8,6 +8,7 @@
 //! update-selftest feed    <releases.win.json> <.minisig> # compiled-in keys
 //! update-selftest package <nupkg> <feed> <sig> [--current X.Y.Z]
 //! update-selftest hook    <arg>                          # is it a Velopack hook?
+//! update-selftest input   <path>                         # would the helper open it as an input?
 //! ```
 
 #![allow(clippy::print_stdout, reason = "a test tool prints its verdict")]
@@ -99,6 +100,12 @@ fn main() -> ExitCode {
             })();
             verdict("package", r)
         }
+        "input" => verdict(
+            "input",
+            apply::selftest_open_input(Path::new(a(1)))
+                .map(|n| format!("{} opened as a local disk file ({n} bytes)", a(1)))
+                .map_err(|e| e.to_string()),
+        ),
         "hook" => {
             let is = detent_update::is_velopack_hook(Some(std::ffi::OsStr::new(a(1))));
             verdict("hook", Ok(format!("{:?} is a Velopack hook: {is}", a(1))))

@@ -284,6 +284,18 @@ fn open_input_file(src: &Path) -> Result<std::fs::File, UpdateError> {
     }
 }
 
+/// Test hook for `update-selftest input` (Windows dry runs): opens `path`
+/// exactly as the elevated helper opens a caller-supplied input (path
+/// shape, no links, `SECURITY_IDENTIFICATION`, disk files only) and returns
+/// its length. Reads nothing else and writes nothing.
+#[doc(hidden)]
+pub fn selftest_open_input(path: &Path) -> Result<u64, UpdateError> {
+    let f = open_input_file(path)?;
+    f.metadata()
+        .map(|m| m.len())
+        .map_err(|e| UpdateError::io(path, e))
+}
+
 fn read_capped(path: &Path, limit: u64) -> Result<Vec<u8>, UpdateError> {
     use std::io::Read;
     let f = std::fs::File::open(path).map_err(|e| UpdateError::io(path, e))?;
@@ -575,6 +587,11 @@ mod imp {
     /// Admins & SYSTEM full; Users read-only (so the app can read `last-error.txt`).
     const STAGING_BASE_SDDL: &str =
         "O:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)";
+    /// One attempt's folder: admins & SYSTEM only. The helper copies files
+    /// the (unelevated) caller names, as administrator, before it has
+    /// verified them: Users must not be able to read those copies, or the
+    /// helper would hand them files only administrators may read.
+    const ATTEMPT_SDDL: &str = "O:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
     const TRUSTED_OWNERS: [&str; 3] = [
         "S-1-5-18",                                                       // SYSTEM
         "S-1-5-32-544",                                                   // Administrators
@@ -797,6 +814,21 @@ mod imp {
             }
         }
         Ok(())
+    }
+
+    /// Creates `dir` with `sddl`; fails if anything already has that name.
+    fn create_dir_with_sddl(dir: &Path, sddl: &str) -> Result<(), UpdateError> {
+        let sd = OwnedSd::from_sddl(sddl)?;
+        let sa = SECURITY_ATTRIBUTES {
+            nLength: crate::authenticode::cb::<SECURITY_ATTRIBUTES>(),
+            lpSecurityDescriptor: sd.0.0,
+            bInheritHandle: false.into(),
+        };
+        let name = HSTRING::from(dir.as_os_str());
+        // SAFETY: `name` is NUL-terminated and `sa` + `sd` outlive the call.
+        unsafe { CreateDirectoryW(&name, Some(&raw const sa)) }.map_err(|e| {
+            UpdateError::Apply(format!("creating {}: {e}", dir.display()))
+        })
     }
 
     fn is_regular_non_reparse_file(p: &Path) -> bool {
@@ -1050,8 +1082,9 @@ mod imp {
             crate::schedule::unix(std::time::SystemTime::now())
         );
         let staging = base.join(id);
-        // Exclusive creation so a pre-existing directory can never be reused.
-        std::fs::create_dir(&staging).map_err(|e| UpdateError::io(&staging, e))?;
+        // Exclusive creation so a pre-existing directory can never be reused;
+        // admin-only, unlike its parent (see ATTEMPT_SDDL).
+        create_dir_with_sddl(&staging, ATTEMPT_SDDL)?;
         let verified = stage_and_verify_since(req, &staging, &policy, min_ts);
         let (_pkg, release, feed_ts) = match verified {
             Ok(v) => v,
@@ -1185,10 +1218,23 @@ mod imp {
         // SAFETY: CoInitializeEx is balanced with CoUninitialize below only
         // when it succeeds.
         let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
-        // SAFETY: plain COM calls on this thread; every interface is a
-        // ref-counted windows-rs smart pointer released before CoUninitialize;
-        // all VARIANT/BSTR arguments live across the calls that use them.
-        let res = unsafe {
+        // A separate function, so an early `?` in it still reaches
+        // CoUninitialize below, after every interface it made is dropped.
+        let res = shell_execute_through_explorer(exe);
+        if com.is_ok() {
+            // SAFETY: matches the successful CoInitializeEx above, after every
+            // COM interface created in the block has been dropped.
+            unsafe { CoUninitialize() };
+        }
+        res
+    }
+
+    fn shell_execute_through_explorer(exe: &Path) -> Result<(), UpdateError> {
+        // SAFETY: plain COM calls on this (COM-initialised) thread; every
+        // interface is a ref-counted windows-rs smart pointer released when
+        // this function returns; all VARIANT/BSTR arguments live across the
+        // calls that use them.
+        unsafe {
             let windows: IShellWindows =
                 CoCreateInstance(&ShellWindows, None, CLSCTX_LOCAL_SERVER).map_err(win)?;
             let loc = VARIANT::from(0i32); // CSIDL_DESKTOP
@@ -1217,13 +1263,7 @@ mod imp {
                     &VARIANT::from(SW_SHOWNORMAL.0),
                 )
                 .map_err(win)
-        };
-        if com.is_ok() {
-            // SAFETY: matches the successful CoInitializeEx above, after every
-            // COM interface created in the block has been dropped.
-            unsafe { CoUninitialize() };
         }
-        res
     }
 
     #[cfg(test)]

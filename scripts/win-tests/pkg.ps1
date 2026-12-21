@@ -148,6 +148,18 @@ if (Test-Path $st) {
         } else { Check "nupkg present" $false "" }
     } else { Check "feed files present" $false "" }
     SelfTest "velopack hook recognised" $true @("hook", "--veloapp-install")
+    # How the elevated helper opens the files the app names (apply.rs
+    # open_input_file): a plain local file opens; a pipe, UNC, device, a
+    # path with '..' or a stream does not. Nothing is written.
+    $plain = Join-Path $here "releases.win.json"
+    SelfTest "input: local file opens" $true @("input", $plain)
+    SelfTest "input: named pipe refused" $false @("input", '\\.\pipe\detent-selftest-none') "non-local or unsafe"
+    SelfTest "input: UNC refused" $false @("input", '\\localhost\C$\Windows\win.ini') "non-local or unsafe"
+    SelfTest "input: '..' refused" $false @("input", (Join-Path $here "..\x.json")) "non-local or unsafe"
+    SelfTest "input: stream refused" $false @("input", "$($plain):alt") "non-local or unsafe"
+    SelfTest "input: device name refused" $false @("input", (Join-Path $here "NUL")) "."
+    SelfTest "input: folder refused" $false @("input", $here) "not a regular file"
+
     # detent-app.exe must exit at once when the MSI runs its install hook
     # (it would otherwise open a window from msiexec). Not elevated: the hook
     # itself changes nothing.
