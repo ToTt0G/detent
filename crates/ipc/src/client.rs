@@ -225,7 +225,9 @@ pub fn install_item(candidate: &Candidate) -> InstallItem {
 /// `nvidia-studio:<download>`), for items known only by id after re-attaching.
 #[must_use]
 pub fn install_item_for_id(id: &CandidateId) -> Option<InstallItem> {
-    let s = id.as_str();
+    // Device-qualified ids (`<id>::<hash>`, see `CandidateId::for_device`)
+    // install the same source item.
+    let s = id.base();
     if let Some(rest) = s.strip_prefix("wu:") {
         let (update, _rev) = rest.rsplit_once(':')?;
         return Some(InstallItem::InstallWindowsUpdate {
@@ -952,6 +954,13 @@ mod tests {
         assert_eq!(
             install_item_for_id(&CandidateId::new("nvidia:x").unwrap()),
             None
+        );
+        let dev = DeviceInstanceId::new(r"USB\VID_1038&PID_1702\5").unwrap();
+        assert_eq!(
+            install_item_for_id(&CandidateId::windows_update(&u, 201).for_device(&dev)),
+            Some(InstallItem::InstallWindowsUpdate {
+                update_id: u.clone()
+            })
         );
     }
 

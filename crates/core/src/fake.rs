@@ -158,6 +158,7 @@ impl FakeScenario {
             manufacturer: None,
             installed,
             problem_code: None,
+            extensions: Vec::new(),
         });
         instance_id
     }

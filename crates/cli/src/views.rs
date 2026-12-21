@@ -195,6 +195,9 @@ pub enum OfferReasonJson {
     BetterSignature,
     BetterMatch,
     ReplacesGeneric,
+    // An extension driver the device does not have yet (it adds to the
+    // function driver).
+    AddsExtension,
 }
 
 impl From<OfferReason> for OfferReasonJson {
@@ -205,6 +208,7 @@ impl From<OfferReason> for OfferReasonJson {
             OfferReason::BetterSignature => Self::BetterSignature,
             OfferReason::BetterMatch => Self::BetterMatch,
             OfferReason::ReplacesGeneric => Self::ReplacesGeneric,
+            OfferReason::AddsExtension => Self::AddsExtension,
         }
     }
 }

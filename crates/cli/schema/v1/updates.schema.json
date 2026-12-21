@@ -62,7 +62,8 @@
         "newer",
         "better_signature",
         "better_match",
-        "replaces_generic"
+        "replaces_generic",
+        "adds_extension"
       ],
       "type": "string"
     },

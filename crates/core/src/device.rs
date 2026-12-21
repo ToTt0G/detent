@@ -95,7 +95,17 @@ pub struct Device {
     pub installed: Option<InstalledDriver>,
     /// `CM_PROB_*` problem code, if the device has a problem.
     pub problem_code: Option<u32>,
+    /// Extension INFs applied to the device on top of its function driver
+    /// (`DEVPKEY_Device_ExtendedConfigurationIds`). Extension drivers are
+    /// additive: a candidate extension is compared with these (same
+    /// provider), never with [`Device::installed`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extensions: Vec<InstalledDriver>,
 }
+
+/// The `Extension` setup class: extension INFs add to a device's function
+/// driver instead of replacing it.
+pub const EXTENSION_CLASS_GUID: &str = "{e2f84ce7-8efa-411c-aa69-97454ca4cb57}";
 
 /// `CM_PROB_NOT_CONFIGURED`
 pub const CM_PROB_NOT_CONFIGURED: u32 = 1;
@@ -244,7 +254,9 @@ pub struct Candidate {
     pub date: Option<DriverDate>,
     /// Provider / manufacturer.
     pub provider: Option<String>,
-    /// Download size in bytes (0 if already local).
+    /// Download size in bytes; `0` means unknown (or nothing to download,
+    /// for a driver pack already on disk). Use [`Candidate::known_size`]
+    /// for display.
     pub size_bytes: u64,
     /// Signature class.
     pub signer: SignerClass,
@@ -256,6 +268,26 @@ pub struct Candidate {
     pub title: UntrustedText,
     /// Whether the source says a restart is likely.
     pub reboot_likely: bool,
+}
+
+impl Candidate {
+    /// An extension INF (`Class=Extension`): it adds to the device's
+    /// function driver instead of replacing it, so policy compares it only
+    /// with an installed extension from the same provider.
+    #[must_use]
+    pub fn is_extension(&self) -> bool {
+        self.class_guid
+            .as_ref()
+            .is_some_and(|g| g.as_str() == EXTENSION_CLASS_GUID)
+    }
+
+    /// The download size, or `None` when the source did not say. Sources
+    /// report an unknown size as `0`; show it as "size unknown", never
+    /// "0 B". (Driver packs are already on disk: nothing to download.)
+    #[must_use]
+    pub fn known_size(&self) -> Option<u64> {
+        (self.size_bytes > 0).then_some(self.size_bytes)
+    }
 }
 
 /// Text from a third party (vendor, Windows Update, a driver pack): device

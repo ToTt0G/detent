@@ -406,6 +406,7 @@ mod tests {
                 match_rank: None,
             }),
             problem_code: (!installed).then_some(28),
+            extensions: Vec::new(),
         }
     }
 

@@ -677,6 +677,7 @@ mod tests {
                 match_rank: None,
             }),
             problem_code: None,
+            extensions: Vec::new(),
         }
     }
 

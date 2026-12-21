@@ -546,6 +546,7 @@ mod tests {
                 match_rank: Some(MatchRank::CompatibleId(1)),
             }),
             problem_code: None,
+            extensions: Vec::new(),
         }
     }
 

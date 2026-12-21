@@ -64,6 +64,44 @@ pub enum Stage {
     Download,
     Verify,
     Install,
+    /// The batch never started (only from the `detent-ipc` client): why,
+    /// as a machine-readable reason. The item's message is for the user.
+    Start(StartFailure),
+}
+
+/// Why a batch run through the elevated helper never started.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StartFailure {
+    /// The user declined the UAC prompt.
+    ElevationDeclined,
+    /// The user chose Cancel in the helper's confirmation window.
+    Declined,
+    /// A preflight check blocked the batch (pending restart, battery, ...).
+    PreflightBlocked,
+    /// Another batch is running (perhaps for another user).
+    Busy,
+    /// Some requested drivers are no longer offered: scan again.
+    NoLongerOffered,
+    /// The helper's policy refused a driver.
+    Refused,
+    /// The helper could not be reached or the connection broke.
+    ConnectionLost,
+    /// The helper could not be started.
+    HelperNotStarted,
+    /// The app and the helper are different versions.
+    VersionMismatch,
+    /// Anything else on the helper's side.
+    HelperError,
+}
+
+impl StartFailure {
+    /// Whether starting again may help without the user changing something
+    /// first (Declined: the user said no; ask again only when they ask).
+    #[must_use]
+    pub fn retryable(self) -> bool {
+        !matches!(self, Self::VersionMismatch | Self::NoLongerOffered)
+    }
 }
 
 /// Where one item is.
@@ -351,7 +389,7 @@ impl Scheduler {
             return Err(ActionError::NotRetryable);
         };
         it.state = match stage {
-            Stage::Download | Stage::Verify => ItemState::Queued,
+            Stage::Download | Stage::Verify | Stage::Start(_) => ItemState::Queued,
             Stage::Install => ItemState::Ready, // staged files are still verified
         };
         it.failure_action = None;
@@ -390,6 +428,11 @@ impl Scheduler {
                 if let Some(it) = self.get(&id)
                     && let ItemState::Downloading { .. } = it.state
                 {
+                    // A source that did not know the size up front (reported
+                    // 0) learns it from the download: adopt it.
+                    if it.size_bytes == 0 && total > 0 {
+                        it.size_bytes = total;
+                    }
                     it.state = ItemState::Downloading { done, total };
                 }
             }
@@ -435,6 +478,8 @@ impl Scheduler {
                         Stage::Download => matches!(it.state, ItemState::Downloading { .. }),
                         Stage::Verify => it.state == ItemState::Verifying,
                         Stage::Install => it.state == ItemState::Installing,
+                        // Only the ipc client reports start failures.
+                        Stage::Start(_) => false,
                     };
                     if active {
                         it.failures = it.failures.saturating_add(1);
@@ -443,7 +488,9 @@ impl Scheduler {
                             it.state = ItemState::Cancelled;
                         } else if auto && can_retry {
                             it.state = match stage {
-                                Stage::Download | Stage::Verify => ItemState::Queued,
+                                Stage::Download | Stage::Verify | Stage::Start(_) => {
+                                    ItemState::Queued
+                                }
                                 Stage::Install => ItemState::Ready,
                             };
                         } else {
@@ -967,5 +1014,29 @@ mod tests {
         let mut s = sched(&[], cfg3());
         assert!(s.start().is_empty());
         assert!(s.is_finished());
+    }
+
+    #[test]
+    fn unknown_size_is_learned_from_the_download() {
+        let mut s = sched(&[("a", Tier::Normal, 0)], cfg3());
+        let _ = s.start();
+        s.handle(Event::DownloadProgress {
+            id: id("a"),
+            done: 10,
+            total: 500,
+        });
+        assert_eq!(s.item(&id("a")).unwrap().size_bytes, 500);
+        assert_eq!(s.summary().total_bytes, 500);
+    }
+
+    #[test]
+    fn start_failures_serialize_and_retry_rules() {
+        let st = Stage::Start(StartFailure::Declined);
+        let j = serde_json::to_string(&st).unwrap();
+        assert_eq!(j, r#"{"start":"declined"}"#);
+        assert_eq!(serde_json::from_str::<Stage>(&j).unwrap(), st);
+        assert_eq!(serde_json::to_string(&Stage::Install).unwrap(), r#""install""#);
+        assert!(StartFailure::ConnectionLost.retryable());
+        assert!(!StartFailure::VersionMismatch.retryable());
     }
 }

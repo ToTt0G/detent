@@ -217,8 +217,16 @@ impl Resolver<'_> {
         let mut offers = Vec::new();
         let mut refused = Vec::new();
         for item in &wanted {
-            if let Some(o) = eval.offered.iter().find(|o| matches(item, &o.candidate)) {
-                offers.push(o.clone());
+            // One source item can be offered for several identical devices
+            // (device-qualified ids): every one of them is installed, and
+            // the confirmation window lists each device.
+            let mine: Vec<&OfferedUpdate> = eval
+                .offered
+                .iter()
+                .filter(|o| matches(item, &o.candidate))
+                .collect();
+            if !mine.is_empty() {
+                offers.extend(mine.into_iter().cloned());
                 continue;
             }
             let reason = found

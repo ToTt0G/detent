@@ -603,9 +603,10 @@ impl Helper {
         let resolved =
             futures::executor::block_on(self.resolver().resolve(&new)).map_err(|e| e.to_ipc())?;
         if let Some(o) = resolved.offers.iter().find(|o| {
-            existing
-                .iter()
-                .any(|e| e.candidate.device == o.candidate.device)
+            existing.iter().any(|e| {
+                e.candidate.device == o.candidate.device
+                    && e.candidate.is_extension() == o.candidate.is_extension()
+            })
         }) {
             return Err(err(
                 ErrorCode::Policy,

@@ -86,6 +86,7 @@ fn synthetic(id: &str) -> Device {
         manufacturer: None,
         installed: None,
         problem_code: Some(28),
+        extensions: Vec::new(),
     }
 }
 

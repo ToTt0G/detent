@@ -14,7 +14,8 @@
 
 use detent_core::{
     device::{
-        Candidate, CandidateSource, Device, InstalledDriver, MatchRank, SignerClass, UntrustedText,
+        Candidate, CandidateSource, Device, EXTENSION_CLASS_GUID, InstalledDriver, MatchRank, SignerClass,
+        UntrustedText,
     },
     ids::{ClassGuid, DeviceInstanceId, HardwareId, UpdateId},
     source::{Failure, FailureKind},
@@ -428,6 +429,7 @@ pub fn device_from_raw(raw: &RawDevice) -> Result<Device, SkippedDevice> {
             .map(UntrustedText::new),
         installed: None,
         problem_code: raw.problem_code.filter(|&p| p != 0),
+        extensions: Vec::new(),
     };
     device.installed = raw
         .inf_name
@@ -557,7 +559,13 @@ fn candidate(
         match_rank: Some(rank),
         // WUA reports a class *name*; the device's own GUID is authoritative
         // for categories, and the source can't vouch for a GUID it never saw.
-        class_guid: None,
+        // The one exception is `Extension`: it tells policy the update adds
+        // an extension INF instead of replacing the function driver.
+        class_guid: update
+            .driver_class
+            .as_deref()
+            .filter(|c| c.trim().eq_ignore_ascii_case("Extension"))
+            .and_then(|_| ClassGuid::new(EXTENSION_CLASS_GUID).ok()),
         title: UntrustedText::new(&update.title),
         reboot_likely: update.reboot_behavior != reboot_behavior::NEVER,
     }

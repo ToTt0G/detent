@@ -218,3 +218,20 @@ fn verify_rejects_tampered_candidates() {
     let c = candidates_for(u, &devices).unwrap().remove(0);
     assert!(check_candidate_against(&c, other).is_err());
 }
+
+#[test]
+fn extension_driver_class_marks_the_candidate_as_an_extension() {
+    let f = synthetic();
+    let devices: Vec<_> = f
+        .raw_devices
+        .iter()
+        .filter_map(|r| device_from_raw(r).ok())
+        .collect();
+    let mut u = f.raw_updates[1].clone();
+    assert!(!candidates_for(&u, &devices).unwrap()[0].is_extension());
+    u.driver_class = Some("Extension".into());
+    u.title = "SteelSeries ApS Extension Driver Update (1.0.19.0)".into();
+    let c = candidates_for(&u, &devices).unwrap().remove(0);
+    assert!(c.is_extension());
+    assert_eq!(c.version.unwrap().to_string(), "1.0.19.0");
+}

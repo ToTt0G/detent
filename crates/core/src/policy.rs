@@ -19,7 +19,18 @@
 //!   replaced by a real vendor driver (different provider).
 //! - A candidate whose date is unknown (e.g. an unparseable Windows Update
 //!   title) is never considered newer.
-//! - Unknown or missing signatures are never offered.
+//! - Unknown or missing signatures are never offered. An installed driver
+//!   whose signature Detent could not read (`Unknown`) does not make every
+//!   candidate "better signed": the signature step is then a tie.
+//! - **Extension drivers** (`Class=Extension`) add to the function driver
+//!   instead of replacing it. A candidate extension is compared only with an
+//!   installed extension from the same provider; with none, it is offered as
+//!   a new extension ([`OfferReason::AddsExtension`]), never ranked against
+//!   (or shown as a downgrade of) the function driver. A device can have one
+//!   function-driver offer and one extension offer at the same time.
+//! - The same source item offered for several identical devices gets a
+//!   device-qualified id ([`CandidateId::for_device`]) in
+//!   [`evaluate_all`], so each device is its own batch item.
 
 use std::collections::BTreeMap;
 
@@ -63,6 +74,9 @@ pub enum OfferReason {
     BetterMatch,
     /// Replaces an inbox/placeholder-dated driver with a vendor driver.
     ReplacesGeneric,
+    /// An extension driver the device does not have yet (it adds to the
+    /// function driver, which stays).
+    AddsExtension,
 }
 
 /// Why a candidate is not offered.
@@ -171,6 +185,15 @@ pub fn evaluate(
     if from_pack && device.tier() == Tier::BootCriticalStorage {
         return Err(RejectReason::StorageFromPack);
     }
+    if candidate.is_extension() {
+        if from_pack && !options.packs_for_working_devices && !device.needs_driver() {
+            return Err(RejectReason::PackForWorkingDevice);
+        }
+        return match installed_extension(device, candidate) {
+            Some(ext) => rank(ext, candidate),
+            None => Ok(OfferReason::AddsExtension),
+        };
+    }
     if device.needs_driver() {
         return Ok(OfferReason::MissingDriver);
     }
@@ -183,6 +206,15 @@ pub fn evaluate(
     }
 }
 
+/// The device's installed extension INF from the candidate's provider.
+fn installed_extension<'d>(device: &'d Device, c: &Candidate) -> Option<&'d InstalledDriver> {
+    let provider = c.provider.as_deref()?;
+    device
+        .extensions
+        .iter()
+        .find(|e| e.provider.eq_ignore_ascii_case(provider))
+}
+
 /// Compares a candidate with the installed driver (see module docs).
 pub fn rank(installed: &InstalledDriver, c: &Candidate) -> Verdict {
     use std::cmp::Ordering::{Equal, Greater, Less};
@@ -190,8 +222,13 @@ pub fn rank(installed: &InstalledDriver, c: &Candidate) -> Verdict {
     if c.signer.trust() == 0 {
         return Err(RejectReason::UntrustedSignature);
     }
-    // 1. Signature.
-    let sig = c.signer.trust().cmp(&installed.signer.trust());
+    // 1. Signature. An installed signature we could not read is a tie, not
+    //    a reason to call every candidate better signed.
+    let sig = if installed.signer == SignerClass::Unknown {
+        Equal
+    } else {
+        c.signer.trust().cmp(&installed.signer.trust())
+    };
     if sig == Less {
         return Err(RejectReason::WeakerSignature);
     }
@@ -288,7 +325,29 @@ pub struct Evaluation {
     pub rejected: Vec<(CandidateId, RejectReason)>,
 }
 
-/// Evaluates candidates against the device list; keeps the best offer per device.
+/// Gives candidates that share an id across different devices (one source
+/// item for several identical devices) device-qualified ids
+/// ([`CandidateId::for_device`]). Ids used by one device stay as they are.
+#[must_use]
+pub fn qualify_shared_ids(mut candidates: Vec<Candidate>) -> Vec<Candidate> {
+    let mut devices_of: BTreeMap<String, std::collections::BTreeSet<DeviceInstanceId>> =
+        BTreeMap::new();
+    for c in &candidates {
+        devices_of
+            .entry(c.id.base().to_owned())
+            .or_default()
+            .insert(c.device.clone());
+    }
+    for c in &mut candidates {
+        if devices_of.get(c.id.base()).is_some_and(|d| d.len() > 1) {
+            c.id = c.id.for_device(&c.device);
+        }
+    }
+    candidates
+}
+
+/// Evaluates candidates against the device list; keeps the best offer per
+/// device (and, separately, the best extension offer per device).
 #[must_use]
 pub fn evaluate_all(
     devices: &[Device],
@@ -298,8 +357,10 @@ pub fn evaluate_all(
 ) -> Evaluation {
     let by_id: BTreeMap<&DeviceInstanceId, &Device> =
         devices.iter().map(|d| (&d.instance_id, d)).collect();
+    let candidates = qualify_shared_ids(candidates.into_iter().collect());
     let mut out = Evaluation::default();
-    let mut best: BTreeMap<DeviceInstanceId, usize> = BTreeMap::new();
+    // One offer per (device, function driver or extension).
+    let mut best: BTreeMap<(DeviceInstanceId, bool), usize> = BTreeMap::new();
     for c in candidates {
         let Some(device) = by_id.get(&c.device) else {
             out.rejected.push((c.id.clone(), RejectReason::WrongDevice));
@@ -316,7 +377,8 @@ pub fn evaluate_all(
                     reason,
                     candidate: c,
                 };
-                if let Some(&i) = best.get(&offer.candidate.device) {
+                let key = (offer.candidate.device.clone(), offer.candidate.is_extension());
+                if let Some(&i) = best.get(&key) {
                     let prev = &out.offered[i];
                     let newer = (offer.candidate.date, offer.candidate.version)
                         > (prev.candidate.date, prev.candidate.version);
@@ -329,7 +391,7 @@ pub fn evaluate_all(
                         .push((drop.candidate.id.clone(), RejectReason::NotNewer));
                     out.offered[i] = keep;
                 } else {
-                    best.insert(offer.candidate.device.clone(), out.offered.len());
+                    best.insert(key, out.offered.len());
                     out.offered.push(offer);
                 }
             }
@@ -376,6 +438,7 @@ mod tests {
             manufacturer: None,
             installed: inst,
             problem_code: None,
+            extensions: Vec::new(),
         }
     }
 
@@ -645,6 +708,163 @@ mod tests {
         assert_eq!(ev.offered[0].candidate.id.as_str(), "wu:b:1");
         assert_eq!(ev.offered[0].category, Category::Display);
         assert_eq!(ev.rejected.len(), 2);
+    }
+
+    #[test]
+    fn unknown_installed_signer_is_not_beaten_on_signature_alone() {
+        // Same date and version: without the fix every candidate was
+        // "better signed" than a driver whose signature we could not read.
+        let i = installed("2024-01-01", "1.0.0.0", SignerClass::Unknown);
+        assert_eq!(
+            rank(&i, &wu(Some("2024-01-01"), Some("1.0.0.0"), W)),
+            Err(RejectReason::NotNewer)
+        );
+        // A real update is still offered.
+        assert_eq!(
+            rank(&i, &wu(Some("2024-06-01"), Some("1.1"), W)),
+            Ok(OfferReason::Newer)
+        );
+        // And an older one is still rejected.
+        assert_eq!(
+            rank(&i, &wu(Some("2023-01-01"), Some("0.9"), A)),
+            Err(RejectReason::Older)
+        );
+    }
+
+    fn extension(c: Candidate) -> Candidate {
+        Candidate {
+            class_guid: Some(ClassGuid::new(crate::device::EXTENSION_CLASS_GUID).unwrap()),
+            provider: Some("SteelSeries ApS".into()),
+            ..c
+        }
+    }
+
+    fn usb_composite_inbox() -> Device {
+        // WU offered "SteelSeries ApS Extension Driver Update 1.0.19.0" for a
+        // USB Composite Device bound to inbox usb.inf 10.0.26100.9818.
+        let mut d = device(
+            "USB",
+            Some(InstalledDriver {
+                inf_name: "usb.inf".into(),
+                provider: "Microsoft".into(),
+                version: Some(ver("10.0.26100.9818")),
+                date: Some(date("2006-06-21")),
+                signer: SignerClass::Inbox,
+                match_rank: Some(MatchRank::CompatibleId(0)),
+            }),
+        );
+        d.class_guid = Some(ClassGuid::new("{36fc9e60-c465-11cf-8056-444553540000}").unwrap());
+        d
+    }
+
+    #[test]
+    fn extension_without_installed_extension_is_new_not_a_downgrade() {
+        let d = usb_composite_inbox();
+        let c = extension(wu(Some("2023-05-02"), Some("1.0.19.0"), W));
+        assert!(c.is_extension());
+        assert_eq!(
+            evaluate(&d, &c, &Blocklist::default(), PolicyOptions::default()),
+            Ok(OfferReason::AddsExtension)
+        );
+        // Without the Extension class it would be ranked against usb.inf.
+        let plain = wu(Some("2023-05-02"), Some("1.0.19.0"), W);
+        assert_ne!(
+            evaluate(&d, &plain, &Blocklist::default(), PolicyOptions::default()),
+            Ok(OfferReason::AddsExtension)
+        );
+    }
+
+    #[test]
+    fn extension_is_ranked_against_same_provider_extension() {
+        let mut d = usb_composite_inbox();
+        d.extensions.push(InstalledDriver {
+            inf_name: "oem77.inf".into(),
+            provider: "steelseries aps".into(),
+            version: Some(ver("1.0.19.0")),
+            date: Some(date("2023-05-02")),
+            signer: W,
+            match_rank: None,
+        });
+        // Another vendor's extension does not count.
+        d.extensions.push(InstalledDriver {
+            inf_name: "oem78.inf".into(),
+            provider: "Contoso".into(),
+            version: Some(ver("9.0")),
+            date: Some(date("2026-01-01")),
+            signer: W,
+            match_rank: None,
+        });
+        let same = extension(wu(Some("2023-05-02"), Some("1.0.19.0"), W));
+        assert_eq!(
+            evaluate(&d, &same, &Blocklist::default(), PolicyOptions::default()),
+            Err(RejectReason::NotNewer)
+        );
+        let newer = extension(wu(Some("2024-02-01"), Some("1.0.20.0"), W));
+        assert_eq!(
+            evaluate(&d, &newer, &Blocklist::default(), PolicyOptions::default()),
+            Ok(OfferReason::Newer)
+        );
+        let older = extension(wu(Some("2022-02-01"), Some("1.0.18.0"), W));
+        assert_eq!(
+            evaluate(&d, &older, &Blocklist::default(), PolicyOptions::default()),
+            Err(RejectReason::Older)
+        );
+    }
+
+    #[test]
+    fn extension_and_function_offers_coexist_per_device() {
+        let d = device("Display", Some(installed("2020-01-01", "1.0", W)));
+        let mut f = wu(Some("2024-01-01"), Some("2.0"), W);
+        f.id = CandidateId::new("wu:f:1").unwrap();
+        let mut e = extension(wu(Some("2024-01-01"), Some("1.0"), W));
+        e.id = CandidateId::new("wu:e:1").unwrap();
+        let ev = evaluate_all(
+            std::slice::from_ref(&d),
+            [f, e],
+            &Blocklist::default(),
+            PolicyOptions::default(),
+        );
+        assert_eq!(ev.offered.len(), 2, "{ev:?}");
+        assert!(ev.rejected.is_empty());
+    }
+
+    #[test]
+    fn identical_devices_get_distinct_ids() {
+        let d1 = device("USB", Some(installed("2020-01-01", "1.0", W)));
+        let mut d2 = d1.clone();
+        d2.instance_id = DeviceInstanceId::new(r"PCI\VEN_1234&DEV_5678\1").unwrap();
+        let c1 = wu(Some("2024-01-01"), Some("2.0"), W);
+        let c2 = Candidate {
+            device: d2.instance_id.clone(),
+            ..c1.clone()
+        };
+        assert_eq!(c1.id, c2.id, "the source gives both the same id");
+        let ev = evaluate_all(
+            &[d1.clone(), d2],
+            [c1.clone(), c2],
+            &Blocklist::default(),
+            PolicyOptions::default(),
+        );
+        assert_eq!(ev.offered.len(), 2);
+        assert_ne!(ev.offered[0].candidate.id, ev.offered[1].candidate.id);
+        assert_eq!(ev.offered[0].candidate.id.base(), c1.id.as_str());
+        // A single device keeps its plain id.
+        let ev = evaluate_all(
+            std::slice::from_ref(&d1),
+            [c1.clone()],
+            &Blocklist::default(),
+            PolicyOptions::default(),
+        );
+        assert_eq!(ev.offered[0].candidate.id, c1.id);
+    }
+
+    #[test]
+    fn zero_size_is_unknown() {
+        let mut c = wu(Some("2024-01-01"), Some("2.0"), W);
+        c.size_bytes = 0;
+        assert_eq!(c.known_size(), None);
+        c.size_bytes = 5;
+        assert_eq!(c.known_size(), Some(5));
     }
 
     #[test]

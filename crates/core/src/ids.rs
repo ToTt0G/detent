@@ -219,6 +219,34 @@ impl CandidateId {
         Self(format!("catalog:{update}"))
     }
 
+    /// Separator between a source id and the device qualifier added by
+    /// [`CandidateId::for_device`].
+    pub const DEVICE_SEPARATOR: &'static str = "::";
+
+    /// This id qualified for one device: `<id>::<8 hex digits>`, a stable
+    /// hash of the instance id. Used when the same source item (e.g. one
+    /// Windows Update driver) is offered for several identical devices, so
+    /// batch items, skips and cancels stay one per device. The install
+    /// request is still derived from the source alone (ids only on the wire).
+    #[must_use]
+    pub fn for_device(&self, device: &DeviceInstanceId) -> Self {
+        // FNV-1a, 32 bit: stable across builds and platforms.
+        let mut h: u32 = 0x811c_9dc5;
+        for b in device.as_str().bytes() {
+            h ^= u32::from(b);
+            h = h.wrapping_mul(0x0100_0193);
+        }
+        Self(format!("{}{}{h:08x}", self.base(), Self::DEVICE_SEPARATOR))
+    }
+
+    /// The source id without a device qualifier.
+    #[must_use]
+    pub fn base(&self) -> &str {
+        self.0
+            .split_once(Self::DEVICE_SEPARATOR)
+            .map_or(self.0.as_str(), |(b, _)| b)
+    }
+
     /// The id of an NVIDIA driver-lookup candidate.
     #[must_use]
     pub fn nvidia(download_id: u32, studio: bool) -> Self {
@@ -292,6 +320,21 @@ mod tests {
             "nvidia-studio:280034"
         );
         assert!(CandidateId::new(CandidateId::nvidia(1, true).as_str()).is_ok());
+    }
+
+    #[test]
+    fn device_qualified_ids_are_stable_and_valid() {
+        let u = UpdateId::new("0b4a5f2e-1c3d-4e5f-8a9b-0c1d2e3f4a5b").unwrap();
+        let base = CandidateId::windows_update(&u, 1);
+        let a = DeviceInstanceId::new(r"USB\VID_1038&PID_1702\1").unwrap();
+        let b = DeviceInstanceId::new(r"USB\VID_1038&PID_1702\2").unwrap();
+        let qa = base.for_device(&a);
+        assert_ne!(qa, base.for_device(&b));
+        assert_eq!(qa, base.for_device(&a));
+        assert_eq!(qa.base(), base.as_str());
+        assert_eq!(qa.for_device(&a), qa, "qualifying twice is idempotent");
+        assert!(CandidateId::new(qa.as_str()).is_ok());
+        assert_eq!(base.base(), base.as_str());
     }
 
     #[test]
