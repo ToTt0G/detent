@@ -1,0 +1,297 @@
+//! [`CheckedInstaller`]: the `Installer` the helper hands to `LocalRunner`.
+//!
+//! It wraps the real (or fake) installer and, for **every** item, right
+//! before installing it:
+//!
+//! 1. reads the device again (an earlier item in the batch may have changed
+//!    things, and the request was resolved minutes ago);
+//! 2. re-runs [`detent_core::policy::evaluate`]; a refusal fails the item
+//!    with [`FailureKind::Policy`] and nothing is installed;
+//! 3. records the bound driver **before**, installs, and records the driver
+//!    bound **after** (read back by the installer; on failure, read again),
+//!    appending a `BatchItem` to the batch's journal entry at once.
+//!
+//! It also writes the batch's restore-point status to the journal.
+
+use std::sync::Arc;
+
+use detent_core::{
+    device::{Candidate, Device},
+    ids::{DeviceInstanceId, EntryId},
+    journal::{BatchItem, ItemOutcome, RestorePointStatus},
+    policy::{self, Blocklist, PolicyOptions},
+    source::{Failure, FailureKind, InstallOutcome, Installer, Inventory, RollbackOutcome, Staged},
+};
+use futures::{FutureExt, future::BoxFuture};
+
+use crate::{journal_store::JournalStore, resolve::reject_text};
+
+/// Reads one device now.
+pub trait DeviceReader: Send + Sync {
+    /// The device, or `None` if Windows no longer knows it.
+    fn read(&self, id: &DeviceInstanceId) -> BoxFuture<'_, Result<Option<Device>, Failure>>;
+}
+
+/// A [`DeviceReader`] over a full inventory (fakes; any `Inventory`).
+pub struct InventoryReader(pub Arc<dyn Inventory>);
+
+impl std::fmt::Debug for InventoryReader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("InventoryReader")
+    }
+}
+
+impl DeviceReader for InventoryReader {
+    fn read(&self, id: &DeviceInstanceId) -> BoxFuture<'_, Result<Option<Device>, Failure>> {
+        let id = id.clone();
+        async move {
+            Ok(self
+                .0
+                .devices()
+                .await?
+                .into_iter()
+                .find(|d| d.instance_id == id))
+        }
+        .boxed()
+    }
+}
+
+/// Policy re-check and journal around an installer, for one batch.
+pub struct CheckedInstaller {
+    /// The installer that does the work.
+    pub inner: Arc<dyn Installer>,
+    /// Reads devices before and after.
+    pub devices: Arc<dyn DeviceReader>,
+    /// Blocked driver/device pairs.
+    pub blocklist: Blocklist,
+    /// Policy options.
+    pub policy: PolicyOptions,
+    /// The journal.
+    pub journal: Arc<JournalStore>,
+    /// This batch's journal entry.
+    pub entry: EntryId,
+}
+
+impl std::fmt::Debug for CheckedInstaller {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CheckedInstaller")
+            .field("entry", &self.entry)
+            .finish_non_exhaustive()
+    }
+}
+
+impl CheckedInstaller {
+    fn journal(&self, what: &str, f: impl FnOnce(&mut detent_core::journal::BatchRecord)) {
+        let entry = self.entry;
+        let r = self.journal.update(|j| {
+            if let Some(b) = j.batch_mut(entry) {
+                f(b);
+            }
+        });
+        if let Err(e) = r {
+            crate::log::line(format!("journal: could not record {what}: {e}"));
+        }
+    }
+
+    async fn checked_install(
+        &self,
+        c: &Candidate,
+        staged: &Staged,
+    ) -> Result<InstallOutcome, Failure> {
+        let device = self.devices.read(&c.device).await?.ok_or_else(|| {
+            Failure::new(
+                FailureKind::Policy,
+                "This device is no longer present.",
+                false,
+            )
+        })?;
+        if let Err(r) = policy::evaluate(&device, c, &self.blocklist, self.policy) {
+            return Err(Failure::new(
+                FailureKind::Policy,
+                format!("Detent's helper refused this driver: {}.", reject_text(&r)),
+                false,
+            ));
+        }
+        let before = device.installed.clone();
+        let result = self.inner.install(c, staged).await;
+        let after = match &result {
+            Ok(o) => o.bound_after.clone(),
+            Err(_) => self
+                .devices
+                .read(&c.device)
+                .await
+                .ok()
+                .flatten()
+                .and_then(|d| d.installed),
+        };
+        let outcome = match &result {
+            Ok(o) => ItemOutcome::Installed {
+                reboot_required: o.reboot_required,
+            },
+            Err(f) => ItemOutcome::Failed {
+                message: f.message.clone(),
+            },
+        };
+        let reboot = matches!(
+            outcome,
+            ItemOutcome::Installed {
+                reboot_required: true
+            }
+        );
+        let item = BatchItem {
+            device: c.device.clone(),
+            device_name: device.name.clone(),
+            candidate: c.id.clone(),
+            before,
+            after,
+            outcome,
+        };
+        self.journal("an install", |b| {
+            b.items.push(item);
+            b.reboot_pending |= reboot;
+        });
+        result
+    }
+}
+
+impl Installer for CheckedInstaller {
+    fn create_restore_point<'a>(
+        &'a self,
+        description: &'a str,
+    ) -> BoxFuture<'a, Result<RestorePointStatus, Failure>> {
+        async move {
+            let r = self.inner.create_restore_point(description).await;
+            let status = match &r {
+                Ok(s) => s.clone(),
+                Err(f) => RestorePointStatus::Failed {
+                    reason: f.message.clone(),
+                },
+            };
+            self.journal("the restore point", |b| b.restore_point = status);
+            r
+        }
+        .boxed()
+    }
+
+    fn install<'a>(
+        &'a self,
+        candidate: &'a Candidate,
+        staged: &'a Staged,
+    ) -> BoxFuture<'a, Result<InstallOutcome, Failure>> {
+        self.checked_install(candidate, staged).boxed()
+    }
+
+    fn rollback<'a>(
+        &'a self,
+        device: &'a DeviceInstanceId,
+    ) -> BoxFuture<'a, Result<RollbackOutcome, Failure>> {
+        self.inner.rollback(device)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+    use detent_core::{
+        fake::{FakeConfig, FakeScenario},
+        journal::{BatchRecord, Timestamp},
+        policy::BlockEntry,
+    };
+
+    fn store() -> (Arc<JournalStore>, EntryId, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "detent-helper-checked-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let s = Arc::new(JournalStore::open(dir.join("journal.json")).unwrap());
+        let e = s
+            .update(|j| {
+                j.record_batch(BatchRecord {
+                    started_at: Timestamp(1),
+                    finished_at: None,
+                    restore_point: RestorePointStatus::NotRequested,
+                    items: vec![],
+                    reboot_pending: false,
+                })
+            })
+            .unwrap();
+        (s, e, dir)
+    }
+
+    fn setup(blocklist: Blocklist) -> (CheckedInstaller, Candidate, std::path::PathBuf) {
+        let s = FakeScenario::prototype();
+        let eval = policy::evaluate_all(
+            &s.devices,
+            s.candidates.clone(),
+            &Blocklist::default(),
+            PolicyOptions::default(),
+        );
+        let c = eval.offered[0].candidate.clone();
+        let (inv, _, installer) = s.into_fakes(FakeConfig::instant());
+        let (journal, entry, dir) = store();
+        (
+            CheckedInstaller {
+                inner: installer,
+                devices: Arc::new(InventoryReader(inv)),
+                blocklist,
+                policy: PolicyOptions::default(),
+                journal,
+                entry,
+            },
+            c,
+            dir,
+        )
+    }
+
+    fn staged(c: &Candidate) -> Staged {
+        Staged {
+            candidate: c.id.clone(),
+            token: "fake".into(),
+        }
+    }
+
+    #[test]
+    fn journals_before_and_after() {
+        let (ci, c, dir) = setup(Blocklist::default());
+        let out = futures::executor::block_on(ci.install(&c, &staged(&c))).unwrap();
+        let item = ci.journal.read(|j| {
+            let detent_core::journal::EntryKind::Batch(b) = &j.get(ci.entry).unwrap().kind else {
+                panic!()
+            };
+            b.items[0].clone()
+        });
+        assert_eq!(item.candidate, c.id);
+        assert_eq!(item.after, out.bound_after);
+        assert_ne!(item.before, item.after);
+        assert!(matches!(item.outcome, ItemOutcome::Installed { .. }));
+        futures::executor::block_on(ci.create_restore_point("x")).unwrap();
+        assert!(ci.journal.read(|j| j.undo_targets(ci.entry).len()) == 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn policy_refusal_installs_nothing() {
+        // A blocklist entry added after the request was resolved.
+        let block = Blocklist {
+            entries: vec![BlockEntry {
+                hardware_id_prefix: None,
+                provider: None,
+                versions: None,
+                reason: "test".into(),
+            }],
+        };
+        let (ci, c, dir) = setup(block);
+        let e = futures::executor::block_on(ci.install(&c, &staged(&c))).unwrap_err();
+        assert_eq!(e.kind, FailureKind::Policy);
+        assert!(!e.retryable);
+        assert!(e.message.contains("blocklist"));
+        assert!(ci.journal.read(|j| j.undo_targets(ci.entry).is_empty()));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}

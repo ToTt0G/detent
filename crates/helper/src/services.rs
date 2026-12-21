@@ -1,0 +1,245 @@
+//! What the helper works with: the real Windows pieces (`detent-wu`) or the
+//! `--fake` set, plus the batch lock.
+//!
+//! | Piece | Real | `--fake` |
+//! |---|---|---|
+//! | Inventory | `detent_wu::DeviceInventory` | `FakeInventory` (prototype scenario) |
+//! | Device read-back | `detent_wu::helper::read_device` | the fake inventory |
+//! | Sources | `detent_wu::WindowsUpdateSource` (driver packs: not yet) | `FakeSource` × 2 |
+//! | Installer | [`SystemInstaller`] → `detent_wu::helper` | `FakeInstaller` |
+//!
+//! The confirmation window, preflight facts, batch lock and journal are the
+//! same in both modes; only their locations differ (see `main.rs`).
+
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+
+use detent_core::{
+    device::{Candidate, CandidateSource, Device},
+    fake::{FakeConfig, FakeScenario},
+    ids::DeviceInstanceId,
+    journal::RestorePointStatus,
+    policy::{Blocklist, PolicyOptions},
+    runner::RunnerOptions,
+    source::{
+        Failure, FailureKind, InstallOutcome, Installer, Inventory, RollbackOutcome, Source, Staged,
+    },
+};
+use futures::{FutureExt, future::BoxFuture};
+
+use crate::{
+    checked::{DeviceReader, InventoryReader},
+    confirm::Confirmer,
+    journal_store::JournalStore,
+    preflight::FactSource,
+};
+
+/// Held while a batch (or rollback) runs; released on drop.
+pub type BatchGuard = Box<dyn Send>;
+
+/// One batch at a time, across every user's helper on the PC (Windows: a
+/// named kernel object; elsewhere: in-process).
+pub trait BatchLock: Send + Sync {
+    /// The guard, or `None` if another batch runs.
+    fn try_acquire(&self) -> Option<BatchGuard>;
+}
+
+/// An in-process [`BatchLock`].
+#[derive(Debug, Default)]
+pub struct ProcessBatchLock(Arc<AtomicBool>);
+
+struct ProcessGuard(Arc<AtomicBool>);
+
+impl Drop for ProcessGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+impl BatchLock for ProcessBatchLock {
+    fn try_acquire(&self) -> Option<BatchGuard> {
+        self.0
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .ok()
+            .map(|_| Box::new(ProcessGuard(self.0.clone())) as BatchGuard)
+    }
+}
+
+/// Everything the server needs.
+pub struct Services {
+    /// Present devices.
+    pub inventory: Arc<dyn Inventory>,
+    /// Reads one device (before/after an install, before a rollback).
+    pub devices: Arc<dyn DeviceReader>,
+    /// One source per kind.
+    pub sources: Vec<Arc<dyn Source>>,
+    /// Does the privileged work.
+    pub installer: Arc<dyn Installer>,
+    /// The helper's own confirmation window.
+    pub confirmer: Arc<dyn Confirmer>,
+    /// Preflight facts.
+    pub facts: Arc<dyn FactSource>,
+    /// One batch at a time.
+    pub batch_lock: Arc<dyn BatchLock>,
+    /// The install journal.
+    pub journal: Arc<JournalStore>,
+    /// Blocked driver/device pairs. Empty until the signed blocklist is
+    /// fetched by the helper (follow-up; THREAT_MODEL T3).
+    pub blocklist: Blocklist,
+    /// Policy options: the helper's own, never the caller's.
+    pub policy: PolicyOptions,
+    /// Scheduler and restore-point options.
+    pub runner: RunnerOptions,
+}
+
+impl std::fmt::Debug for Services {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Services")
+            .field(
+                "sources",
+                &self.sources.iter().map(|s| s.kind()).collect::<Vec<_>>(),
+            )
+            .field("journal", &self.journal.path())
+            .finish_non_exhaustive()
+    }
+}
+
+/// The parts that differ between real and fake mode.
+pub struct Platform {
+    /// The helper's own confirmation window.
+    pub confirmer: Arc<dyn Confirmer>,
+    /// Preflight facts.
+    pub facts: Arc<dyn FactSource>,
+    /// One batch at a time.
+    pub batch_lock: Arc<dyn BatchLock>,
+    /// The install journal.
+    pub journal: Arc<JournalStore>,
+}
+
+impl std::fmt::Debug for Platform {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Platform").finish_non_exhaustive()
+    }
+}
+
+impl Services {
+    /// The real Windows pieces from `detent-wu`.
+    #[must_use]
+    pub fn real(p: Platform) -> Self {
+        Self {
+            inventory: Arc::new(detent_wu::DeviceInventory),
+            devices: Arc::new(WuDeviceReader),
+            sources: vec![Arc::new(detent_wu::WindowsUpdateSource::default())],
+            installer: Arc::new(SystemInstaller),
+            confirmer: p.confirmer,
+            facts: p.facts,
+            batch_lock: p.batch_lock,
+            journal: p.journal,
+            blocklist: Blocklist::default(),
+            policy: PolicyOptions::default(),
+            runner: RunnerOptions::default(),
+        }
+    }
+
+    /// The design prototype's fake PC: installs, rollbacks and restore points
+    /// only change memory.
+    #[must_use]
+    pub fn fake(p: Platform, cfg: FakeConfig) -> Self {
+        let (inventory, sources, installer) = FakeScenario::prototype().into_fakes(cfg);
+        let inventory: Arc<dyn Inventory> = inventory;
+        Self {
+            devices: Arc::new(InventoryReader(inventory.clone())),
+            inventory,
+            sources,
+            installer,
+            confirmer: p.confirmer,
+            facts: p.facts,
+            batch_lock: p.batch_lock,
+            journal: p.journal,
+            blocklist: Blocklist::default(),
+            policy: PolicyOptions::default(),
+            runner: RunnerOptions::default(),
+        }
+    }
+}
+
+/// Reads one device through SetupAPI (`detent_wu::helper::read_device`).
+#[derive(Debug)]
+pub struct WuDeviceReader;
+
+impl DeviceReader for WuDeviceReader {
+    fn read(&self, id: &DeviceInstanceId) -> BoxFuture<'_, Result<Option<Device>, Failure>> {
+        detent_wu::helper::read_device(id.clone())
+    }
+}
+
+/// The real installer: Windows Update through WUA, rollback through
+/// `DiRollbackDriver`, restore points through System Restore, all in
+/// `detent_wu::helper`. Driver-pack installs are not implemented yet and
+/// fail honestly.
+#[derive(Debug)]
+pub struct SystemInstaller;
+
+impl Installer for SystemInstaller {
+    fn create_restore_point<'a>(
+        &'a self,
+        description: &'a str,
+    ) -> BoxFuture<'a, Result<RestorePointStatus, Failure>> {
+        detent_wu::helper::create_restore_point(description.to_owned())
+    }
+
+    fn install<'a>(
+        &'a self,
+        candidate: &'a Candidate,
+        staged: &'a Staged,
+    ) -> BoxFuture<'a, Result<InstallOutcome, Failure>> {
+        if staged.candidate != candidate.id {
+            return futures::future::ready(Err(Failure::new(
+                FailureKind::Verification,
+                "The downloaded payload belongs to another driver.",
+                false,
+            )))
+            .boxed();
+        }
+        match &candidate.source {
+            CandidateSource::WindowsUpdate {
+                update_id,
+                revision,
+            } => detent_wu::helper::install_update(
+                update_id.clone(),
+                *revision,
+                candidate.device.clone(),
+            ),
+            CandidateSource::Pack { .. } => futures::future::ready(Err(Failure::new(
+                FailureKind::Other,
+                "Installing drivers from driver packs is not available yet.",
+                false,
+            )))
+            .boxed(),
+        }
+    }
+
+    fn rollback<'a>(
+        &'a self,
+        device: &'a DeviceInstanceId,
+    ) -> BoxFuture<'a, Result<RollbackOutcome, Failure>> {
+        detent_wu::helper::rollback_driver(device.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn process_lock_is_exclusive_and_released_on_drop() {
+        let l = ProcessBatchLock::default();
+        let g = l.try_acquire();
+        assert!(g.is_some());
+        assert!(l.try_acquire().is_none());
+        drop(g);
+        assert!(l.try_acquire().is_some());
+    }
+}

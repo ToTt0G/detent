@@ -1,32 +1,34 @@
-//! # detent-helper.exe (stub)
+//! # detent-helper.exe
 //!
-//! The **only** elevated Detent code (PLAN §3, docs/THREAT_MODEL.md). Started
-//! through UAC once per session; serves `detent-ipc` on a per-session named
-//! pipe; enforces policy itself (re-evaluates every item with
-//! `detent_core::policy`); shows its own confirmation window listing the exact
-//! drivers before any install; stages files in an admin-only folder; runs
-//! batches with `detent_core::runner::LocalRunner` over the `detent-wu` and
-//! `detent-sdio` sources; writes the journal. Owned by the **helper**
-//! engineer; see docs/WORKPLAN.md.
+//! The only elevated Detent code: see the library docs (`src/lib.rs`) and
+//! docs/THREAT_MODEL.md. Started by the app or CLI through UAC; GUI
+//! subsystem (no console window); logs to `%ProgramData%\Detent\helper.log`.
+//!
+//! Exit codes: 0 idle exit, 2 bad command line, 3 not elevated, 4 setup
+//! failed (see the log), 5 another helper already serves this session.
 
-// Named pipes with explicit security descriptors, restore points, token checks.
-#![allow(
-    unsafe_code,
-    reason = "Win32 pipe ACLs, SRSetRestorePoint, token checks; see SAFETY comments"
-)]
-
-use detent_core::source::Source as _;
+#![cfg_attr(windows, windows_subsystem = "windows")]
 
 fn main() {
-    let sources = [
-        detent_wu::WindowsUpdateSource.kind(),
-        detent_sdio::PackSource::default().kind(),
-    ];
-    eprintln!(
-        "detent-helper {} (protocol {}): not implemented yet; sources {sources:?}; pipe {}",
-        env!("CARGO_PKG_VERSION"),
-        detent_ipc::PROTOCOL_VERSION,
-        detent_ipc::pipe_name(1),
+    let args = match detent_helper::args::parse(std::env::args().skip(1)) {
+        Ok(a) => a,
+        Err(e) => {
+            detent_helper::log::line(format!("bad command line: {e}"));
+            std::process::exit(2);
+        }
+    };
+    std::process::exit(run(&args));
+}
+
+#[cfg(windows)]
+fn run(args: &detent_helper::args::Args) -> i32 {
+    detent_helper::sys::run(args)
+}
+
+#[cfg(not(windows))]
+fn run(_args: &detent_helper::args::Args) -> i32 {
+    detent_helper::log::line(
+        "detent-helper runs only on Windows; on other systems its logic is tested with `cargo test -p detent-helper`",
     );
-    std::process::exit(2);
+    2
 }

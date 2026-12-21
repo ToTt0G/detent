@@ -1,0 +1,303 @@
+//! The helper's own confirmation window (THREAT_MODEL T1, T6).
+//!
+//! Before any install or rollback, the elevated helper shows a window it
+//! draws itself, listing the exact drivers. On Windows it is a `TaskDialog`
+//! (`sys::dialog`). Because the helper runs at high integrity, **User
+//! Interface Privilege Isolation** stops medium-integrity processes (the app,
+//! the CLI, an agent, malware running as the user) from sending it input or
+//! window messages (`SendInput`, `PostMessage`, `SendMessage` of clicks or
+//! keys are dropped), so only the person at the PC can press *Install*. The
+//! default button is *Cancel*, so a stray Enter does nothing.
+//!
+//! This module builds the window's text from what the **helper** resolved
+//! (never from the caller's text), so it is pure and unit-tested.
+
+use detent_core::{
+    device::{SourceKind, UntrustedText},
+    policy::{OfferedUpdate, Tier},
+    version::DriverVersion,
+};
+use detent_ipc::ClientKind;
+
+use crate::preflight::{Finding, Severity};
+
+/// What the user is asked to approve.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Action {
+    /// Start a batch.
+    Install,
+    /// Add drivers to the running batch.
+    Add,
+    /// Roll one device back.
+    Rollback,
+}
+
+/// One row of the list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Line {
+    /// Device name (third-party text, sanitized).
+    pub device: UntrustedText,
+    /// Installed version, if known.
+    pub from: Option<String>,
+    /// New version, if known.
+    pub to: Option<String>,
+    /// Where it comes from.
+    pub source: Option<SourceKind>,
+    /// Firmware: cannot be undone.
+    pub firmware: bool,
+}
+
+impl Line {
+    /// The row for an offered update.
+    #[must_use]
+    pub fn for_offer(o: &OfferedUpdate) -> Self {
+        Self {
+            device: o.device_name.clone(),
+            from: o.installed_version.map(|v: DriverVersion| v.to_string()),
+            to: o.candidate.version.map(|v| v.to_string()),
+            source: Some(o.candidate.source.kind()),
+            firmware: o.tier == Tier::Firmware,
+        }
+    }
+
+    /// The row as text: `Device: 1.0 → 2.0 (Windows Update)`.
+    #[must_use]
+    pub fn text(&self) -> String {
+        let versions = match (&self.from, &self.to) {
+            (Some(f), Some(t)) => format!("{f} → {t}"),
+            (None, Some(t)) => format!("new driver {t}"),
+            (Some(f), None) => format!("{f} → newer driver"),
+            (None, None) => "new driver".to_owned(),
+        };
+        let source = match self.source {
+            Some(SourceKind::WindowsUpdate) => " (Windows Update)",
+            Some(SourceKind::Pack) => " (driver pack)",
+            None => "",
+        };
+        let fw = if self.firmware {
+            " — firmware, cannot be undone"
+        } else {
+            ""
+        };
+        format!("{}: {versions}{source}{fw}", self.device)
+    }
+}
+
+/// Everything the window shows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Confirmation {
+    /// What is being approved.
+    pub action: Action,
+    /// The drivers (one per device).
+    pub lines: Vec<Line>,
+    /// Preflight warnings (blockers never reach the window).
+    pub warnings: Vec<String>,
+    /// Who asked.
+    pub requested_by: ClientKind,
+    /// Whether a restore point is made first.
+    pub restore_point: bool,
+}
+
+/// Rows shown in the main text; the rest go in the expandable section.
+pub const MAX_VISIBLE_LINES: usize = 12;
+
+impl Confirmation {
+    /// A confirmation for installing (or adding) `offers`.
+    #[must_use]
+    pub fn install(
+        action: Action,
+        offers: &[OfferedUpdate],
+        findings: &[Finding],
+        requested_by: ClientKind,
+        restore_point: bool,
+    ) -> Self {
+        Self {
+            action,
+            lines: offers.iter().map(Line::for_offer).collect(),
+            warnings: findings
+                .iter()
+                .filter(|f| f.severity == Severity::Warn)
+                .map(|f| f.message.clone())
+                .collect(),
+            requested_by,
+            restore_point,
+        }
+    }
+
+    /// Window title.
+    #[must_use]
+    pub fn title(&self) -> &'static str {
+        "Detent"
+    }
+
+    /// The main instruction (the big line).
+    #[must_use]
+    pub fn heading(&self) -> String {
+        let n = self.lines.len();
+        let drivers = if n == 1 {
+            "1 driver".to_owned()
+        } else {
+            format!("{n} drivers")
+        };
+        match self.action {
+            Action::Install => format!("Install {drivers}?"),
+            Action::Add => format!("Add {drivers} to the running update?"),
+            Action::Rollback => match self.lines.first() {
+                Some(l) => format!("Roll back the driver for {}?", l.device),
+                None => "Roll back a driver?".to_owned(),
+            },
+        }
+    }
+
+    /// The body: the visible rows, the restore point line, who asked, warnings.
+    #[must_use]
+    pub fn body(&self) -> String {
+        let mut out = String::new();
+        for l in self.lines.iter().take(MAX_VISIBLE_LINES) {
+            out.push_str("• ");
+            out.push_str(&l.text());
+            out.push('\n');
+        }
+        let hidden = self.lines.len().saturating_sub(MAX_VISIBLE_LINES);
+        if hidden > 0 {
+            out.push_str(&format!("…and {hidden} more (see the full list below)\n"));
+        }
+        out.push('\n');
+        match self.action {
+            Action::Rollback => {
+                out.push_str("Windows will put back the driver this device used before.\n");
+            }
+            Action::Install | Action::Add => {
+                if self.restore_point {
+                    out.push_str("A restore point is created first.\n");
+                }
+                out.push_str("Drivers install one at a time. Your PC may need a restart.\n");
+            }
+        }
+        match self.requested_by {
+            ClientKind::Mcp => out.push_str(
+                "\nAn AI agent (detent mcp) asked for this. Only continue if you asked it to.\n",
+            ),
+            ClientKind::Cli => out.push_str("\nRequested from the command line (detent.exe).\n"),
+            ClientKind::App => {}
+        }
+        for w in &self.warnings {
+            out.push_str("\n⚠ ");
+            out.push_str(w);
+            out.push('\n');
+        }
+        out.trim_end().to_owned()
+    }
+
+    /// The full list, when it doesn't fit in the body.
+    #[must_use]
+    pub fn expanded(&self) -> Option<String> {
+        (self.lines.len() > MAX_VISIBLE_LINES).then(|| {
+            self.lines
+                .iter()
+                .map(|l| format!("• {}", l.text()))
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+    }
+
+    /// The accept button's label.
+    #[must_use]
+    pub fn accept_label(&self) -> &'static str {
+        match self.action {
+            Action::Install => "Install",
+            Action::Add => "Add",
+            Action::Rollback => "Roll back",
+        }
+    }
+}
+
+/// Shows the window and returns the user's answer: `Ok(true)` = approved.
+/// An `Err` (the window could not be shown) counts as "not approved".
+pub trait Confirmer: Send + Sync {
+    /// Blocks until the user answers.
+    fn confirm(&self, c: &Confirmation) -> Result<bool, String>;
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+    use detent_core::fake::FakeScenario;
+
+    fn offers(n: usize) -> Vec<OfferedUpdate> {
+        let s = FakeScenario::generated(n);
+        detent_core::policy::evaluate_all(
+            &s.devices,
+            s.candidates,
+            &detent_core::policy::Blocklist::default(),
+            detent_core::policy::PolicyOptions {
+                packs_for_working_devices: true,
+            },
+        )
+        .offered
+    }
+
+    #[test]
+    fn lists_every_driver_and_who_asked() {
+        let o = offers(3);
+        let c = Confirmation::install(Action::Install, &o, &[], ClientKind::Mcp, true);
+        assert_eq!(c.heading(), format!("Install {} drivers?", o.len()));
+        let body = c.body();
+        for offer in &o {
+            assert!(body.contains(offer.device_name.as_str()), "{body}");
+        }
+        assert!(body.contains("AI agent"));
+        assert!(body.contains("restore point"));
+        assert!(c.expanded().is_none());
+        assert_eq!(c.accept_label(), "Install");
+    }
+
+    #[test]
+    fn long_lists_go_to_the_expanded_section() {
+        let o = offers(40);
+        assert!(o.len() > MAX_VISIBLE_LINES);
+        let c = Confirmation::install(Action::Add, &o, &[], ClientKind::App, false);
+        assert!(c.heading().starts_with("Add "));
+        let hidden = o.len() - MAX_VISIBLE_LINES;
+        assert!(c.body().contains(&format!("and {hidden} more")));
+        assert!(!c.body().contains("restore point"));
+        assert_eq!(c.expanded().unwrap().lines().count(), o.len());
+    }
+
+    #[test]
+    fn warnings_shown_blockers_not() {
+        let o = offers(1);
+        let f = [
+            Finding::warn("Your PC is on battery."),
+            Finding::block("A restart is pending."),
+        ];
+        let c = Confirmation::install(Action::Install, &o, &f, ClientKind::App, true);
+        assert!(c.body().contains("on battery"));
+        assert!(!c.body().contains("restart is pending"));
+    }
+
+    #[test]
+    fn line_text() {
+        let l = Line {
+            device: UntrustedText::new("GPU\u{202e}evil"),
+            from: Some("1.0".into()),
+            to: Some("2.0".into()),
+            source: Some(SourceKind::WindowsUpdate),
+            firmware: true,
+        };
+        assert_eq!(
+            l.text(),
+            "GPUevil: 1.0 → 2.0 (Windows Update) — firmware, cannot be undone"
+        );
+        let r = Confirmation {
+            action: Action::Rollback,
+            lines: vec![l],
+            warnings: vec![],
+            requested_by: ClientKind::App,
+            restore_point: false,
+        };
+        assert_eq!(r.heading(), "Roll back the driver for GPUevil?");
+        assert_eq!(r.accept_label(), "Roll back");
+    }
+}

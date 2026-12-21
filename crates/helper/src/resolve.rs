@@ -1,0 +1,314 @@
+//! Turns the ids in an `Install` request into offers, trusting nothing the
+//! caller said (THREAT_MODEL T1).
+//!
+//! The helper reads the device list itself, asks each needed source to scan
+//! again (for Windows Update that is a fresh WUA search), keeps only the
+//! candidates whose ids were requested, and runs
+//! [`detent_core::policy::evaluate_all`] on them. A request succeeds only if
+//! **every** requested item is found and offered by policy; otherwise nothing
+//! is shown or installed and the error names what changed (the UI rescans).
+
+use std::sync::Arc;
+
+use detent_core::{
+    device::{Candidate, CandidateSource, Device, SourceKind},
+    policy::{self, Blocklist, OfferedUpdate, PolicyOptions, RejectReason},
+    source::{Failure, Inventory, Source},
+};
+use detent_ipc::{ErrorCode, InstallItem, IpcError};
+use futures::StreamExt;
+
+/// Why a request could not be resolved.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ResolveError {
+    /// The device list could not be read.
+    #[error("Detent's helper could not read the device list: {0}")]
+    Inventory(Failure),
+    /// A source failed, so some items could not be found.
+    #[error("{0}")]
+    Source(Failure),
+    /// Items no source offers any more.
+    #[error("{} of the requested drivers are no longer offered; scan again", .0.len())]
+    NotFound(Vec<InstallItem>),
+    /// Items policy refuses, with the reason for each.
+    #[error("Detent's helper refused: {}", policy_text(.0))]
+    Policy(Vec<(String, RejectReason)>),
+}
+
+fn policy_text(v: &[(String, RejectReason)]) -> String {
+    v.iter()
+        .map(|(what, why)| format!("{what}: {}", reject_text(why)))
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+impl ResolveError {
+    /// The protocol error for this failure.
+    #[must_use]
+    pub fn to_ipc(&self) -> IpcError {
+        let code = match self {
+            Self::Inventory(_) | Self::Source(_) => ErrorCode::Internal,
+            Self::NotFound(_) => ErrorCode::NotFound,
+            Self::Policy(_) => ErrorCode::Policy,
+        };
+        IpcError {
+            code,
+            message: self.to_string(),
+        }
+    }
+}
+
+/// A user-facing reason for a policy refusal.
+#[must_use]
+pub fn reject_text(r: &RejectReason) -> String {
+    match r {
+        RejectReason::WrongDevice => "it is not for this device".into(),
+        RejectReason::Blocklisted(why) => format!("it is on a blocklist ({why})"),
+        RejectReason::UntrustedSignature => "its signature is not trusted".into(),
+        RejectReason::WeakerSignature => {
+            "its signature is weaker than the installed driver's".into()
+        }
+        RejectReason::WorseMatch => {
+            "it matches the device less well than the installed driver".into()
+        }
+        RejectReason::UnknownDate => "its date is unknown, so it can't be shown to be newer".into(),
+        RejectReason::SentinelDate => "it carries a placeholder date".into(),
+        RejectReason::Older => "it is older than the installed driver".into(),
+        RejectReason::NotNewer => "it is not newer than the installed driver".into(),
+        RejectReason::StorageFromPack => "storage drivers come from Windows Update only".into(),
+        RejectReason::PackForWorkingDevice => {
+            "driver packs are used only for devices without a working driver".into()
+        }
+    }
+}
+
+/// Resolves requests against the helper's own sources.
+pub struct Resolver<'a> {
+    /// The device list.
+    pub inventory: &'a dyn Inventory,
+    /// One source per kind.
+    pub sources: &'a [Arc<dyn Source>],
+    /// Blocked driver/device pairs.
+    pub blocklist: &'a Blocklist,
+    /// Policy options.
+    pub policy: PolicyOptions,
+}
+
+impl std::fmt::Debug for Resolver<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Resolver").finish_non_exhaustive()
+    }
+}
+
+/// What a request resolved to.
+#[derive(Debug, Clone)]
+pub struct Resolved {
+    /// The devices as read now.
+    pub devices: Vec<Device>,
+    /// One offer per requested item, in request order.
+    pub offers: Vec<OfferedUpdate>,
+}
+
+/// Whether `c` is what `item` asks for.
+#[must_use]
+pub fn matches(item: &InstallItem, c: &Candidate) -> bool {
+    match (item, &c.source) {
+        (
+            InstallItem::InstallWindowsUpdate { update_id },
+            CandidateSource::WindowsUpdate { update_id: u, .. },
+        ) => u == update_id,
+        (
+            InstallItem::InstallPackDriver { manifest_id },
+            CandidateSource::Pack { manifest_id: m, .. },
+        ) => m == manifest_id,
+        _ => false,
+    }
+}
+
+fn kind_of(item: &InstallItem) -> SourceKind {
+    match item {
+        InstallItem::InstallWindowsUpdate { .. } => SourceKind::WindowsUpdate,
+        InstallItem::InstallPackDriver { .. } => SourceKind::Pack,
+    }
+}
+
+fn describe(item: &InstallItem) -> String {
+    match item {
+        InstallItem::InstallWindowsUpdate { update_id } => format!("Windows Update {update_id}"),
+        InstallItem::InstallPackDriver { manifest_id } => {
+            format!("driver pack entry {manifest_id}")
+        }
+    }
+}
+
+impl Resolver<'_> {
+    /// Resolves `items` (duplicates are ignored).
+    pub async fn resolve(&self, items: &[InstallItem]) -> Result<Resolved, ResolveError> {
+        let mut wanted: Vec<InstallItem> = Vec::new();
+        for i in items {
+            if !wanted.contains(i) {
+                wanted.push(i.clone());
+            }
+        }
+        let devices = self
+            .inventory
+            .devices()
+            .await
+            .map_err(ResolveError::Inventory)?;
+
+        let mut found: Vec<Candidate> = Vec::new();
+        let mut scan_failure: Option<Failure> = None;
+        for source in self.sources {
+            if !wanted.iter().any(|i| kind_of(i) == source.kind()) {
+                continue;
+            }
+            let mut stream = source.scan(&devices);
+            while let Some(r) = stream.next().await {
+                match r {
+                    Ok(c) if wanted.iter().any(|i| matches(i, &c)) => found.push(c),
+                    Ok(_) => {}
+                    Err(f) => {
+                        scan_failure.get_or_insert(f);
+                    }
+                }
+            }
+        }
+
+        let missing: Vec<InstallItem> = wanted
+            .iter()
+            .filter(|i| !found.iter().any(|c| matches(i, c)))
+            .cloned()
+            .collect();
+        if !missing.is_empty() {
+            return Err(match scan_failure {
+                Some(f) => ResolveError::Source(f),
+                None => ResolveError::NotFound(missing),
+            });
+        }
+
+        let eval = policy::evaluate_all(&devices, found.clone(), self.blocklist, self.policy);
+        let mut offers = Vec::new();
+        let mut refused = Vec::new();
+        for item in &wanted {
+            if let Some(o) = eval.offered.iter().find(|o| matches(item, &o.candidate)) {
+                offers.push(o.clone());
+                continue;
+            }
+            let reason = found
+                .iter()
+                .filter(|c| matches(item, c))
+                .find_map(|c| {
+                    eval.rejected
+                        .iter()
+                        .find(|(id, _)| *id == c.id)
+                        .map(|(_, r)| r.clone())
+                })
+                .unwrap_or(RejectReason::NotNewer);
+            refused.push((describe(item), reason));
+        }
+        if !refused.is_empty() {
+            return Err(ResolveError::Policy(refused));
+        }
+        Ok(Resolved { devices, offers })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+    use detent_core::{
+        fake::{FakeConfig, FakeScenario},
+        ids::{ManifestId, UpdateId},
+    };
+
+    fn item(c: &Candidate) -> InstallItem {
+        detent_ipc::client::install_item(c)
+    }
+
+    fn run(
+        s: FakeScenario,
+        items: &[InstallItem],
+        opts: PolicyOptions,
+    ) -> Result<Resolved, ResolveError> {
+        let (inv, sources, _) = s.into_fakes(FakeConfig::instant());
+        let r = Resolver {
+            inventory: inv.as_ref(),
+            sources: &sources,
+            blocklist: &Blocklist::default(),
+            policy: opts,
+        };
+        futures::executor::block_on(r.resolve(items))
+    }
+
+    #[test]
+    fn resolves_offered_items_in_request_order() {
+        let s = FakeScenario::prototype();
+        let eval = policy::evaluate_all(
+            &s.devices,
+            s.candidates.clone(),
+            &Blocklist::default(),
+            PolicyOptions::default(),
+        );
+        let mut items: Vec<InstallItem> = eval.offered.iter().map(|o| item(&o.candidate)).collect();
+        items.reverse();
+        items.push(items[0].clone()); // duplicate: ignored
+        let r = run(s, &items, PolicyOptions::default()).unwrap();
+        assert_eq!(r.offers.len(), eval.offered.len());
+        assert!(matches(&items[0], &r.offers[0].candidate));
+    }
+
+    #[test]
+    fn unknown_ids_are_not_found() {
+        let items = [InstallItem::InstallWindowsUpdate {
+            update_id: UpdateId::new("00000000-0000-4000-8000-000000000000").unwrap(),
+        }];
+        let e = run(FakeScenario::prototype(), &items, PolicyOptions::default()).unwrap_err();
+        assert!(matches!(e, ResolveError::NotFound(ref v) if v.len() == 1));
+        assert_eq!(e.to_ipc().code, ErrorCode::NotFound);
+        let items = [InstallItem::InstallPackDriver {
+            manifest_id: ManifestId::new("nope").unwrap(),
+        }];
+        assert!(matches!(
+            run(FakeScenario::prototype(), &items, PolicyOptions::default()),
+            Err(ResolveError::NotFound(_))
+        ));
+    }
+
+    #[test]
+    fn policy_is_rechecked_not_trusted() {
+        // The UI offered it, but the helper's own blocklist refuses it.
+        let s = FakeScenario::prototype();
+        let eval = policy::evaluate_all(
+            &s.devices,
+            s.candidates.clone(),
+            &Blocklist::default(),
+            PolicyOptions::default(),
+        );
+        let offered = eval.offered[0].candidate.clone();
+        let (inv, sources, _) = s.into_fakes(FakeConfig::instant());
+        let block = Blocklist {
+            entries: vec![policy::BlockEntry {
+                hardware_id_prefix: None,
+                provider: offered.provider.clone(),
+                versions: None,
+                reason: "known bad".into(),
+            }],
+        };
+        let r = Resolver {
+            inventory: inv.as_ref(),
+            sources: &sources,
+            blocklist: &block,
+            policy: PolicyOptions::default(),
+        };
+        let e = futures::executor::block_on(r.resolve(&[item(&offered)])).unwrap_err();
+        match &e {
+            ResolveError::Policy(v) => {
+                assert_eq!(v[0].1, RejectReason::Blocklisted("known bad".into()));
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(e.to_ipc().code, ErrorCode::Policy);
+        assert!(e.to_string().contains("blocklist (known bad)"));
+    }
+}
