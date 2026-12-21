@@ -196,17 +196,25 @@ fn run(cli: Cli) -> Res<()> {
             let store = open_store(&cfg)?;
             let e = |e: detent_depot::store::DbError| e.to_string();
             let rows = store.upstream_rows().map_err(e)?;
-            println!("{} (Detent depot {})", cfg.name, env!("CARGO_PKG_VERSION"));
+            println!("{} · Detent depot {}", cfg.name, env!("CARGO_PKG_VERSION"));
             println!("Data: {}", cfg.data_dir.display());
             println!();
             println!("Sources:");
+            // Building the registry starts nothing (upstreams connect lazily).
+            let built = sources::upstreams(&cfg);
             for k in ALL_UPSTREAMS {
-                let s = cfg.upstream(k);
                 let r = rows.get(&k).cloned().unwrap_or_default();
+                let state = match built.iter().find(|u| u.kind == k) {
+                    None => {
+                        println!("  {:<8} not in this build", upstream_name(k));
+                        continue;
+                    }
+                    Some(u) if u.enabled => "on",
+                    Some(_) => "off",
+                };
                 println!(
-                    "  {:<8} {:<3} {:>8} offers  indexed {}{}",
+                    "  {:<8} {state:<3} {:>8} offers  indexed {}{}",
                     upstream_name(k),
-                    if s.enabled { "on" } else { "off" },
                     r.offers,
                     r.last_indexed.map_or_else(|| "never".into(), rfc3339),
                     r.last_error

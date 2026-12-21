@@ -126,6 +126,7 @@ h2{font:600 12px var(--sans);text-transform:uppercase;letter-spacing:.08em;color
 section{background:var(--plate);border:1px solid var(--line);border-radius:14px;padding:18px 20px;margin-bottom:16px}
 table{width:100%;border-collapse:collapse}
 td,th{text-align:left;padding:7px 0;border-top:1px solid var(--line);vertical-align:top}
+td+td,th+th{padding-left:18px}
 th{font-weight:500;color:var(--mute);border-top:0;padding-top:0;font-size:13px}
 td.n,th.n{text-align:right}
 .mute{color:var(--mute)}.ok{color:var(--ok)}.warn{color:var(--warn)}.bad{color:var(--bad)}
@@ -135,6 +136,7 @@ td.n,th.n{text-align:right}
 .bar i{display:block;height:100%;background:var(--ok)}
 button{font:600 14px var(--sans);background:var(--ink);color:var(--plate);border:0;border-radius:999px;padding:10px 18px;cursor:pointer}
 .pair{display:flex;gap:24px;align-items:center;flex-wrap:wrap}
+.pair>div{flex:1;min-width:260px}
 .pair svg{width:184px;height:184px;border-radius:8px}
 .code{font:500 44px/1 var(--num);letter-spacing:.04em}
 .link{font:13px ui-monospace,monospace;word-break:break-all;color:var(--mute)}
@@ -152,7 +154,7 @@ pub fn render(s: &PageStatus, shown: Option<&ShownCode>) -> String {
          <meta name=viewport content=\"width=device-width,initial-scale=1\">\
          <meta name=referrer content=no-referrer>\
          <title>{name} · Detent depot</title><style>{STYLE}</style></head><body><main>\
-         <header><h1>{name}<small>Detent depot {ver}</small></h1>\
+         <header><h1>{name}<small>v{ver}</small></h1>\
          <form method=post action=/pair><button>Pair a PC</button></form></header>",
         name = esc(&st.name),
         ver = esc(&st.version),
@@ -174,11 +176,9 @@ pub fn render(s: &PageStatus, shown: Option<&ShownCode>) -> String {
     }
 
     // Upstreams.
-    h.push_str(
-        "<section><h2>Sources</h2><table><tr><th>Source<th class=n>Offers<th>Indexed<th></tr>",
-    );
+    h.push_str("<section><h2>Sources</h2><table><tr><th>Source<th class=n>Offers<th>Indexed</tr>");
     if st.upstreams.is_empty() {
-        h.push_str("<tr><td colspan=4 class=mute>No sources in this build.</tr>");
+        h.push_str("<tr><td colspan=3 class=mute>No sources in this build.</tr>");
     }
     for u in &st.upstreams {
         let indexed = u.last_indexed.as_deref().map_or_else(
@@ -195,7 +195,7 @@ pub fn render(s: &PageStatus, shown: Option<&ShownCode>) -> String {
         };
         let _ = write!(
             h,
-            "<tr><td>{name} {state}{err}<td class=n>{offers}<td class=mute>{indexed}<td></tr>",
+            "<tr><td>{name} {state}{err}<td class=n>{offers}<td class=mute>{indexed}</tr>",
             name = upstream_name(u.upstream),
             err = u
                 .last_error
