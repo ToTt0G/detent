@@ -54,6 +54,34 @@ use crate::{
 /// How often a running WUA job is polled for progress and cancellation.
 const POLL: Duration = Duration::from_millis(250);
 
+/// How long a search may take before it is aborted (a stuck online search
+/// would otherwise hold the helper forever). Online driver searches take
+/// seconds to a few minutes.
+const SEARCH_DEADLINE: Duration = Duration::from_secs(20 * 60);
+
+/// How long a job may take to finish after `RequestAbort` before it is
+/// abandoned (cleaned up without waiting).
+const ABORT_GRACE: Duration = Duration::from_secs(60);
+
+/// Runs its closure when dropped unless disarmed: aborts and cleans up a
+/// WUA job when an early `?` return leaves it, so no download or search
+/// keeps running inside WUA after Detent reported a failure.
+struct OnDrop<F: FnMut()>(Option<F>);
+
+impl<F: FnMut()> OnDrop<F> {
+    fn disarm(mut self) {
+        self.0 = None;
+    }
+}
+
+impl<F: FnMut()> Drop for OnDrop<F> {
+    fn drop(&mut self) {
+        if let Some(f) = self.0.as_mut() {
+            f();
+        }
+    }
+}
+
 /// The identity of one update revision.
 pub(crate) type Key = (UpdateId, u32);
 
@@ -122,6 +150,17 @@ fn cancelled() -> Failure {
     Failure::new(FailureKind::Cancelled, "cancelled", true)
 }
 
+fn search_timed_out(what: &str) -> Failure {
+    Failure::new(
+        FailureKind::ServiceUnavailable,
+        format!(
+            "{what}: Windows Update did not answer within {} minutes",
+            SEARCH_DEADLINE.as_secs() / 60
+        ),
+        true,
+    )
+}
+
 /// Runs a WUA search for `criteria` and returns the updates found.
 /// `is_cancelled` is polled; when it turns true the search is aborted.
 pub(crate) fn search(
@@ -142,18 +181,43 @@ pub(crate) fn search(
         let job = searcher
             .BeginSearch(&BSTR::from(criteria), &callback, &VARIANT::default())
             .map_err(failure(what))?;
-        let mut aborted = false;
+        let guard = OnDrop(Some(|| {
+            let _ = job.RequestAbort();
+            let _ = job.CleanUp();
+        }));
+        let started = std::time::Instant::now();
+        let mut aborted: Option<(std::time::Instant, bool)> = None; // (when, by deadline)
         while !is_true(job.IsCompleted().map_err(failure(what))?) {
             let _ = woken.recv_timeout(POLL);
-            if !aborted && is_cancelled() {
-                job.RequestAbort().map_err(failure(what))?;
-                aborted = true;
+            match aborted {
+                None if is_cancelled() => {
+                    job.RequestAbort().map_err(failure(what))?;
+                    aborted = Some((std::time::Instant::now(), false));
+                }
+                None if started.elapsed() > SEARCH_DEADLINE => {
+                    job.RequestAbort().map_err(failure(what))?;
+                    aborted = Some((std::time::Instant::now(), true));
+                }
+                // WUA ignored the abort: give up on the job (the guard
+                // cleans it up) rather than wait forever.
+                Some((at, by_deadline)) if at.elapsed() > ABORT_GRACE => {
+                    drop(guard);
+                    return Err(if by_deadline {
+                        search_timed_out(what)
+                    } else {
+                        cancelled()
+                    });
+                }
+                _ => {}
             }
         }
+        guard.disarm();
         let result = searcher.EndSearch(&job);
         let _ = job.CleanUp();
-        if aborted {
-            return Err(cancelled());
+        match aborted {
+            Some((_, false)) => return Err(cancelled()),
+            Some((_, true)) => return Err(search_timed_out(what)),
+            None => {}
         }
         let result = result.map_err(failure(what))?;
         let code = result.ResultCode().map_err(failure(what))?;
@@ -241,12 +305,21 @@ pub(crate) fn search_driver_updates(
     let session = session()?;
     let updates = search(&session, SCAN_CRITERIA, true, is_cancelled)?;
     let mut out = Vec::with_capacity(updates.len());
+    // One entry WUA can't describe must not hide every other update.
+    let mut first_error = None;
     for u in &updates {
-        if let Some(r) = record(u)? {
-            out.push(r);
+        match record(u) {
+            Ok(Some(r)) => out.push(r),
+            Ok(None) => {}
+            Err(e) => {
+                first_error.get_or_insert(e);
+            }
         }
     }
-    Ok(out)
+    match first_error {
+        Some(e) if out.is_empty() => Err(e),
+        _ => Ok(out),
+    }
 }
 
 /// Finds updates by id in WUA: the local datastore first (fast, filled by
@@ -538,6 +611,10 @@ fn download(
         let job = downloader
             .BeginDownload(&progress_cb, &callback, &VARIANT::default())
             .map_err(&f)?;
+        let guard = OnDrop(Some(|| {
+            let _ = job.RequestAbort();
+            let _ = job.CleanUp();
+        }));
         let mut pending: Vec<usize> = (0..keys.len()).collect();
         let mut aborted = false;
         loop {
@@ -592,6 +669,7 @@ fn download(
                 aborted = true;
             }
         }
+        guard.disarm();
         let result = downloader.EndDownload(&job);
         let _ = job.CleanUp();
         let result = result.map_err(&f)?;
