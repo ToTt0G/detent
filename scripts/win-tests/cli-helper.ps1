@@ -71,10 +71,21 @@ function Save-Shot($w, [string]$file) {
     $g.Dispose(); $bmp.Dispose()
 }
 
+# TaskDialog buttons are DirectUI elements: the managed UI Automation client
+# may show them only as panes (CCPushButton) without Invoke. Then the script
+# presses them as helper.ps1 does, with TDM_CLICK_BUTTON (WM_USER+102) sent
+# to the dialog window: 2 = Cancel, 100 = the accept button. This works only
+# because the test helper runs at medium integrity, like this script; UIPI
+# drops the message for the real, elevated helper's window.
+Add-Type -Namespace DetentCli -Name Win -MemberDefinition @'
+[DllImport("user32.dll")] public static extern System.IntPtr SendMessageW(System.IntPtr h, uint m, System.IntPtr w, System.IntPtr l);
+'@
+
 # Finds the button labelled $name ("Cancel" or the helper's accept label:
-# Install / Roll back; assumes an English Windows UI) and invokes it. First
-# as helper.ps1 does (a Button with that name), else any element with that
-# name that supports Invoke. Returns how it clicked, or '' if it couldn't.
+# Install / Roll back; assumes an English Windows UI) and invokes it: a
+# Button with that name, else any element with that name that supports
+# Invoke, else TDM_CLICK_BUTTON when the window shows that label. Returns
+# how it clicked, or '' if it couldn't.
 function Click($w, [string]$name, [switch]$NoClose) {
     $named = New-Object System.Windows.Automation.PropertyCondition($UIA::NameProperty, $name)
     $button = New-Object System.Windows.Automation.AndCondition(
@@ -89,6 +100,11 @@ function Click($w, [string]$name, [switch]$NoClose) {
                 $b = $pat; $how = "$($e.Current.ControlType.ProgrammaticName) $($e.Current.AutomationId)"; break
             }
         }
+    }
+    if (-not $b -and (Dialog-Text $w) -match [regex]::Escape($name)) {
+        $id = if ($name -eq 'Cancel') { 2 } else { 100 }
+        [void][DetentCli.Win]::SendMessageW([IntPtr]$w.Current.NativeWindowHandle, 0x466, [IntPtr]$id, [IntPtr]::Zero)
+        return 'TDM_CLICK_BUTTON'
     }
     if (-not $b) {
         if ($NoClose) { return '' }
