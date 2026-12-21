@@ -38,8 +38,89 @@ use crate::{
     extract::safe_relative,
     index::field,
     inf::{self, MAX_INF_SIZE},
-    matcher::{Target, decor_score, os_attr_allows, pick_catalog, section_type},
+    matcher::{Arch, Target, decor_score, os_attr_allows, section_type},
 };
+
+/// Which `CatalogFile*` field Windows uses for `arch`, among those the INF
+/// `names`: `.NTamd64` (or `.NTx86`), then `.NT`, then the plain one. Unlike
+/// SDIO's `pickcat`, an x64 PC never falls back to the x86 catalog.
+#[must_use]
+pub fn windows_catalog_field(names: &dyn Fn(usize) -> bool, arch: Arch) -> Option<usize> {
+    let own = match arch {
+        Arch::Amd64 => field::CATALOG_FILE_NTAMD64,
+        Arch::X86 => field::CATALOG_FILE_NTX86,
+    };
+    [own, field::CATALOG_FILE_NT, field::CATALOG_FILE]
+        .into_iter()
+        .find(|&n| names(n))
+}
+
+/// Whether a models-section decoration (`NTamd64.10.0...19041`, the text
+/// after the models name) applies to `t`, read strictly the way Windows
+/// reads a TargetOSVersion: `NT[arch][.major[.minor[.producttype[.suite
+/// [.build]]]]]`. Anything else (unknown text, another architecture, a newer
+/// version or build, a server-only product type) does not apply. SDIO's
+/// table lookup is lenient here (an unknown decoration counts like an
+/// undecorated one); the install-time check must not be.
+#[must_use]
+pub fn decoration_applies(decoration: &[u8], t: &Target) -> bool {
+    let Ok(d) = std::str::from_utf8(decoration) else {
+        return false;
+    };
+    let d = d.trim().to_ascii_lowercase();
+    let Some(rest) = d.strip_prefix("nt") else {
+        return false;
+    };
+    let mut parts = rest.split('.');
+    let arch = parts.next().unwrap_or("");
+    let arch_ok = match arch {
+        "" => true,
+        "amd64" => t.arch == Arch::Amd64,
+        "x86" => t.arch == Arch::X86,
+        _ => false, // arm, arm64, ia64, or garbage
+    };
+    if !arch_ok {
+        return false;
+    }
+    let num = |s: Option<&str>| -> Result<Option<i64>, ()> {
+        match s.map(str::trim) {
+            None | Some("") => Ok(None),
+            Some(s) => {
+                let v = match s.strip_prefix("0x") {
+                    Some(h) => i64::from_str_radix(h, 16),
+                    None => s.parse(),
+                };
+                v.map(Some).map_err(|_| ())
+            }
+        }
+    };
+    let (Ok(major), Ok(minor), Ok(product), Ok(_suite), Ok(build)) = (
+        num(parts.next()),
+        num(parts.next()),
+        num(parts.next()),
+        num(parts.next()),
+        num(parts.next()),
+    ) else {
+        return false;
+    };
+    if parts.next().is_some() {
+        return false;
+    }
+    let os_major = if t.major == 11 {
+        10
+    } else {
+        i64::from(t.major)
+    };
+    let wanted = (major.unwrap_or(0), minor.unwrap_or(0));
+    if wanted > (os_major, i64::from(t.minor)) {
+        return false;
+    }
+    // VER_NT_WORKSTATION = 1; Detent runs on client Windows.
+    if product.is_some_and(|p| p != 1) {
+        return false;
+    }
+    build.is_none_or(|b| b <= i64::from(t.build))
+}
 
 /// What the candidate (from the index) says the package is.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -154,6 +235,12 @@ pub fn verify_package(
             &version,
         ));
     }
+    if parsed.repeated_version_keys {
+        return Err(PackError::Mismatch(format!(
+            "{}: [Version] names DriverVer, Provider, Class or CatalogFile more than once",
+            inf_path.display()
+        )));
+    }
     if date != claim.date {
         return Err(mismatch("DriverVer date", &inf_path, &claim.date, &date));
     }
@@ -181,7 +268,21 @@ pub fn verify_package(
     // manufacturer, those with the best decoration score (0 = not for us).
     let mut ids: Vec<Vec<u8>> = Vec::new();
     for m in &parsed.manufacturers {
-        let score = |pos: usize| decor_score(section_type(&m.section_name(pos)), target);
+        let score = |pos: usize| {
+            if pos == 0 {
+                return 1; // the undecorated section
+            }
+            let decoration = m.sections.get(pos).map_or(&[][..], Vec::as_slice);
+            if !decoration_applies(decoration, target) {
+                return 0;
+            }
+            // SDIO's table orders the ones that apply (most specific wins);
+            // one it doesn't know still applies, least specifically.
+            match section_type(&m.section_name(pos)) {
+                Some(t) => decor_score(Some(t), target),
+                None => 1,
+            }
+        };
         let best = (0..m.sections.len()).map(score).max().unwrap_or(0);
         if best == 0 {
             continue;
@@ -215,13 +316,23 @@ pub fn verify_package(
         }
         resolve(inf_dir, &name).ok()
     };
-    let n = pick_catalog(&|n| cat_file(n).is_some(), target.arch).ok_or_else(|| {
+    // The catalog Windows will use: the first `CatalogFile*` the INF names
+    // in Windows' order for this architecture. It must be in the package;
+    // a missing one is not replaced by another the INF happens to name.
+    let n =
+        windows_catalog_field(&|n| parsed.fields[n].is_some(), target.arch).ok_or_else(|| {
+            PackError::Mismatch(format!(
+                "{}: names no catalog for this architecture",
+                inf_path.display()
+            ))
+        })?;
+    let catalog = cat_file(n).ok_or_else(|| {
         PackError::Mismatch(format!(
-            "{}: names no catalog for this architecture that is in the package",
-            inf_path.display()
+            "{}: its catalog {:?} is not in the package",
+            inf_path.display(),
+            parsed.fields[n].as_deref().map(text).unwrap_or_default()
         ))
     })?;
-    let catalog = cat_file(n).ok_or_else(|| PackError::Mismatch("catalog vanished".into()))?;
     let os_attr = catalog::os_attr(&read_capped(&catalog, MAX_CATALOG_SIZE)?).unwrap_or_default();
     if !os_attr_allows(&os_attr, target) {
         return Err(PackError::Mismatch(format!(
@@ -323,6 +434,89 @@ pub(crate) mod tests {
         assert!(verify_package(&d, &claim(), &t).is_err());
         fs::remove_file(d.join("Acme/X64/X.CAT")).unwrap();
         assert!(verify_package(&d, &claim(), &t).is_err());
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn decorations_are_read_strictly() {
+        let t = Target::windows_x64(22631);
+        for ok in [
+            "",
+            "NT",
+            "ntamd64",
+            "NTamd64.10.0",
+            "NTamd64.6.3",
+            "NTamd64.10.0...19041",
+            "NTamd64.10.0.1",
+            "NTamd64.10.0.0x1..22631",
+            "NT.10.0",
+        ] {
+            assert!(
+                decoration_applies(ok.as_bytes(), &t) || ok.is_empty(),
+                "{ok:?}"
+            );
+        }
+        for bad in [
+            "NTarm64",
+            "NTarm64.10.0...27000",
+            "NTx86",
+            "NTia64",
+            "NTamd64.10.0...27000",
+            "NTamd64.10.1",
+            "NTamd64.11.0",
+            "NTamd64.10.0.3",
+            "NTamd64.10.0.2",
+            "ntcore",
+            "foo",
+            "NTamd64.ten",
+            "NTamd64.10.0.1.0.1.9",
+        ] {
+            assert!(!decoration_applies(bad.as_bytes(), &t), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn catalog_is_chosen_like_windows_on_x64() {
+        let t = Target::windows_x64(22631);
+        // Only an x86 catalog: x64 Windows would not use it.
+        let x86_only = INF.replace("CatalogFile.NTamd64=x.cat", "CatalogFile.NTx86=x.cat");
+        let d = setup("verify-x86cat", &x86_only, "2:10.0");
+        let e = verify_package(&d, &claim(), &t).unwrap_err().to_string();
+        assert!(e.contains("names no catalog"), "{e}");
+        fs::remove_dir_all(&d).unwrap();
+        // The plain catalog wins over the x86 one.
+        let plain = INF.replace(
+            "CatalogFile.NTamd64=x.cat",
+            "CatalogFile.NTx86=y.cat\r\nCatalogFile=x.cat",
+        );
+        let d = setup("verify-plaincat", &plain, "2:10.0");
+        fs::write(d.join("Acme/X64/y.cat"), cat("2:10.0")).unwrap();
+        let v = verify_package(&d, &claim(), &t).unwrap();
+        assert!(v.catalog.ends_with("X.CAT"));
+        // The named amd64 catalog is missing: no fallback to another one.
+        let both = INF.replace(
+            "CatalogFile.NTamd64=x.cat",
+            "CatalogFile.NTamd64=gone.cat\r\nCatalogFile=x.cat",
+        );
+        fs::write(d.join("Acme/X64/Net.inf"), both).unwrap();
+        let e = verify_package(&d, &claim(), &t).unwrap_err().to_string();
+        assert!(e.contains("not in the package"), "{e}");
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn repeated_version_keys_are_refused() {
+        let t = Target::windows_x64(22631);
+        let twice = INF.replace(
+            "DriverVer=01/02/2024,1.2.3.4\r\n",
+            "DriverVer=01/02/2024,1.2.3.4\r\nDriverVer=01/02/2030,99.0.0.0\r\n",
+        );
+        let d = setup("verify-twice", &twice, "2:10.0");
+        let mut c = claim();
+        c.version = Some(DriverVersion([99, 0, 0, 0]));
+        c.date = DriverDate::new(2030, 1, 2).ok();
+        let e = verify_package(&d, &c, &t).unwrap_err().to_string();
+        assert!(e.contains("more than once"), "{e}");
         fs::remove_dir_all(&d).unwrap();
     }
 }

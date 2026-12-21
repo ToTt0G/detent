@@ -47,6 +47,10 @@ pub struct InfIndex {
     pub version: SdioVersion,
     /// `[Manufacturer]` entries.
     pub manufacturers: Vec<InfManufacturer>,
+    /// A `[Version]` key Detent checks (`DriverVer`, `Provider`, `Class*`,
+    /// `CatalogFile*`) appears more than once. SDIO keeps the last value,
+    /// SetupAPI reads the first, so such an INF can't be verified.
+    pub repeated_version_keys: bool,
 }
 
 /// One `[Manufacturer]` entry.
@@ -637,7 +641,7 @@ impl Indexer {
         self.scan_sections();
         self.read_strings();
         let mut fields: [Option<Vec<u8>>; field::COUNT] = Default::default();
-        let version = self.read_version(&mut fields);
+        let (version, repeated_version_keys) = self.read_version(&mut fields);
         let manufacturers = self.read_manufacturers();
         InfIndex {
             crc: self.crc,
@@ -645,6 +649,7 @@ impl Indexer {
             fields,
             version,
             manufacturers,
+            repeated_version_keys,
         }
     }
 
@@ -668,8 +673,13 @@ impl Indexer {
     }
 
     /// `[Version]`
-    fn read_version(&mut self, fields: &mut [Option<Vec<u8>>; field::COUNT]) -> SdioVersion {
+    fn read_version(
+        &mut self,
+        fields: &mut [Option<Vec<u8>>; field::COUNT],
+    ) -> (SdioVersion, bool) {
         let mut v = SdioVersion::INVALID;
+        let mut seen = [false; field::COUNT];
+        let mut repeated = false;
         for sect in self.find(b"version") {
             let mut p = Parser::new(&sect);
             while p.item(&mut self.s) {
@@ -677,6 +687,10 @@ impl Indexer {
                 self.s.lower(key.src, key.beg, key.end);
                 let key = self.s.get(key);
                 if let Some(i) = VERSION_KEYS.iter().position(|k| *k == key.as_slice()) {
+                    if let Some(s) = seen.get_mut(i) {
+                        repeated |= *s;
+                        *s = true;
+                    }
                     if i == field::DRIVER_VER {
                         if p.field(&mut self.s) {
                             p.date(&self.s, &mut v);
@@ -691,7 +705,7 @@ impl Indexer {
                 while p.field(&mut self.s) {}
             }
         }
-        v
+        (v, repeated)
     }
 
     /// `[Manufacturer]` → models sections → model lines.

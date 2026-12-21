@@ -98,12 +98,20 @@ impl Collection {
 /// (`[A-Za-z0-9._-]`, ending in `.7z`).
 fn usable_name(name: &str) -> bool {
     name.len() <= 100
-        && name.len() > 3
-        && name[name.len() - 3..].eq_ignore_ascii_case(".7z")
+        && is_7z(name)
         && !name.starts_with('.')
         && name
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        && !crate::extract::is_dos_device(name.split('.').next().unwrap_or(name))
+}
+
+/// `*.7z` (any case), compared as bytes: a file name's last three bytes may
+/// fall inside a multi-byte character (`café01`), where slicing the `str`
+/// would panic.
+fn is_7z(name: &str) -> bool {
+    let b = name.as_bytes();
+    b.len() > 3 && b[b.len() - 3..].eq_ignore_ascii_case(b".7z")
 }
 
 /// Collects `(pack path, subfolder relative to drivers\)`, sorted by name
@@ -129,10 +137,7 @@ fn scan_dir(
                 // A sub-folder that can't be read is skipped, like SDIO does.
                 let _ = scan_dir(&e.path(), &format!("{rel}\\{name}"), depth + 1, out);
             }
-        } else if meta.is_file()
-            && name.len() > 3
-            && name[name.len() - 3..].eq_ignore_ascii_case(".7z")
-        {
+        } else if meta.is_file() && is_7z(&name) {
             out.push((e.path(), rel.to_owned()));
         }
     }
@@ -187,6 +192,22 @@ mod tests {
     use crate::{extract::tests::temp_dir, index::builder::Builder, sdw::tests::encode};
 
     #[test]
+    fn pack_names() {
+        assert!(usable_name("DP_LAN_1.7z") && usable_name("dp.7Z"));
+        for bad in [
+            "NUL.7z",
+            "com1.7z",
+            ".7z",
+            "a b.7z",
+            "x.zip",
+            "caf\u{e9}.7z",
+        ] {
+            assert!(!usable_name(bad), "{bad:?}");
+        }
+        assert!(!is_7z("\u{65e5}1") && !is_7z("caf\u{e9}01") && is_7z("\u{fc}.7z"));
+    }
+
+    #[test]
     fn index_names() {
         assert_eq!(index_file_name("DP_LAN_1.7z", ""), "DP_LAN_1.bin");
         assert_eq!(
@@ -206,6 +227,11 @@ mod tests {
             "drivers/sub/DP_C_1.7z",
             "drivers/DP_NoIdx_1.7z",
             "drivers/bad name.7z",
+            // Not packs; the last three bytes are inside a character.
+            "drivers/caf\u{e9}01",
+            "drivers/\u{65e5}\u{672c}1",
+            // A pack whose name can't be a manifest id.
+            "drivers/\u{fc}.7z",
         ] {
             fs::write(root.join(p), b"").unwrap();
         }
@@ -216,7 +242,7 @@ mod tests {
         let c = Collection::load(std::slice::from_ref(&root));
         let names: Vec<_> = c.packs.iter().map(|p| p.name.as_str()).collect();
         assert_eq!(names, ["DP_A_1.7z", "DP_B_1.7z", "DP_C_1.7z"]);
-        assert_eq!(c.problems.len(), 2, "{:?}", c.problems);
+        assert_eq!(c.problems.len(), 3, "{:?}", c.problems);
         assert!(c.pack("DP_B_1.7z").is_some());
 
         fs::write(root.join("indexes/SDIO/DP_A_1.bin"), b"SDW garbage").unwrap();

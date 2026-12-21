@@ -74,7 +74,9 @@ pub fn decode(file: &[u8]) -> Result<Vec<u8>, IndexError> {
     let reader = LzmaReader::new_mem_limit(lzma, MAX_DICT_KB, None)
         .map_err(|_| IndexError::Corrupt("bad LZMA header"))?;
     let cap = usize::try_from(size).map_err(|_| IndexError::TooLarge(size))?;
-    let mut out = Vec::with_capacity(cap);
+    // The header's size is untrusted: start small and let real data grow
+    // it, so a 21-byte file can't reserve the whole limit.
+    let mut out = Vec::with_capacity(cap.min(16 * 1024 * 1024));
     let read = if mode == 1 {
         BcjReader::new_x86(reader, 0)
             .take(size)

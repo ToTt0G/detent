@@ -155,6 +155,12 @@ pub struct Index {
 /// Most decorations one `[Manufacturer]` line can carry (`strs[64]` in
 /// `indexinf_ansi`).
 pub(crate) const MAX_SECTIONS: i32 = 64;
+/// Largest position of a hardware id on its model line we accept. SDIO
+/// scores it as `0x100 * pos`; far past any real INF, far below overflow.
+pub(crate) const MAX_INF_POS: i32 = 0xFFFF;
+/// Windows' longest device id (`MAX_DEVICE_ID_LEN`): longer index strings
+/// can't match a device and are not looked up.
+const MAX_DEVICE_ID_LEN: usize = detent_core::ids::MAX_DEVICE_ID_LEN;
 
 struct Cursor<'a> {
     buf: &'a [u8],
@@ -315,7 +321,16 @@ impl Index {
 
     /// Checks every cross-reference once, so accessors can't fail later.
     fn validate(&self) -> Result<(), IndexError> {
-        let s = |off: u32, what| self.check_str(off).ok_or(IndexError::Corrupt(what));
+        // A string starts at `off` if a NUL follows somewhere: one scan for
+        // the last NUL, not one scan per offset (millions of records
+        // pointing into one huge unterminated string would be quadratic).
+        let last_nul = self.text.iter().rposition(|&b| b == 0);
+        let s = |off: u32, what| {
+            last_nul
+                .filter(|&n| off as usize <= n)
+                .map(drop)
+                .ok_or(IndexError::Corrupt(what))
+        };
         for inf in &self.infs {
             s(inf.infpath, "inf path")?;
             s(inf.inffilename, "inf name")?;
@@ -357,6 +372,10 @@ impl Index {
                 return Err(IndexError::Corrupt("hardware id → model"));
             }
             s(h.hwid, "hardware id")?;
+            // A position on the model line; SDIO scores it as `0x100 * pos`.
+            if !(0..=MAX_INF_POS).contains(&h.inf_pos) {
+                return Err(IndexError::Corrupt("hardware id position"));
+            }
         }
         Ok(())
     }
@@ -364,7 +383,18 @@ impl Index {
     fn build_lookup(&mut self) {
         let mut lookup: HashMap<Box<[u8]>, Vec<u32>> = HashMap::new();
         for (i, h) in self.hwids.iter().enumerate() {
-            let key = self.str_at(h.hwid).to_ascii_uppercase().into_boxed_slice();
+            // Look no further than a device id can be long: a longer one
+            // can't match any device, and reading every record's string to
+            // its end could be quadratic.
+            let rest = self.text.get(h.hwid as usize..).unwrap_or_default();
+            let Some(len) = rest
+                .iter()
+                .take(MAX_DEVICE_ID_LEN + 1)
+                .position(|&b| b == 0)
+            else {
+                continue;
+            };
+            let key = rest[..len].to_ascii_uppercase().into_boxed_slice();
             // `validate` capped the counts at what fits in the file, far below u32::MAX.
             lookup
                 .entry(key)
@@ -372,12 +402,6 @@ impl Index {
                 .push(u32::try_from(i).unwrap_or(u32::MAX));
         }
         self.lookup = lookup;
-    }
-
-    /// `Some(off)` if a NUL-terminated string starts at `off`.
-    fn check_str(&self, off: u32) -> Option<()> {
-        let rest = self.text.get(off as usize..)?;
-        rest.contains(&0).then_some(())
     }
 
     fn section_offset(&self, m: &ManufRec, i: u32) -> Option<u32> {
@@ -834,6 +858,13 @@ mod tests {
         assert!(
             Index::from_payload(&p).is_ok(),
             "trailing junk after the last string is fine"
+        );
+        // A hardware-id position SDIO's score would overflow on.
+        let mut b = sample();
+        b.hwids[0].inf_pos = i32::MAX;
+        assert_eq!(
+            Index::from_payload(&b.payload()).unwrap_err(),
+            IndexError::Corrupt("hardware id position")
         );
     }
 
