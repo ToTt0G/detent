@@ -194,6 +194,7 @@ fn seed_journal(s: &FakeScenario) -> Journal {
             },
         }],
         reboot_pending: false,
+        boot_time: None,
     });
     j
 }
@@ -410,6 +411,7 @@ fn batch_record(
             .unwrap_or(RestorePointStatus::NotRequested),
         items,
         reboot_pending: report.summary.reboot_required,
+        boot_time: detent_ipc::boot_time(),
     })
 }
 

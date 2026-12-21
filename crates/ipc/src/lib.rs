@@ -18,12 +18,14 @@
 //! before allocating. The client speaks first with [`Hello`]; the helper
 //! answers [`HelloAck`] or an error and closes on a protocol mismatch.
 
+pub mod boot;
 pub mod client;
 pub mod files;
 pub mod pipe;
 
 use std::io::{Read, Write};
 
+pub use boot::boot_time;
 use detent_core::{
     ids::{CandidateId, DeviceInstanceId, EntryId, ManifestId, UpdateId},
     journal::RestorePointStatus,

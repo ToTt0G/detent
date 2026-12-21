@@ -482,7 +482,10 @@ fn install_data(plan: &BatchPlan, report: &BatchReport, batch: Option<u64>) -> I
 
 /// The history document.
 pub fn history(backend: &dyn Backend) -> Result<HistoryData, CliError> {
-    Ok(HistoryData::new(&backend.journal()?))
+    Ok(HistoryData::new(
+        &backend.journal()?,
+        detent_ipc::boot_time(),
+    ))
 }
 
 /// Rolls back what history entry `entry` changed (default: the most recent

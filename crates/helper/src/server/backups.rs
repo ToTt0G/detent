@@ -254,6 +254,7 @@ impl Helper {
                     restore_point: RestorePointStatus::NotRequested,
                     items: Vec::new(),
                     reboot_pending: false,
+                    boot_time: detent_ipc::boot_time(),
                 })
             })
             .map_err(|e| err(ErrorCode::Internal, format!("{e}; nothing was restored.")))?;

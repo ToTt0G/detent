@@ -339,6 +339,7 @@ mod tests {
                     restore_point: RestorePointStatus::NotRequested,
                     items: vec![],
                     reboot_pending: false,
+                    boot_time: None,
                 })
             })
             .unwrap();

@@ -443,6 +443,7 @@ impl Backend {
                 restore_point: RestorePointStatus::NotRequested,
                 items: Vec::new(),
                 reboot_pending: false,
+                boot_time: detent_ipc::boot_time(),
             })
         })
     }
@@ -927,6 +928,7 @@ fn past_journal(now: u64) -> Journal {
             ),
         ],
         reboot_pending: false,
+        boot_time: None,
     });
     j.record_batch(BatchRecord {
         started_at: at(3),
@@ -934,6 +936,7 @@ fn past_journal(now: u64) -> Journal {
         restore_point: RestorePointStatus::Created { sequence: 100 },
         items: vec![item(3, "Intel Wi-Fi 6E AX211", "23.20.0.4", "23.30.0.6")],
         reboot_pending: false,
+        boot_time: None,
     });
     j
 }

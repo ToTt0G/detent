@@ -478,8 +478,22 @@ impl DetentApp {
             announce: String::new(),
             announce_n: 0,
         };
+        // SPEC §8.7: closed while a restart was pending, and Windows has
+        // not restarted since: open in restart instead of scanning.
+        let restart_pending = real
+            && opts.state.is_none()
+            && app
+                .backend
+                .journal()
+                .pending_reboot(detent_ipc::boot_time())
+                .is_some();
         match opts.state {
             Some(s) => app.apply_state(s),
+            None if restart_pending => {
+                app.m.resume_restart();
+                app.restart_at = -10.0;
+                app.say("Restart needed".into());
+            }
             None => app.at(0.25, Timer::AutoScan),
         }
         if real && opts.state.is_none() {
@@ -1154,6 +1168,9 @@ impl DetentApp {
                 let r: Vec<usize> = (0..n).filter(|&i| m.drivers[i].reboot_required).collect();
                 if r.len() == 1 && !(n == 1 && self.hot().is_some()) {
                     m.drivers[r[0]].name.clone()
+                } else if n == 0 {
+                    // Opened in restart for an earlier session (§8.7).
+                    "Restart to finish installing".into()
                 } else {
                     String::new()
                 }

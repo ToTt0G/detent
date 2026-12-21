@@ -175,6 +175,7 @@ mod tests {
             restore_point: RestorePointStatus::NotRequested,
             items: vec![],
             reboot_pending: false,
+            boot_time: None,
         }
     }
 
@@ -187,7 +188,7 @@ mod tests {
         s.update(|j| j.batch_mut(id).unwrap().reboot_pending = true)
             .unwrap();
         let again = JournalStore::open(&path).unwrap();
-        assert_eq!(again.read(Journal::pending_reboot), Some(id));
+        assert_eq!(again.read(|j| j.pending_reboot(None)), Some(id));
         // No temp files left behind.
         let names: Vec<_> = std::fs::read_dir(&d.0)
             .unwrap()

@@ -20,7 +20,9 @@ use detent_core::{
     Category,
     batch::{BatchPlan, Exclusion, RestorePointRule},
     device::{CandidateSource, Device, InstalledDriver, SignerClass},
-    journal::{Entry, EntryKind, ItemOutcome, Journal, RestorePointStatus, RollbackMethod},
+    journal::{
+        Entry, EntryKind, ItemOutcome, Journal, RestorePointStatus, RollbackMethod, Timestamp,
+    },
     pipeline::{ItemState, ItemView},
     policy::{OfferReason, OfferedUpdate, RejectReason, Tier},
     version::{DriverDate, DriverVersion},
@@ -701,9 +703,10 @@ pub struct EntryJson {
 }
 
 impl EntryJson {
-    /// From a journal entry.
+    /// From a journal entry; `current_boot` is when Windows last started
+    /// (a batch's restart is done once it has started again since).
     #[must_use]
-    pub fn new(journal: &Journal, e: &Entry) -> Self {
+    pub fn new(journal: &Journal, e: &Entry, current_boot: Option<Timestamp>) -> Self {
         let undoable = !journal.undo_targets(e.id).is_empty();
         match &e.kind {
             EntryKind::Batch(b) => Self {
@@ -741,7 +744,7 @@ impl EntryJson {
                         }
                     })
                     .collect(),
-                reboot_pending: b.reboot_pending,
+                reboot_pending: b.awaits_restart(current_boot),
                 undoable,
             },
             EntryKind::Rollback(r) => Self {
@@ -784,18 +787,19 @@ pub struct HistoryData {
 }
 
 impl HistoryData {
-    /// From the journal.
+    /// From the journal; `current_boot` is when Windows last started
+    /// ([`detent_ipc::boot_time`]).
     #[must_use]
-    pub fn new(journal: &Journal) -> Self {
+    pub fn new(journal: &Journal, current_boot: Option<Timestamp>) -> Self {
         Self {
             entries: journal
                 .entries
                 .iter()
                 .rev()
-                .map(|e| EntryJson::new(journal, e))
+                .map(|e| EntryJson::new(journal, e, current_boot))
                 .collect(),
             last_undoable: journal.last_undoable().map(|id| id.0),
-            pending_reboot: journal.pending_reboot().map(|id| id.0),
+            pending_reboot: journal.pending_reboot(current_boot).map(|id| id.0),
         }
     }
 }

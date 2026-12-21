@@ -1462,12 +1462,29 @@ impl Model {
         vec![Effect::Announce("Undone".into())]
     }
 
+    /// The app was closed while an earlier batch waited for a restart and
+    /// Windows has not restarted since (the journal says so): open in
+    /// restart (SPEC §8.7) instead of scanning. Only from a fresh launch.
+    pub(crate) fn resume_restart(&mut self) {
+        if self.mode != Mode::Idle || !self.drivers.is_empty() {
+            return;
+        }
+        self.needs_restart = true;
+        // Not this session's installs: no undo bead, and no seal after.
+        self.undo_restart = true;
+        self.mode = Mode::Restart;
+    }
+
     /// The PC restarted (simulated in fake mode) or the restart was handled.
     pub(crate) fn restarted(&mut self) {
         self.needs_restart = false;
         if self.undo_restart {
             self.undo_restart = false;
-            self.mode = Mode::Results;
+            self.mode = if self.drivers.is_empty() {
+                Mode::Idle
+            } else {
+                Mode::Results
+            };
         } else {
             self.mode = Mode::Done;
         }
@@ -2094,5 +2111,23 @@ mod tests {
         assert_eq!(ordinal(3), "3rd");
         assert_eq!(ordinal(11), "11th");
         assert_eq!(ordinal(22), "22nd");
+    }
+
+    #[test]
+    fn a_launch_with_a_restart_pending_opens_in_restart() {
+        let mut m = Model::new(1.0);
+        m.resume_restart();
+        assert_eq!(m.mode, Mode::Restart);
+        assert!(m.needs_restart);
+        assert_eq!(m.knob("", 0).label, "Restart now");
+        assert_eq!(m.knob_click(0.0).0, KnobAction::Restart);
+        m.restarted();
+        assert_eq!(m.mode, Mode::Idle);
+        assert!(!m.needs_restart);
+        // Never over a session already under way.
+        let mut busy = Model::new(1.0);
+        busy.mode = Mode::Scanning;
+        busy.resume_restart();
+        assert_eq!(busy.mode, Mode::Scanning);
     }
 }

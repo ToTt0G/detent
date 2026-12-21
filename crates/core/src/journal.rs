@@ -80,8 +80,41 @@ pub struct BatchRecord {
     pub finished_at: Option<Timestamp>,
     pub restore_point: RestorePointStatus,
     pub items: Vec<BatchItem>,
-    /// A restart is still pending for this batch (the next launch opens in restart).
+    /// An install in this batch asked for a restart. Whether it is still
+    /// waiting for one is [`BatchRecord::awaits_restart`]: nothing clears
+    /// this flag after the restart.
     pub reboot_pending: bool,
+    /// When Windows last started, as of this batch (now − uptime), so a
+    /// later reader can tell whether the PC has restarted since. `None` in
+    /// journals written before it was recorded, or when unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boot_time: Option<Timestamp>,
+}
+
+impl BatchRecord {
+    /// Slack when comparing boot times: each is now − uptime, read at a
+    /// different moment, so the same boot can differ by a few seconds (and
+    /// by small clock corrections).
+    pub const BOOT_SLACK_SECS: u64 = 120;
+
+    /// Whether the PC has started again since this batch, given when it
+    /// last started (`current_boot`). Without a recorded boot time (an older
+    /// journal), a boot after the batch started counts.
+    #[must_use]
+    pub fn restarted_since(&self, current_boot: Timestamp) -> bool {
+        match self.boot_time {
+            Some(b) => current_boot.0 > b.0.saturating_add(Self::BOOT_SLACK_SECS),
+            None => current_boot > self.started_at,
+        }
+    }
+
+    /// Whether this batch still waits for a restart: an install asked for
+    /// one and the PC has not restarted since. With `current_boot` unknown,
+    /// the flag alone decides.
+    #[must_use]
+    pub fn awaits_restart(&self, current_boot: Option<Timestamp>) -> bool {
+        self.reboot_pending && !current_boot.is_some_and(|b| self.restarted_since(b))
+    }
 }
 
 /// How a rollback was done (PLAN §3 "Undo, done honestly").
@@ -314,11 +347,13 @@ impl Journal {
             .find(|&id| !self.undo_targets(id).is_empty())
     }
 
-    /// A batch still waiting for a restart (the app opens in restart mode).
+    /// The newest batch still waiting for a restart (the app opens in
+    /// restart mode, SPEC §8.7), given when Windows last started
+    /// (`current_boot`, see [`BatchRecord::awaits_restart`]).
     #[must_use]
-    pub fn pending_reboot(&self) -> Option<EntryId> {
+    pub fn pending_reboot(&self, current_boot: Option<Timestamp>) -> Option<EntryId> {
         self.entries.iter().rev().find_map(|e| match &e.kind {
-            EntryKind::Batch(b) if b.reboot_pending => Some(e.id),
+            EntryKind::Batch(b) if b.awaits_restart(current_boot) => Some(e.id),
             _ => None,
         })
     }
@@ -378,6 +413,7 @@ mod tests {
                 ),
             ],
             reboot_pending: true,
+            boot_time: Some(Timestamp(1_765_990_000)),
         }
     }
 
@@ -407,7 +443,42 @@ mod tests {
         );
         assert_eq!(t[0].restores, Some(drv("6.0.9549.1")));
         assert_eq!(j.last_undoable(), Some(b));
-        assert_eq!(j.pending_reboot(), Some(b));
+        assert_eq!(j.pending_reboot(None), Some(b));
+        assert_eq!(j.pending_reboot(Some(Timestamp(1_765_990_000))), Some(b));
+    }
+
+    #[test]
+    fn a_restart_since_the_batch_resolves_its_pending_reboot() {
+        let mut j = Journal::default();
+        let b = j.record_batch(batch());
+        let booted = Timestamp(1_765_990_000);
+        // The same boot, read a little later or with a clock correction.
+        assert_eq!(j.pending_reboot(Some(Timestamp(booted.0 + 5))), Some(b));
+        assert_eq!(j.pending_reboot(Some(Timestamp(booted.0 - 30))), Some(b));
+        // Windows started again after the batch.
+        assert_eq!(j.pending_reboot(Some(Timestamp(1_766_000_400))), None);
+        // A newer batch asked for a restart in this boot: that one is pending.
+        let mut newer = batch();
+        newer.started_at = Timestamp(1_766_001_000);
+        newer.boot_time = Some(Timestamp(1_766_000_400));
+        let n = j.record_batch(newer);
+        assert_eq!(j.pending_reboot(Some(Timestamp(1_766_000_401))), Some(n));
+        assert_eq!(j.pending_reboot(Some(Timestamp(1_766_009_000))), None);
+
+        // An older journal without a boot time: a boot after the batch
+        // started counts as a restart; one before it doesn't.
+        let mut v: serde_json::Value = serde_json::from_str(&j.to_json().unwrap()).unwrap();
+        let first = v["entries"][0].as_object_mut().unwrap();
+        assert!(first.remove("boot_time").is_some());
+        let mut old = Journal::from_json(&v.to_string()).unwrap();
+        assert_eq!(
+            old.get(b)
+                .map(|e| matches!(&e.kind, EntryKind::Batch(r) if r.boot_time.is_none())),
+            Some(true)
+        );
+        old.batch_mut(n).unwrap().reboot_pending = false;
+        assert_eq!(old.pending_reboot(Some(Timestamp(1_765_999_000))), Some(b));
+        assert_eq!(old.pending_reboot(Some(Timestamp(1_766_000_200))), None);
     }
 
     #[test]
@@ -460,7 +531,7 @@ mod tests {
         let mut j = Journal::default();
         let b = j.record_batch(batch());
         j.batch_mut(b).unwrap().reboot_pending = false;
-        assert_eq!(j.pending_reboot(), None);
+        assert_eq!(j.pending_reboot(None), None);
     }
 
     #[test]
@@ -496,6 +567,7 @@ mod tests {
             restore_point: RestorePointStatus::NotRequested,
             items: Vec::new(),
             reboot_pending: false,
+            boot_time: None,
         });
         // Rollback n undoes entry n-1: 100 000 links.
         for n in 2..=100_001u64 {
