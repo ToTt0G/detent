@@ -26,13 +26,22 @@ pub struct Http {
 }
 
 impl Default for Http {
+    fn default() -> Self {
+        Self::with_timeout(Duration::from_secs(30 * 60))
+    }
+}
+
+impl Http {
+    /// An agent that gives up on any one request after `global` (connecting
+    /// gives up after 20 s, or `global` if shorter).
     // ring is deprecated in rustls only for lacking post-quantum key
     // exchange. That protects confidentiality against future decryption;
     // our downloads are public and their integrity rests on minisign and
     // Authenticode, not TLS. ring avoids aws-lc's C/cmake build when
     // cross-compiling for Windows.
     #[allow(deprecated, reason = "see comment: ring's only gap is PQ key exchange")]
-    fn default() -> Self {
+    #[must_use]
+    pub fn with_timeout(global: Duration) -> Self {
         let tls = ureq::tls::TlsConfig::builder()
             .provider(ureq::tls::TlsProvider::Rustls)
             .root_certs(ureq::tls::RootCerts::PlatformVerifier)
@@ -44,8 +53,8 @@ impl Default for Http {
             .tls_config(tls)
             .https_only(true)
             .max_redirects(5)
-            .timeout_connect(Some(Duration::from_secs(20)))
-            .timeout_global(Some(Duration::from_secs(30 * 60)))
+            .timeout_connect(Some(global.min(Duration::from_secs(20))))
+            .timeout_global(Some(global))
             .user_agent(concat!("Detent/", env!("CARGO_PKG_VERSION")))
             .build()
             .into();
