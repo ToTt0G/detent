@@ -89,6 +89,37 @@ fn source_json(k: SourceKind) -> SourceJson {
     }
 }
 
+/// One `DETENT_TIMINGS` line: `+1.234s <source>[/<upstream>] <what>`.
+fn timing_line(t: std::time::Duration, ev: &ScanEvent) -> String {
+    let at = format!("+{:.3}s", t.as_secs_f64());
+    match ev {
+        ScanEvent::Found(c) => {
+            let from = match &c.source {
+                detent_core::device::CandidateSource::Upstream { upstream, .. }
+                | detent_core::device::CandidateSource::Depot { upstream, .. } => {
+                    format!(
+                        "{}/{}",
+                        detent_sources::source_name(c.source.kind()),
+                        upstream
+                    )
+                }
+                _ => detent_sources::source_name(c.source.kind()).to_owned(),
+            };
+            format!(
+                "{at} {} found {}",
+                crate::human::clean(&from),
+                crate::human::clean(c.id.as_str())
+            )
+        }
+        ScanEvent::Failed { source, failure } => format!(
+            "{at} {} failed: {}",
+            detent_sources::source_name(*source),
+            crate::human::clean(&failure.message)
+        ),
+        ScanEvent::SourceDone(s) => format!("{at} {} done", detent_sources::source_name(*s)),
+    }
+}
+
 /// Lists devices, asks every source the settings ask for (each on its own
 /// thread, as the app does), merges what they find (the same driver from
 /// several sources counts once) and applies policy.
@@ -104,7 +135,14 @@ pub async fn search(backend: &dyn Backend) -> Result<Search, CliError> {
     let mut warnings = Vec::new();
     let mut failed = HashSet::new();
     let mut events = detent_sources::scan_all(sources, devices.clone());
+    // DETENT_TIMINGS=1: each source's answers with the time, on stderr
+    // (docs/CLI.md, "For contributors").
+    let timings = std::env::var_os("DETENT_TIMINGS").is_some_and(|v| v == "1");
+    let start = std::time::Instant::now();
     while let Some(ev) = events.next().await {
+        if timings {
+            eprintln!("{}", timing_line(start.elapsed(), &ev));
+        }
         match ev {
             ScanEvent::Found(c) => candidates.push(*c),
             ScanEvent::Failed { source, failure } => {

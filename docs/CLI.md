@@ -417,3 +417,8 @@ To try it without touching drivers, add `"--fake"` to the arguments.
   admin. [`scripts/win-tests/cli-helper.ps1`](../scripts/win-tests/cli-helper.ps1)
   drives it, clicking the window through UI Automation (possible only
   because the test helper is unelevated).
+- `DETENT_TIMINGS=1` makes `detent updates` (and `install --all`'s search)
+  print every source's answers to stderr as they arrive:
+  `+1.234s Vendors/intel found upstream:…`, `+9.876s Vendors done`.
+  [`scripts/win-tests/local.ps1`](../scripts/win-tests/local.ps1) uses it
+  to time the vendor and SDIO searches on a real PC.
