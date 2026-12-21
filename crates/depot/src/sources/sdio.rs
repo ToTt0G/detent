@@ -1,0 +1,598 @@
+//! The SDIO upstream: Snappy Driver Installer Origin's driver packs, from
+//! SDIO's official `SDIO_Update` torrent.
+//!
+//! **Indexing** ([`Indexer::refresh`], once a day):
+//!
+//! 1. Fetch `SDIO_Update.torrent` conditionally ([`http::fetch_torrent`]);
+//!    `304` or the same info hash means the release is unchanged.
+//! 2. Parse it into a [`Catalog`]: packs with their families and versions,
+//!    and each pack's index.
+//! 3. Fetch every index (about 24 MB) from SDIO's web seed, piece by piece,
+//!    each piece checked against the torrent's SHA-1 piece hashes
+//!    ([`http::download_verified`]). Indexes already on disk are re-checked
+//!    against the new torrent and kept if they still match.
+//! 4. Read them without the packs ([`detent_sdio::listing`]) and turn every
+//!    INF into one offer ([`offers::offer_for`]): a `replace_all` batch, so
+//!    offers of packs whose version changed or whose family vanished are
+//!    withdrawn. The family diff is logged and kept in `last-diff.json`.
+//!
+//! The first refresh after a start returns the full batch from what is on
+//! disk, without asking SDIO's server again if it was asked less than a day
+//! ago.
+//!
+//! **Fetching** ([`Fetcher::fetch`]): get the offer's pack, extract only
+//! the INF's folder ([`detent_sdio::extract`]), and slice it into a bundle
+//! ([`crate::bundle::write_bundle`]). The pack comes from, in order:
+//!
+//! 1. the depot's own copy, if it still holds the pack (it keeps each pack
+//!    for its seeding window, so a batch of offers from one pack downloads
+//!    it once; concurrent fetches of one pack wait for each other);
+//! 2. the web seed over HTTPS, if it has the pack (it serves about a
+//!    quarter of them), checked piece by piece;
+//! 3. the torrent, with only that pack selected ([`swarm`]).
+//!
+//! Packs from either source are then seeded under the swarm's policy.
+
+pub mod catalog;
+pub mod http;
+pub mod offers;
+mod storage;
+pub mod swarm;
+
+use std::{
+    collections::HashMap,
+    fs,
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+use catalog::{Catalog, CatalogDiff, CatalogPack};
+use detent_depot_proto::{Inventory, Provenance, UpstreamKind};
+use detent_sdio::listing::{IndexSet, list_infs};
+use futures::{FutureExt, future::BoxFuture};
+use http::{Http, TorrentFetch, UreqHttp, Validators};
+use offers::SdioLocator;
+use serde::{Deserialize, Serialize};
+use swarm::{Swarm, SwarmConfig};
+use tokio::sync::{Mutex as AsyncMutex, OnceCell};
+
+use super::{TorrentStats, TorrentStatsSource};
+use crate::{
+    config::TorrentConfig,
+    source::{Bundle, Ctx, Fetcher, IndexBatch, IndexedOffer, Indexer, SourceError},
+};
+
+/// How often SDIO's server is asked for a new torrent, at most.
+const CHECK_INTERVAL: Duration = Duration::from_secs(20 * 60 * 60);
+
+/// The swarm settings for `depot.toml`'s `[torrent]` section.
+#[must_use]
+pub fn swarm_config(t: &TorrentConfig) -> SwarmConfig {
+    SwarmConfig {
+        upload_bps: u32::try_from(t.upload_limit_bytes()).unwrap_or(u32::MAX),
+        peer_port: t.peer_port,
+        seed_ratio: if t.seed_ratio.is_finite() && t.seed_ratio >= 0.0 {
+            t.seed_ratio
+        } else {
+            1.0
+        },
+        seed_window: t.seed_window(),
+        ..SwarmConfig::default()
+    }
+}
+
+/// What is kept between runs (`state.json` in the work dir).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct Persisted {
+    validators: Validators,
+    /// Unix seconds of the last torrent check.
+    last_check: u64,
+}
+
+struct Current {
+    catalog: Arc<Catalog>,
+    torrent: Vec<u8>,
+}
+
+#[derive(Default)]
+struct State {
+    current: Option<Current>,
+    /// Whether this process returned a full batch yet.
+    published: bool,
+}
+
+/// The SDIO upstream: indexer and fetcher.
+pub struct SdioUpstream {
+    config: SwarmConfig,
+    /// Whether to try SDIO's web seed for packs before the torrent.
+    prefer_web_seed: bool,
+    /// Made on first use, with the depot's user agent.
+    http: std::sync::OnceLock<Arc<dyn Http>>,
+    web_seed_bytes: Arc<AtomicU64>,
+    state: AsyncMutex<State>,
+    swarm: OnceCell<Arc<Swarm>>,
+    /// One fetch per pack at a time.
+    pack_locks: Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
+}
+
+impl std::fmt::Debug for SdioUpstream {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SdioUpstream")
+            .field("config", &self.config)
+            .finish_non_exhaustive()
+    }
+}
+
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+async fn blocking<T: Send + 'static>(
+    f: impl FnOnce() -> Result<T, SourceError> + Send + 'static,
+) -> Result<T, SourceError> {
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|e| SourceError::Other(e.to_string()))?
+}
+
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), SourceError> {
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    fs::write(&tmp, bytes)?;
+    fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+fn json<T: Serialize>(v: &T) -> Result<Vec<u8>, SourceError> {
+    serde_json::to_vec_pretty(v).map_err(|e| SourceError::Other(e.to_string()))
+}
+
+impl SdioUpstream {
+    /// The upstream with `depot.toml`'s `[torrent]` settings.
+    #[must_use]
+    pub fn new(torrent: &TorrentConfig) -> Self {
+        Self {
+            config: swarm_config(torrent),
+            prefer_web_seed: true,
+            http: std::sync::OnceLock::new(),
+            web_seed_bytes: Arc::new(AtomicU64::new(0)),
+            state: AsyncMutex::new(State::default()),
+            swarm: OnceCell::new(),
+            pack_locks: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn http(&self, ctx: &Ctx) -> Arc<dyn Http> {
+        self.http
+            .get_or_init(|| Arc::new(UreqHttp::new(&ctx.user_agent, self.web_seed_bytes.clone())))
+            .clone()
+    }
+
+    async fn swarm(&self, ctx: &Ctx) -> Result<Arc<Swarm>, SourceError> {
+        self.swarm
+            .get_or_try_init(|| async {
+                let swarm = Swarm::new(ctx.work_dir.join("packs"), self.config.clone())?;
+                swarm.sweep().await?;
+                // The seeding policy runs once a minute while the swarm
+                // exists.
+                let weak = Arc::downgrade(&swarm);
+                tokio::spawn(async move {
+                    let mut every = tokio::time::interval(Duration::from_secs(60));
+                    every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                    loop {
+                        every.tick().await;
+                        let Some(swarm) = weak.upgrade() else { break };
+                        if let Err(e) = swarm.tick().await {
+                            tracing::warn!("SDIO: seeding policy: {e}");
+                        }
+                    }
+                });
+                Ok::<_, SourceError>(swarm)
+            })
+            .await
+            .cloned()
+    }
+
+    /// Bytes this process fetched from SDIO's web seed (indexes and packs).
+    #[must_use]
+    pub fn web_seed_bytes(&self) -> u64 {
+        self.web_seed_bytes.load(Ordering::Relaxed)
+    }
+
+    /// `(fetched, uploaded)` bytes over BitTorrent by this process.
+    #[must_use]
+    pub fn torrent_transferred(&self) -> (u64, u64) {
+        self.swarm.get().map_or((0, 0), |s| s.transferred())
+    }
+
+    /// The catalog of the current release, once one is loaded.
+    pub async fn catalog(&self) -> Option<Arc<Catalog>> {
+        self.state
+            .lock()
+            .await
+            .current
+            .as_ref()
+            .map(|c| c.catalog.clone())
+    }
+
+    async fn refresh_inner(&self, ctx: &Ctx) -> Result<IndexBatch, SourceError> {
+        let work = ctx.work_dir.clone();
+        fs::create_dir_all(work.join("indexes"))?;
+        let mut state = self.state.lock().await;
+        let mut persisted: Persisted = fs::read(work.join("state.json"))
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default();
+
+        // What the last run left.
+        if state.current.is_none()
+            && let (Ok(torrent), Ok(cat)) = (
+                fs::read(work.join("SDIO_Update.torrent")),
+                fs::read(work.join("catalog.json")),
+            )
+            && let Ok(catalog) = serde_json::from_slice::<Catalog>(&cat)
+        {
+            state.current = Some(Current {
+                catalog: Arc::new(catalog),
+                torrent,
+            });
+        }
+
+        let due = now().saturating_sub(persisted.last_check) >= CHECK_INTERVAL.as_secs()
+            || state.current.is_none();
+        let mut new_release = None;
+        if due {
+            let http = self.http(ctx);
+            let validators = if state.current.is_some() {
+                persisted.validators.clone()
+            } else {
+                Validators::default()
+            };
+            let fetched = blocking(move || http::fetch_torrent(http.as_ref(), &validators)).await?;
+            persisted.last_check = now();
+            if let TorrentFetch::Fetched { bytes, validators } = fetched {
+                let parsed = {
+                    let b = bytes.clone();
+                    blocking(move || Catalog::parse(&b)).await?
+                };
+                persisted.validators = validators;
+                let same = state
+                    .current
+                    .as_ref()
+                    .is_some_and(|c| c.catalog.info_hash == parsed.info_hash);
+                if !same {
+                    new_release = Some((parsed, bytes));
+                }
+            }
+            write_atomic(&work.join("state.json"), &json(&persisted)?)?;
+        }
+
+        if let Some((catalog, torrent)) = new_release {
+            let old = state.current.as_ref().map(|c| c.catalog.clone());
+            let catalog = Arc::new(catalog);
+            self.fetch_indexes(self.http(ctx), &work, &catalog).await?;
+            let diff = CatalogDiff::between(old.as_deref(), &catalog);
+            tracing::info!(
+                info_hash = %catalog.info_hash,
+                packs = catalog.packs.len(),
+                unchanged = diff.unchanged.len(),
+                updated = diff.updated.len(),
+                added = diff.added.len(),
+                removed = diff.removed.len(),
+                "SDIO: new release"
+            );
+            write_atomic(&work.join("SDIO_Update.torrent"), &torrent)?;
+            write_atomic(&work.join("catalog.json"), &json(catalog.as_ref())?)?;
+            write_atomic(&work.join("last-diff.json"), &json(&diff)?)?;
+            state.current = Some(Current { catalog, torrent });
+            state.published = false;
+        }
+
+        let Some(current) = state.current.as_ref() else {
+            return Ok(IndexBatch::default());
+        };
+        // Held packs follow the current release (a new one drops packs it
+        // no longer has). Only if a swarm exists or packs are on disk.
+        if self.swarm.initialized() || work.join("packs").join("swarm.json").is_file() {
+            let swarm = self.swarm(ctx).await?;
+            swarm
+                .resume(current.torrent.clone(), &current.catalog)
+                .await?;
+        }
+        if state.published {
+            return Ok(IndexBatch::default());
+        }
+        let catalog = current.catalog.clone();
+        let offers =
+            blocking(move || Ok(offers_from_disk(&work.join("indexes"), &catalog))).await?;
+        state.published = true;
+        Ok(IndexBatch {
+            offers,
+            replace_all: true,
+        })
+    }
+
+    /// Makes `indexes/` hold exactly the verified indexes of `catalog`.
+    async fn fetch_indexes(
+        &self,
+        http: Arc<dyn Http>,
+        work: &Path,
+        catalog: &Arc<Catalog>,
+    ) -> Result<(), SourceError> {
+        let catalog = catalog.clone();
+        let dir = work.join("indexes");
+        blocking(move || {
+            let cancel = AtomicBool::new(false);
+            let mut wanted = std::collections::HashSet::new();
+            let mut missing = Vec::new();
+            for pack in catalog.packs.values() {
+                let Some(file) = &pack.index else {
+                    missing.push(pack.name.clone());
+                    continue;
+                };
+                let name = pack.index_name();
+                let path = dir.join(&name);
+                wanted.insert(name);
+                if let Ok(bytes) = fs::read(&path)
+                    && catalog.verify_file(file, &bytes).is_ok()
+                {
+                    continue;
+                }
+                match http::download_verified(
+                    http.as_ref(),
+                    &catalog,
+                    &pack.index_torrent_path(),
+                    file,
+                    &path,
+                    &cancel,
+                ) {
+                    Ok(()) => {}
+                    // Not on the web seed: that pack gets no offers.
+                    Err(SourceError::Network(e)) if e.contains("HTTP 404") => {
+                        missing.push(pack.name.clone());
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            if !missing.is_empty() {
+                tracing::warn!(?missing, "SDIO: packs without an index; they get no offers");
+            }
+            for e in fs::read_dir(&dir)?.filter_map(Result::ok) {
+                let name = e.file_name().to_string_lossy().into_owned();
+                if !wanted.contains(&name) {
+                    let _ = fs::remove_file(e.path());
+                }
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    fn pack_lock(&self, pack: &str) -> Arc<AsyncMutex<()>> {
+        self.pack_locks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(pack.to_owned())
+            .or_default()
+            .clone()
+    }
+
+    async fn fetch_inner(&self, ctx: &Ctx, offer: &IndexedOffer) -> Result<Bundle, SourceError> {
+        if offer.upstream != UpstreamKind::Sdio {
+            return Err(SourceError::Other("not an SDIO offer".into()));
+        }
+        let loc: SdioLocator = serde_json::from_value(offer.payload.locator.clone())
+            .map_err(|e| SourceError::BadData(format!("SDIO locator: {e}")))?;
+        let (catalog, pack) = {
+            let state = self.state.lock().await;
+            let current = state
+                .current
+                .as_ref()
+                .ok_or_else(|| SourceError::Other("no SDIO release loaded yet".into()))?;
+            let pack = current
+                .catalog
+                .packs
+                .get(&loc.pack)
+                .cloned()
+                .ok_or_else(|| {
+                    SourceError::BadData(format!("{} is no longer in SDIO's torrent", loc.pack))
+                })?;
+            (current.catalog.clone(), pack)
+        };
+        let swarm = self.swarm(ctx).await?;
+        let lock = self.pack_lock(&pack.name);
+        let guard = lock.lock().await;
+        let (pack_path, lease) = self
+            .get_pack(self.http(ctx), &swarm, &catalog, &pack)
+            .await?;
+        drop(guard);
+
+        let temp = ctx.temp_dir.join(format!(
+            "sdio-{}-{:x}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        let shelf = ctx.shelf_dir.clone();
+        let offer_id = offer.offer_id.clone();
+        let provenance = Provenance {
+            source: format!(
+                "SDIO_Update torrent {}: drivers/{}",
+                catalog.info_hash, pack.name
+            ),
+            upstream_sha256: None,
+            fetched_at: time::OffsetDateTime::now_utc()
+                .format(&time::format_description::well_known::Rfc3339)
+                .unwrap_or_default(),
+        };
+        let result = blocking(move || {
+            let r = slice(&pack_path, &loc, &temp, &shelf, &offer_id, provenance);
+            let _ = fs::remove_dir_all(&temp);
+            r
+        })
+        .await;
+        drop(lease);
+        result
+    }
+
+    /// The pack on disk, with a lease that keeps it there.
+    async fn get_pack(
+        &self,
+        http: Arc<dyn Http>,
+        swarm: &Arc<Swarm>,
+        catalog: &Arc<Catalog>,
+        pack: &CatalogPack,
+    ) -> Result<(PathBuf, swarm::Lease), SourceError> {
+        if let Some(held) = swarm.complete_pack(&pack.name).await {
+            return Ok(held);
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        if self.prefer_web_seed {
+            let h = http.clone();
+            let path = pack.torrent_path();
+            let on_web_seed = blocking(move || http::web_seed_has(h.as_ref(), &path)).await;
+            if matches!(on_web_seed, Ok(true)) {
+                let catalog = catalog.clone();
+                let p = pack.clone();
+                let dest = swarm.pack_path(&pack.name);
+                let c = cancel.clone();
+                // Stops the download if this future is dropped.
+                let _stop = StopOnDrop(cancel.clone());
+                let got = blocking(move || {
+                    http::download_verified(
+                        http.as_ref(),
+                        &catalog,
+                        &p.torrent_path(),
+                        &p.file,
+                        &dest,
+                        &c,
+                    )
+                })
+                .await;
+                match got {
+                    Ok(()) => {
+                        let lease = swarm.adopt(pack).await?;
+                        return Ok((swarm.pack_path(&pack.name), lease));
+                    }
+                    Err(e) => {
+                        tracing::warn!(pack = %pack.name, "SDIO: web seed failed ({e}); using the torrent");
+                    }
+                }
+            }
+        }
+        let _stop = StopOnDrop(cancel.clone());
+        swarm.download(pack, &cancel).await
+    }
+}
+
+/// Sets the flag when dropped (a cancelled fetch).
+struct StopOnDrop(Arc<AtomicBool>);
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Offers for every pack in `catalog` whose index is in `index_dir`.
+fn offers_from_disk(index_dir: &Path, catalog: &Catalog) -> Vec<IndexedOffer> {
+    let names: Vec<String> = catalog.packs.keys().cloned().collect();
+    let set = IndexSet::load(index_dir, &names);
+    for p in &set.problems {
+        tracing::warn!("SDIO: {p}");
+    }
+    let mut offers = Vec::new();
+    for indexed in &set.packs {
+        let Some(pack) = catalog.packs.get(&indexed.name) else {
+            continue;
+        };
+        for inf in list_infs(&indexed.index) {
+            if let Some(o) = offers::offer_for(pack, &catalog.info_hash, &inf) {
+                offers.push(o);
+            }
+        }
+    }
+    // Two INFs can't share an id, but keep the batch clean if an index
+    // lists one path twice.
+    let mut seen = std::collections::HashSet::new();
+    offers.retain(|o| seen.insert(o.offer_id.clone()));
+    offers
+}
+
+/// Extracts the offer's folder from the pack into `temp` and writes the
+/// bundle.
+fn slice(
+    pack: &Path,
+    loc: &SdioLocator,
+    temp: &Path,
+    shelf: &Path,
+    offer_id: &str,
+    provenance: Provenance,
+) -> Result<Bundle, SourceError> {
+    fs::create_dir_all(temp.parent().unwrap_or(temp))?;
+    let cancel = AtomicBool::new(false);
+    let extracted =
+        detent_sdio::extract::extract_folder(pack, &loc.folder, temp, &|_, _| {}, &cancel)
+            .map_err(|e| SourceError::BadData(e.to_string()))?;
+    let want = format!("{}{}", loc.folder, loc.inf)
+        .replace('/', "\\")
+        .to_ascii_lowercase();
+    let inf = extracted
+        .files
+        .iter()
+        .find(|f| f.to_string_lossy().replace('/', "\\").to_ascii_lowercase() == want)
+        .ok_or_else(|| SourceError::BadData(format!("{} is not in the pack", loc.inf)))?;
+    crate::bundle::write_bundle(
+        shelf,
+        &temp.join(inf),
+        offer_id,
+        UpstreamKind::Sdio,
+        provenance,
+    )
+}
+
+impl Indexer for SdioUpstream {
+    fn upstream(&self) -> UpstreamKind {
+        UpstreamKind::Sdio
+    }
+
+    fn refresh<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, Result<IndexBatch, SourceError>> {
+        self.refresh_inner(ctx).boxed()
+    }
+
+    fn for_inventory<'a>(
+        &'a self,
+        _ctx: &'a Ctx,
+        _inventory: &'a Inventory,
+    ) -> BoxFuture<'a, Result<IndexBatch, SourceError>> {
+        // The whole index comes from `refresh`; nothing to look up per PC.
+        async { Ok(IndexBatch::default()) }.boxed()
+    }
+}
+
+impl Fetcher for SdioUpstream {
+    fn upstream(&self) -> UpstreamKind {
+        UpstreamKind::Sdio
+    }
+
+    fn fetch<'a>(
+        &'a self,
+        ctx: &'a Ctx,
+        offer: &'a IndexedOffer,
+    ) -> BoxFuture<'a, Result<Bundle, SourceError>> {
+        self.fetch_inner(ctx, offer).boxed()
+    }
+}
+
+impl TorrentStatsSource for SdioUpstream {
+    fn torrent_stats(&self) -> TorrentStats {
+        self.swarm
+            .get()
+            .map_or_else(TorrentStats::default, |s| s.stats())
+    }
+}
