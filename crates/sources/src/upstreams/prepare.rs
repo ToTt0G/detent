@@ -4,7 +4,8 @@
 //!
 //! It wraps the helper's runner. For a batch with such drivers it first
 //! downloads and slices each one, one at a time
-//! ([`LocalUpstreams::prepare`]), reporting them as downloading;
+//! ([`LocalUpstreams::prepare`]), reporting them as downloading with no
+//! known progress (`total` 0: fetchers report none);
 //! then it hands the batch on with each candidate's bundle hash filled in,
 //! so the helper's one confirmation window lists everything. A driver that
 //! could not be prepared fails (download stage) and the rest go on; the
@@ -204,10 +205,11 @@ impl BatchRunner for PreparingRunner {
                         break;
                     }
                 }
-                let total = o.candidate.size_bytes;
+                // No progress comes back from an upstream's fetch: a total
+                // of 0 says so (the app shows it as indeterminate, not 0%).
                 send(BatchEvent::Item(view(
                     &o,
-                    ItemState::Downloading { done: 0, total },
+                    ItemState::Downloading { done: 0, total: 0 },
                 )));
                 let work = prepare_one(&upstreams, &o);
                 let outcome = wait_or_cancel(work, &mut ctl_rx, &mut dequeued).await;

@@ -61,6 +61,10 @@ pub(crate) struct Driver {
     pub st: St,
     /// Download fraction, 0..1.
     pub dl: f32,
+    /// Downloading without a known size or progress: a driver Detent
+    /// prepares itself from a vendor's or SDIO's package
+    /// ([`Model::preparing`]).
+    pub dl_unknown: bool,
     /// Install fraction, 0..1 (1 once installed).
     pub fill: f32,
     /// When its install started (model clock, seconds).
@@ -113,6 +117,7 @@ impl Driver {
             },
             st: St::Pend,
             dl: 0.0,
+            dl_unknown: false,
             fill: 0.0,
             installing_since: None,
             install_secs: detent_core::eta::install_prior_secs(offer.category) * install_scale,
@@ -404,6 +409,18 @@ impl Model {
                 self.mode,
                 Mode::Results | Mode::Working | Mode::Error | Mode::Done
             )
+    }
+
+    /// Whether a driver of this batch is being prepared: downloading with
+    /// no size or progress to show (a vendor's or SDIO's package Detent
+    /// downloads and slices before the helper installs it). The knob's edge
+    /// then shows the indeterminate spinner (SPEC §8.4).
+    pub(crate) fn preparing(&self) -> bool {
+        self.mode == Mode::Working
+            && self
+                .sent
+                .iter()
+                .any(|&i| self.drivers[i].dl_unknown && self.drivers[i].st == St::Pend)
     }
 
     /// Whether clicking `i` does something.
@@ -1331,6 +1348,7 @@ impl Model {
         }
         let mut fx = Vec::new();
         let d = &mut self.drivers[i];
+        d.dl_unknown = matches!(it.state, ItemState::Downloading { total: 0, .. });
         match &it.state {
             ItemState::Queued => {}
             ItemState::Downloading { done, total } => {
@@ -1666,6 +1684,49 @@ mod tests {
             m.drivers[1].id().clone()
         ))));
         assert!(!m.queue.contains(&1));
+    }
+
+    #[test]
+    fn a_download_without_progress_is_preparing_not_zero() {
+        let mut m = model();
+        m.knob_click(0.0);
+        assert!(!m.preparing());
+        let ev = |m: &Model, state| BatchEvent::Item(view(m, 0, state));
+        // A driver Detent prepares itself reports no size: indeterminate.
+        m.on_batch(&ev(&m, ItemState::Downloading { done: 0, total: 0 }), 0.0);
+        assert!(m.preparing());
+        assert!(m.drivers[0].dl.abs() < 1e-6);
+        // Prepared: queued for the helper, nothing indeterminate left.
+        m.on_batch(&ev(&m, ItemState::Queued), 1.0);
+        assert!(!m.preparing());
+        // A download with a size shows real progress.
+        m.on_batch(
+            &ev(
+                &m,
+                ItemState::Downloading {
+                    done: 25,
+                    total: 100,
+                },
+            ),
+            2.0,
+        );
+        assert!(!m.preparing());
+        assert!((m.drivers[0].dl - 0.25).abs() < 1e-6);
+        // A failure ends it too.
+        m.on_batch(&ev(&m, ItemState::Downloading { done: 0, total: 0 }), 3.0);
+        assert!(m.preparing());
+        m.on_batch(
+            &ev(
+                &m,
+                ItemState::Failed {
+                    stage: detent_core::pipeline::Stage::Download,
+                    retryable: false,
+                    message: "x".into(),
+                },
+            ),
+            4.0,
+        );
+        assert!(!m.preparing());
     }
 
     #[test]

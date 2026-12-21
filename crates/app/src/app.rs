@@ -941,14 +941,20 @@ impl DetentApp {
                 st.moving = true; // it pulses
             }
         }
+        // A driver being prepared has no progress to show: the knob's edge
+        // spins as an indeterminate scan does, and stays indeterminate while
+        // it fades (SPEC §8.4).
+        let preparing = self.m.preparing();
         if self.m.mode == Mode::Scanning {
             self.scan_indet = now - self.scan_last > 10.0;
-            if self.scan_indet && !self.reduce {
-                st.moving = true;
-            }
+        } else if preparing {
+            self.scan_indet = true;
+        }
+        if self.scan_indet && self.scan_a > 0.01 && !self.reduce {
+            st.moving = true;
         }
         st.go(&mut self.scan_p, self.scan_t, dt, 5.0, snap);
-        let sa = if self.m.mode == Mode::Scanning {
+        let sa = if self.m.mode == Mode::Scanning || preparing {
             1.0
         } else {
             0.0

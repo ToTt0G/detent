@@ -240,9 +240,12 @@ fn a_candidate_names_the_model_it_matched() {
     let mut o = offer("sdio:p.7z/a/b.inf", BROAD, "31.0.2.0", (2025, 2, 1));
     o.upstream = UpstreamKind::Sdio;
     o.title = "AMD Radeon RX 6400".into();
-    o.hardware_ids.insert(0, HardwareId::new(r"PCI\VEN_1002&DEV_743F").unwrap());
-    o.model_titles
-        .insert(HardwareId::new(BROAD).unwrap(), "AMD Radeon RX 6800\u{0007}".into());
+    o.hardware_ids
+        .insert(0, HardwareId::new(r"PCI\VEN_1002&DEV_743F").unwrap());
+    o.model_titles.insert(
+        HardwareId::new(BROAD).unwrap(),
+        "AMD Radeon RX 6800\u{0007}".into(),
+    );
     let got = candidates_for(&inv, &[o]);
     assert_eq!(got.len(), 1);
     assert_eq!(got[0].0.title.as_str(), "AMD Radeon RX 6800");
@@ -410,7 +413,8 @@ fn the_runner_prepares_bundles_before_the_batch() {
     );
     assert!(matches!(
         events.first(),
-        Some(BatchEvent::Item(v)) if matches!(v.state, ItemState::Downloading { .. })
+        // Preparing has no progress to report: an unknown total.
+        Some(BatchEvent::Item(v)) if v.state == ItemState::Downloading { done: 0, total: 0 }
     ));
     assert!(matches!(events.last(), Some(BatchEvent::Finished(r)) if r.summary.done == 1));
     std::fs::remove_dir_all(&dir).unwrap();
