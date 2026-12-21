@@ -35,7 +35,7 @@ pub const FILE_DESCRIPTION: &str = "Detent";
 /// The project, not a company: Detent is a community project.
 pub const COMPANY_NAME: &str = "The Detent project";
 const COPYRIGHT: &str = "Copyright (C) the Detent contributors. Licensed under GPL-3.0-or-later.";
-const COMMENTS: &str = "https://github.com/detent-app/detent";
+const COMMENTS: &str = "https://github.com/ToTt0G/detent";
 
 /// Which application manifest to embed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

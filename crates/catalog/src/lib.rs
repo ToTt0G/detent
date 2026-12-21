@@ -65,5 +65,5 @@ pub(crate) fn device_suffix(id: &detent_core::CandidateId) -> String {
 pub const USER_AGENT: &str = concat!(
     "Detent/",
     env!("CARGO_PKG_VERSION"),
-    " (+https://github.com/detent-app/detent)"
+    " (+https://github.com/ToTt0G/detent)"
 );

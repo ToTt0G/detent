@@ -21,7 +21,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.100"
 license = "GPL-3.0-or-later"
-repository = "https://github.com/detent-app/detent"
+repository = "https://github.com/ToTt0G/detent"
 publish = false
 
 [workspace.dependencies]

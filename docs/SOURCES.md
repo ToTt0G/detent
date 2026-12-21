@@ -127,7 +127,7 @@ distinguish WHQL from attestation); `verify` classifies the `.cat` honestly
 driver), and the helper derives the final signer class from the verified
 certificate EKUs.
 
-**Etiquette:** a plain `Detent/<version> (+https://github.com/detent-app/detent)`
+**Etiquette:** a plain `Detent/<version> (+https://github.com/ToTt0G/detent)`
 user agent, no cookies, nothing about the PC but the hardware id being
 searched; at most two requests in flight with 250 ms between starts; at most
 800 requests per scan. Searches are cached for a day and details for a month

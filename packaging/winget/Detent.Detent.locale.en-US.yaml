@@ -3,12 +3,12 @@ PackageIdentifier: Detent.Detent
 PackageVersion: "{{VERSION}}"
 PackageLocale: en-US
 Publisher: The Detent project
-PublisherUrl: https://github.com/detent-app
-PublisherSupportUrl: https://github.com/detent-app/detent/issues
+PublisherUrl: https://github.com/ToTt0G
+PublisherSupportUrl: https://github.com/ToTt0G/detent/issues
 PackageName: Detent
-PackageUrl: https://github.com/detent-app/detent
+PackageUrl: https://github.com/ToTt0G/detent
 License: GPL-3.0-or-later
-LicenseUrl: https://github.com/detent-app/detent/blob/main/LICENSE
+LicenseUrl: https://github.com/ToTt0G/detent/blob/main/LICENSE
 ShortDescription: Free, open-source Windows driver updater. Drivers never change unless you click.
 Description: |-
   Detent scans your PC for newer drivers from Windows Update, shows what it
@@ -20,6 +20,6 @@ Tags:
   - driver-updater
   - windows-update
   - open-source
-ReleaseNotesUrl: https://github.com/detent-app/detent/releases/tag/v{{VERSION}}
+ReleaseNotesUrl: https://github.com/ToTt0G/detent/releases/tag/v{{VERSION}}
 ManifestType: defaultLocale
 ManifestVersion: 1.10.0

@@ -7,7 +7,7 @@ Templates for submitting Detent to
 | Placeholder | Value |
 |---|---|
 | `{{VERSION}}` | `0.1.0` (no `v`) |
-| `{{MSI_URL}}` | `https://github.com/detent-app/detent/releases/download/v{{VERSION}}/<the .msi asset>` |
+| `{{MSI_URL}}` | `https://github.com/ToTt0G/detent/releases/download/v{{VERSION}}/<the .msi asset>` |
 | `{{MSI_SHA256}}` | upper-case SHA-256 of that MSI (`SHA256SUMS` in the release) |
 | `{{PRODUCT_CODE}}` | the MSI's ProductCode, `{GUID}` (changes every version) |
 | `{{RELEASE_DATE}}` | `YYYY-MM-DD` |

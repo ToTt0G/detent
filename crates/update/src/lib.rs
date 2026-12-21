@@ -99,10 +99,10 @@ pub const PACKAGE_ID: &str = "Detent";
 pub const CHANNEL: &str = "win";
 /// Where the newest feed is (GitHub serves the latest release's asset).
 pub const FEED_URL: &str =
-    "https://github.com/detent-app/detent/releases/latest/download/releases.win.json";
+    "https://github.com/ToTt0G/detent/releases/latest/download/releases.win.json";
 /// Packages are fetched from their own release, so a release published
 /// between the feed GET and the package GET can't mix them up.
-pub const RELEASE_DOWNLOAD_BASE: &str = "https://github.com/detent-app/detent/releases/download";
+pub const RELEASE_DOWNLOAD_BASE: &str = "https://github.com/ToTt0G/detent/releases/download";
 
 /// The AppUserModelID Velopack gives the Start-menu shortcut
 /// (`velopack.<packId>`); the app must use the same one so the taskbar and
