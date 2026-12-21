@@ -5,11 +5,11 @@
 /// Settings applies the next time the user comes back to the app.
 #[cfg(windows)]
 pub(crate) fn reduced_motion() -> bool {
-    use windows::Win32::{
-        Foundation::BOOL,
-        UI::WindowsAndMessaging::{
+    use windows::{
+        Win32::UI::WindowsAndMessaging::{
             SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
         },
+        core::BOOL,
     };
     let mut on = BOOL(1);
     // SAFETY: SPI_GETCLIENTAREAANIMATION writes one BOOL through pvParam, which

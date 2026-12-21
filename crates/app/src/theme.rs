@@ -130,13 +130,15 @@ impl Theme {
     }
 
     /// The plate's shadow: a 1 px `edge` outline plus a soft drop (SPEC §2).
+    /// GPUI's `blur_radius` is the Gaussian sigma; a CSS blur radius B has
+    /// sigma B / 2, so the CSS numbers are halved here.
     pub(crate) fn plate_shadow(&self) -> Vec<BoxShadow> {
         vec![
             shadow(self.edge, 0.0, 0.0, 1.0),
             BoxShadow {
                 color: self.shadow,
                 offset: point(px(0.), px(34.)),
-                blur_radius: px(60.),
+                blur_radius: px(30.), // CSS blur 60
                 spread_radius: px(-34.),
                 inset: false,
             },
@@ -150,7 +152,7 @@ impl Theme {
             BoxShadow {
                 color: self.shadow,
                 offset: point(px(0.), px(14.)),
-                blur_radius: px(26.),
+                blur_radius: px(13.), // CSS blur 26
                 spread_radius: px(-16.),
                 inset: false,
             },
