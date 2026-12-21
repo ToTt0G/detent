@@ -99,7 +99,7 @@ mod win {
         println!("OK plan {} drivers", p.items.len());
         let (fut, mut handle) = client().run(p);
         let ctl = handle.control.clone();
-        let code = futures::executor::block_on(async move {
+        futures::executor::block_on(async move {
             let mut retried = false;
             let mut code = 1;
             let drive = async {
@@ -107,11 +107,11 @@ mod win {
                     match &ev {
                         BatchEvent::Started { items } => println!("EVENT started {}", items.len()),
                         BatchEvent::Item(v) => {
-                            println!("EVENT item {} {:?}", v.id, short(&v.state))
+                            println!("EVENT item {} {:?}", v.id, short(&v.state));
                         }
                         BatchEvent::RestorePoint(r) => println!("EVENT restore-point {r:?}"),
                         BatchEvent::Rejected { action, error } => {
-                            println!("EVENT rejected {action:?}: {error}")
+                            println!("EVENT rejected {action:?}: {error}");
                         }
                         BatchEvent::Progress { .. } => {}
                         BatchEvent::Idle(r) => {
@@ -158,8 +158,7 @@ mod win {
             };
             futures::join!(fut, drive);
             code
-        });
-        code
+        })
     }
 
     fn is_decline(s: &ItemState) -> bool {
