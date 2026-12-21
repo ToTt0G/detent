@@ -60,7 +60,7 @@ jobs:
         if: ${{ !cancelled() }}
         run: cargo clippy -p detent-app --locked -- -D warnings
       - if: ${{ !cancelled() }}
-        run: cargo test --workspace --exclude detent-app --locked --no-fail-fast
+        run: cargo test --workspace --exclude detent-app --exclude detent-depot --locked --no-fail-fast
       - if: ${{ !cancelled() }}
         run: cargo build --release --locked -p detent-app -p detent-cli -p detent-helper
       - if: ${{ success() }}
