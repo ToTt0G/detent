@@ -105,7 +105,9 @@ impl BatchPlan {
     /// Total download size.
     #[must_use]
     pub fn total_bytes(&self) -> u64 {
-        self.items.iter().map(|i| i.candidate.size_bytes).sum()
+        self.items
+            .iter()
+            .fold(0u64, |acc, i| acc.saturating_add(i.candidate.size_bytes))
     }
 
     /// Whether anything in the plan is likely to need a restart.

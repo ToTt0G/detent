@@ -98,9 +98,11 @@ fn printable_ascii(s: &str, max: usize) -> Result<(), &'static str> {
 fn validate_instance_id(s: &str) -> Result<String, &'static str> {
     printable_ascii(s, MAX_DEVICE_ID_LEN)?;
     // Real instance ids contain ':' and '_' (e.g. `SWD\DAFUPNPPROVIDER\UUID:RINCON_…`),
-    // so only '..', '/', drive prefixes and ':\\' are refused. Instance ids are keys, never file paths:
-    // code that derives a path from one must sanitise it separately.
-    if s.contains("..")
+    // so only '..', '/', leading '\' (UNC/device paths), drive prefixes and ':\\'
+    // are refused. Instance ids are keys, never file paths: code that derives a
+    // path from one must sanitise it separately.
+    if s.starts_with('\\')
+        || s.contains("..")
         || s.contains('/')
         || s.contains(":\\")
         || s.as_bytes().get(1) == Some(&b':')
@@ -116,7 +118,13 @@ fn validate_hardware_id(s: &str) -> Result<String, &'static str> {
 }
 
 fn validate_update_id(s: &str) -> Result<String, &'static str> {
-    let t = s.trim_start_matches('{').trim_end_matches('}');
+    let t = if s.starts_with('{') || s.ends_with('}') {
+        s.strip_prefix('{')
+            .and_then(|u| u.strip_suffix('}'))
+            .ok_or("unbalanced braces")?
+    } else {
+        s
+    };
     let groups: Vec<&str> = t.split('-').collect();
     let lens = [8, 4, 4, 4, 12];
     if groups.len() != 5
@@ -132,8 +140,8 @@ fn validate_update_id(s: &str) -> Result<String, &'static str> {
 
 fn validate_token(s: &str) -> Result<String, &'static str> {
     printable_ascii(s, 128)?;
-    if s.starts_with('.') {
-        return Err("starts with '.'");
+    if s.starts_with('.') || s.contains("..") {
+        return Err("starts with '.' or contains '..'");
     }
     if !s
         .bytes()
@@ -279,6 +287,8 @@ mod tests {
         assert!(DeviceInstanceId::new("").is_err());
         assert!(DeviceInstanceId::new("A".repeat(201)).is_err());
         assert!(DeviceInstanceId::new(r"C:\Windows\evil.inf").is_err());
+        assert!(DeviceInstanceId::new(r"\\server\share").is_err());
+        assert!(DeviceInstanceId::new(r"\\.\pipe\detent").is_err());
         assert!(DeviceInstanceId::new(r"..\..\x").is_err());
         assert!(DeviceInstanceId::new("A\u{7}B").is_err());
     }
@@ -288,6 +298,9 @@ mod tests {
         let id = UpdateId::new("{0B4A5F2E-1C3D-4E5F-8A9B-0C1D2E3F4A5B}").unwrap();
         assert_eq!(id.as_str(), "0b4a5f2e-1c3d-4e5f-8a9b-0c1d2e3f4a5b");
         assert!(UpdateId::new("0b4a5f2e-1c3d-4e5f-8a9b-0c1d2e3f4a5").is_err());
+        assert!(UpdateId::new("{{0B4A5F2E-1C3D-4E5F-8A9B-0C1D2E3F4A5B}}").is_err());
+        assert!(UpdateId::new("{0B4A5F2E-1C3D-4E5F-8A9B-0C1D2E3F4A5B").is_err());
+        assert!(UpdateId::new("0B4A5F2E-1C3D-4E5F-8A9B-0C1D2E3F4A5B}").is_err());
         assert!(UpdateId::new("cmd.exe /c whoami").is_err());
     }
 
@@ -295,6 +308,7 @@ mod tests {
     fn manifest_ids_reject_paths() {
         assert!(ManifestId::new("DP_WLAN_25.07.1.7z-netwtw10.inf-3f2a").is_ok());
         assert!(ManifestId::new(r"..\evil").is_err());
+        assert!(ManifestId::new("a..b").is_err());
         assert!(ManifestId::new("a/b").is_err());
         assert!(ManifestId::new(".hidden").is_err());
     }

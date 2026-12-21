@@ -28,7 +28,19 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{batch::BatchPlan, ids::CandidateId, policy::Tier};
+use crate::{batch::BatchPlan, category::Category, ids::CandidateId, policy::Tier};
+
+/// Install-order group matching [`crate::batch::plan`]:
+/// normal (0) → network (1) → boot-critical storage (2) → graphics (3) → firmware (4).
+fn install_rank(tier: Tier, category: Option<Category>) -> u8 {
+    match tier {
+        Tier::Firmware => 4,
+        _ if category == Some(Category::Display) => 3,
+        Tier::BootCriticalStorage => 2,
+        Tier::Network => 1,
+        Tier::Normal => 0,
+    }
+}
 
 /// Hard cap on concurrent downloads.
 pub const MAX_PARALLEL_DOWNLOADS: usize = 6;
@@ -263,21 +275,29 @@ pub struct Summary {
 #[derive(Debug, Clone)]
 pub struct Scheduler {
     items: Vec<ItemView>,
+    /// Parallel to `items`: install-order group (`0` normal, `1` network,
+    /// `2` boot-critical storage, `3` display, `4` firmware).
+    ranks: Vec<u8>,
     config: SchedulerConfig,
     cancelled: bool,
     installs_open: bool,
 }
 
 impl Scheduler {
-    /// A scheduler for `plan`'s items, in plan order.
+    /// A scheduler for `plan`'s items, in plan order (normal → network →
+    /// boot-critical storage → graphics → firmware).
     #[must_use]
     pub fn new(plan: &BatchPlan, config: SchedulerConfig) -> Self {
-        Self::from_items(
-            plan.items
-                .iter()
-                .map(|o| (o.candidate.id.clone(), o.tier, o.candidate.size_bytes)),
-            config,
-        )
+        let mut s = Self::empty(config);
+        for o in &plan.items {
+            s.push(
+                o.candidate.id.clone(),
+                o.tier,
+                install_rank(o.tier, Some(o.category)),
+                o.candidate.size_bytes,
+            );
+        }
+        s
     }
 
     /// A scheduler for `(id, tier, size)` items, in install order.
@@ -286,6 +306,14 @@ impl Scheduler {
         items: impl IntoIterator<Item = (CandidateId, Tier, u64)>,
         config: SchedulerConfig,
     ) -> Self {
+        let mut s = Self::empty(config);
+        for (id, tier, size) in items {
+            s.push(id, tier, install_rank(tier, None), size);
+        }
+        s
+    }
+
+    fn empty(config: SchedulerConfig) -> Self {
         let config = SchedulerConfig {
             max_parallel_downloads: config
                 .max_parallel_downloads
@@ -293,19 +321,20 @@ impl Scheduler {
             max_attempts: config.max_attempts.max(1),
             ..config
         };
-        let mut s = Self {
+        Self {
             items: Vec::new(),
+            ranks: Vec::new(),
             config,
             cancelled: false,
             installs_open: !config.wait_for_restore_point,
-        };
-        for (id, tier, size) in items {
-            s.push(id, tier, size);
         }
-        s
     }
 
-    fn push(&mut self, id: CandidateId, tier: Tier, size_bytes: u64) {
+    fn push(&mut self, id: CandidateId, tier: Tier, rank: u8, size_bytes: u64) {
+        // Ignore duplicate ids so every item in the queue is uniquely addressable.
+        if self.items.iter().any(|i| i.id == id) {
+            return;
+        }
         let view = ItemView {
             id,
             tier,
@@ -314,13 +343,14 @@ impl Scheduler {
             failures: 0,
             failure_action: None,
         };
-        // Keep tier order: insert after the last item of the same or an earlier tier.
+        // Keep install-rank order: insert after the last item of the same or an earlier rank.
         let at = self
-            .items
+            .ranks
             .iter()
-            .rposition(|i| i.tier <= tier)
+            .rposition(|&r| r <= rank)
             .map_or(0, |p| p + 1);
         self.items.insert(at, view);
+        self.ranks.insert(at, rank);
     }
 
     /// The first commands to run.
@@ -336,6 +366,28 @@ impl Scheduler {
         tier: Tier,
         size_bytes: u64,
     ) -> Result<Vec<Command>, ActionError> {
+        self.enqueue_ranked(id, tier, install_rank(tier, None), size_bytes)
+    }
+
+    /// Like [`Scheduler::enqueue`], preserving [`Category::Display`]'s
+    /// install-last ordering (after network and storage, before firmware).
+    pub fn enqueue_for_category(
+        &mut self,
+        id: CandidateId,
+        tier: Tier,
+        category: Category,
+        size_bytes: u64,
+    ) -> Result<Vec<Command>, ActionError> {
+        self.enqueue_ranked(id, tier, install_rank(tier, Some(category)), size_bytes)
+    }
+
+    fn enqueue_ranked(
+        &mut self,
+        id: CandidateId,
+        tier: Tier,
+        rank: u8,
+        size_bytes: u64,
+    ) -> Result<Vec<Command>, ActionError> {
         if self.cancelled {
             return Err(ActionError::Cancelled);
         }
@@ -343,12 +395,13 @@ impl Scheduler {
             match self.items[n].state {
                 ItemState::Cancelled => {
                     self.items.remove(n);
+                    self.ranks.remove(n);
                 }
                 ItemState::Failed { .. } => return self.retry(&id),
                 _ => return Err(ActionError::AlreadyQueued),
             }
         }
-        self.push(id, tier, size_bytes);
+        self.push(id, tier, rank, size_bytes);
         Ok(self.pump())
     }
 
@@ -370,6 +423,7 @@ impl Scheduler {
             _ => {}
         }
         self.items.remove(n);
+        self.ranks.remove(n);
         out.extend(self.pump());
         Ok(out)
     }
@@ -560,14 +614,16 @@ impl Scheduler {
         // One install at a time.
         if self.installs_open && !self.items.iter().any(|i| i.state == ItemState::Installing) {
             let downloads_settled = !self.items.iter().any(|i| i.state.download_unsettled());
-            let next = self.items.iter().position(|it| {
+            let next = self.items.iter().enumerate().position(|(idx, it)| {
+                let rank = self.ranks[idx];
                 it.state == ItemState::Ready
-                    && (it.tier == Tier::Normal
+                    && (rank == 0
                         || (downloads_settled
                             && self
                                 .items
                                 .iter()
-                                .all(|o| o.tier >= it.tier || o.state.is_terminal())))
+                                .enumerate()
+                                .all(|(j, o)| self.ranks[j] >= rank || o.state.is_terminal())))
             });
             if let Some(n) = next {
                 self.items[n].state = ItemState::Installing;
@@ -621,23 +677,25 @@ pub fn summarize(items: &[ItemView]) -> Summary {
     let mut s = Summary::default();
     for it in items {
         if it.state != ItemState::Cancelled {
-            s.total_bytes += it.size_bytes;
+            s.total_bytes = s.total_bytes.saturating_add(it.size_bytes);
         }
         match &it.state {
             ItemState::Done { reboot_required } => {
                 s.done += 1;
                 s.reboot_required |= reboot_required;
-                s.downloaded_bytes += it.size_bytes;
+                s.downloaded_bytes = s.downloaded_bytes.saturating_add(it.size_bytes);
             }
             ItemState::Failed { .. } => s.failed += 1,
             ItemState::Cancelled => s.cancelled += 1,
             ItemState::Downloading { done, .. } => {
                 s.pending += 1;
-                s.downloaded_bytes += (*done).min(it.size_bytes);
+                s.downloaded_bytes = s
+                    .downloaded_bytes
+                    .saturating_add((*done).min(it.size_bytes));
             }
             ItemState::Verifying | ItemState::Ready | ItemState::Installing => {
                 s.pending += 1;
-                s.downloaded_bytes += it.size_bytes;
+                s.downloaded_bytes = s.downloaded_bytes.saturating_add(it.size_bytes);
             }
             ItemState::Queued => s.pending += 1,
         }
@@ -1041,5 +1099,83 @@ mod tests {
         );
         assert!(StartFailure::ConnectionLost.retryable());
         assert!(!StartFailure::VersionMismatch.retryable());
+    }
+
+    #[test]
+    fn display_installs_after_network_and_storage_and_before_firmware() {
+        let cfg = SchedulerConfig {
+            max_parallel_downloads: 6,
+            ..Default::default()
+        };
+        let mut s = sched(&[], cfg);
+        s.enqueue_for_category(id("fw"), Tier::Firmware, Category::System, 1)
+            .unwrap();
+        s.enqueue_for_category(id("gpu"), Tier::Normal, Category::Display, 1)
+            .unwrap();
+        s.enqueue_for_category(id("nvme"), Tier::BootCriticalStorage, Category::Storage, 1)
+            .unwrap();
+        s.enqueue_for_category(id("wifi"), Tier::Network, Category::Network, 1)
+            .unwrap();
+        s.enqueue_for_category(id("audio"), Tier::Normal, Category::Audio, 1)
+            .unwrap();
+        let order: Vec<_> = s.items().iter().map(|i| i.id.as_str().to_owned()).collect();
+        assert_eq!(order, ["audio", "wifi", "nvme", "gpu", "fw"]);
+
+        // Even if GPU finishes downloading/verifying first, it waits until audio,
+        // wifi and nvme have finished installing.
+        assert_eq!(done(&mut s, "gpu"), [StartVerify(id("gpu"))]);
+        assert_eq!(state(&s, "gpu"), ItemState::Ready);
+        assert_eq!(
+            done(&mut s, "audio"),
+            [StartVerify(id("audio")), StartInstall(id("audio"))]
+        );
+        assert_eq!(
+            s.handle(Event::InstallDone {
+                id: id("audio"),
+                reboot_required: false
+            }),
+            []
+        );
+        assert_eq!(done(&mut s, "wifi"), [StartVerify(id("wifi"))]);
+        assert_eq!(done(&mut s, "nvme"), [StartVerify(id("nvme"))]);
+        assert_eq!(
+            done(&mut s, "fw"),
+            [StartVerify(id("fw")), StartInstall(id("wifi"))]
+        );
+        assert_eq!(
+            s.handle(Event::InstallDone {
+                id: id("wifi"),
+                reboot_required: false
+            }),
+            [StartInstall(id("nvme"))]
+        );
+        assert_eq!(
+            s.handle(Event::InstallDone {
+                id: id("nvme"),
+                reboot_required: false
+            }),
+            [StartInstall(id("gpu"))]
+        );
+        assert_eq!(
+            s.handle(Event::InstallDone {
+                id: id("gpu"),
+                reboot_required: false
+            }),
+            [StartInstall(id("fw"))]
+        );
+    }
+
+    #[test]
+    fn from_items_deduplicates_ids_and_summarize_saturates() {
+        let s = sched(
+            &[
+                ("a", Tier::Normal, u64::MAX - 10),
+                ("a", Tier::Normal, 100),
+                ("b", Tier::Normal, 100),
+            ],
+            cfg3(),
+        );
+        assert_eq!(s.items().len(), 2);
+        assert_eq!(s.summary().total_bytes, u64::MAX);
     }
 }

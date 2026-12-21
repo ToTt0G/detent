@@ -80,13 +80,13 @@ impl Eta {
             Self::Done => EtaText::Done,
             Self::Remaining(s) if s < 55 => EtaText::UnderAMinute,
             Self::Remaining(s) if s < 55 * 60 => {
-                let m = ((s + 30) / 60).max(1);
+                let m = (s.saturating_add(30) / 60).max(1);
                 let m = if m > 20 { (m + 2) / 5 * 5 } else { m };
                 EtaText::Minutes(u32::try_from(m).unwrap_or(u32::MAX))
             }
-            Self::Remaining(s) => {
-                EtaText::Hours(u32::try_from(((s + 1800) / 3600).max(1)).unwrap_or(u32::MAX))
-            }
+            Self::Remaining(s) => EtaText::Hours(
+                u32::try_from((s.saturating_add(1800) / 3600).max(1)).unwrap_or(u32::MAX),
+            ),
         }
     }
 }
@@ -201,7 +201,7 @@ impl EtaEstimator {
             self.shown = None;
             return Eta::Done;
         }
-        let Some(raw) = self.raw_secs(items) else {
+        let Some(raw) = self.raw_secs(items).filter(|r| r.is_finite()) else {
             return Eta::Measuring;
         };
         let secs = match self.shown {
@@ -241,6 +241,7 @@ mod tests {
         assert_eq!(t(150 * 60), "~3 h");
         assert_eq!(Eta::Measuring.to_string(), "–");
         assert_eq!(Eta::Done.to_string(), "");
+        assert_eq!(Eta::Remaining(u64::MAX).text(), EtaText::Hours(u32::MAX));
     }
 
     #[test]

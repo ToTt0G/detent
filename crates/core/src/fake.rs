@@ -989,10 +989,12 @@ mod tests {
                 report.restore_point,
                 Some(RestorePointStatus::Created { .. })
             ));
-            // Network (Wi-Fi) installed after every normal driver of the first pass;
-            // the retried Realtek install comes after that.
+            // Network (Wi-Fi) installed after normal drivers, and graphics
+            // (RTX 4070) installed last in the first pass; the retried Realtek
+            // install comes after that.
             let order: Vec<&str> = report.installed.iter().map(|(id, _)| id.as_str()).collect();
-            assert!(order[3].ends_with("000000000001:200"), "{order:?}");
+            assert!(order[2].ends_with("000000000001:200"), "{order:?}");
+            assert!(order[3].ends_with("000000000000:200"), "{order:?}");
             assert!(order[4].ends_with("000000000002:200"), "{order:?}");
         });
         // The fake PC now has the new GPU driver bound.
@@ -1045,6 +1047,66 @@ mod tests {
                 "30.100.2031.2"
             );
             assert!(installer.rollback(&c.device).await.is_err());
+        });
+    }
+
+    #[test]
+    fn enqueue_of_storage_without_restore_point_is_refused() {
+        let s = FakeScenario::prototype();
+        let ev = scan(&s);
+        let first = ev.offered[0].clone();
+        let mut storage_offer = first.clone();
+        storage_offer.tier = crate::policy::Tier::BootCriticalStorage;
+        storage_offer.category = Category::Storage;
+        storage_offer.candidate.id = crate::ids::CandidateId::new("wu:storage:1").unwrap();
+
+        let p = plan(
+            &ev.offered,
+            &Selection::Only([first.candidate.id.clone()].into()),
+            &SkipSet::default(),
+        );
+        let (_, sources, installer) = s.into_fakes(FakeConfig::instant());
+        let runner = LocalRunner::new(
+            sources,
+            installer,
+            RunnerOptions {
+                restore_point: false,
+                ..Default::default()
+            },
+        );
+        let (fut, mut h) = runner.run(p);
+        block_on(async move {
+            let watch = async {
+                let mut rejected = false;
+                let mut sent = false;
+                while let Some(e) = h.events.next().await {
+                    match e {
+                        BatchEvent::Idle(_) if !sent => {
+                            sent = true;
+                            h.control
+                                .unbounded_send(Control::Enqueue(Box::new(storage_offer.clone())))
+                                .unwrap();
+                        }
+                        BatchEvent::Rejected {
+                            error: crate::pipeline::ActionError::Refused(_),
+                            ..
+                        } => {
+                            rejected = true;
+                            h.control.unbounded_send(Control::Close).unwrap();
+                        }
+                        BatchEvent::Idle(_) => {
+                            h.control.unbounded_send(Control::Close).unwrap();
+                        }
+                        _ => {}
+                    }
+                }
+                rejected
+            };
+            let ((), rejected) = futures::join!(fut, watch);
+            assert!(
+                rejected,
+                "storage enqueue without a restore point must be refused"
+            );
         });
     }
 }

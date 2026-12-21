@@ -332,12 +332,40 @@ impl Driver {
                 self.eta.work_added();
                 self.sched.retry(id)
             }
-            Control::Dequeue(id) => self.sched.dequeue(id),
+            Control::Dequeue(id) => {
+                let r = self.sched.dequeue(id);
+                if r.is_ok() {
+                    self.emitted.remove(id);
+                    self.staged.remove(id);
+                }
+                r
+            }
             Control::Enqueue(o) => {
+                if matches!(o.tier, Tier::BootCriticalStorage | Tier::Firmware) {
+                    if self.rp_pending {
+                        self.rp_required = true;
+                    } else if !matches!(
+                        self.restore_point,
+                        Some(RestorePointStatus::Created { .. })
+                    ) {
+                        self.emit(BatchEvent::Rejected {
+                            action: c,
+                            error: ActionError::Refused(
+                                "A restore point is required for storage and firmware updates \
+                                 and could not be created."
+                                    .into(),
+                            ),
+                        });
+                        return false;
+                    }
+                }
                 self.eta.work_added();
-                let r = self
-                    .sched
-                    .enqueue(o.candidate.id.clone(), o.tier, o.candidate.size_bytes);
+                let r = self.sched.enqueue_for_category(
+                    o.candidate.id.clone(),
+                    o.tier,
+                    o.category,
+                    o.candidate.size_bytes,
+                );
                 if r.is_ok() {
                     self.offers.insert(o.candidate.id.clone(), (**o).clone());
                 }
@@ -433,6 +461,13 @@ impl Driver {
             match cmd {
                 Command::StartDownload(id) => {
                     let Some(c) = self.offers.get(&id).map(|o| o.candidate.clone()) else {
+                        let f = Failure::new(
+                            crate::source::FailureKind::Other,
+                            "Missing offer metadata for download",
+                            false,
+                        );
+                        self.tasks
+                            .push(futures::future::ready(TaskResult::Download(id, Err(f))).boxed());
                         continue;
                     };
                     let Some(source) = self.source_for(&c) else {
@@ -472,9 +507,23 @@ impl Driver {
                         self.offers.get(&id).map(|o| o.candidate.clone()),
                         self.staged.get(&id).cloned(),
                     ) else {
+                        let f = Failure::new(
+                            crate::source::FailureKind::Other,
+                            "Nothing staged to verify",
+                            true,
+                        );
+                        self.tasks
+                            .push(futures::future::ready(TaskResult::Verify(id, Err(f))).boxed());
                         continue;
                     };
                     let Some(source) = self.source_for(&c) else {
+                        let f = Failure::new(
+                            crate::source::FailureKind::Other,
+                            "No source to verify this driver",
+                            false,
+                        );
+                        self.tasks
+                            .push(futures::future::ready(TaskResult::Verify(id, Err(f))).boxed());
                         continue;
                     };
                     self.tasks.push(

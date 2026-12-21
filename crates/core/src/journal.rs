@@ -196,7 +196,7 @@ impl Journal {
                 .iter()
                 .map(|e| e.id.0)
                 .max()
-                .map_or(1, |m| m + 1),
+                .map_or(1, |m| m.saturating_add(1)),
         )
     }
 
@@ -241,15 +241,31 @@ impl Journal {
     /// that has not itself been undone.
     #[must_use]
     pub fn is_undone(&self, entry: EntryId, device: &DeviceInstanceId) -> bool {
-        self.entries.iter().any(|e| match &e.kind {
+        let mut visited = Vec::new();
+        self.is_undone_inner(entry, device, &mut visited)
+    }
+
+    fn is_undone_inner(
+        &self,
+        entry: EntryId,
+        device: &DeviceInstanceId,
+        visited: &mut Vec<EntryId>,
+    ) -> bool {
+        if visited.contains(&entry) {
+            return false;
+        }
+        visited.push(entry);
+        let undone = self.entries.iter().any(|e| match &e.kind {
             EntryKind::Rollback(r) => {
                 r.succeeded
                     && r.undoes == entry
                     && &r.device == device
-                    && !self.is_undone(e.id, device)
+                    && !self.is_undone_inner(e.id, device, visited)
             }
             EntryKind::Batch(_) => false,
-        })
+        });
+        visited.pop();
+        undone
     }
 
     /// What can be undone in `entry`, in reverse install order.
@@ -440,5 +456,29 @@ mod tests {
         let b = j.record_batch(batch());
         j.batch_mut(b).unwrap().reboot_pending = false;
         assert_eq!(j.pending_reboot(), None);
+    }
+
+    #[test]
+    fn cyclic_rollbacks_do_not_overflow_the_stack() {
+        let mut j = Journal::default();
+        // Self-referencing rollback.
+        j.entries.push(Entry {
+            id: EntryId(1),
+            kind: EntryKind::Rollback(rollback(EntryId(1), 1, true)),
+        });
+        let _ = j.is_undone(EntryId(1), &dev(1));
+        let _ = j.undo_targets(EntryId(1));
+
+        // 2-cycle between rollbacks #2 and #3.
+        j.entries.push(Entry {
+            id: EntryId(2),
+            kind: EntryKind::Rollback(rollback(EntryId(3), 2, true)),
+        });
+        j.entries.push(Entry {
+            id: EntryId(3),
+            kind: EntryKind::Rollback(rollback(EntryId(2), 2, true)),
+        });
+        let _ = j.is_undone(EntryId(2), &dev(2));
+        let _ = j.last_undoable();
     }
 }

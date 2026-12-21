@@ -149,6 +149,7 @@ impl Blocklist {
                 device
                     .hardware_ids
                     .iter()
+                    .chain(&device.compatible_ids)
                     .any(|h: &HardwareId| h.as_str().starts_with(&p))
             });
             let prov_ok = e.provider.as_ref().is_none_or(|p| {
@@ -163,6 +164,16 @@ impl Blocklist {
             hw_ok && prov_ok && ver_ok
         })
     }
+}
+
+/// Effective policy tier for `(device, candidate)`: if the candidate's own
+/// setup class is stricter (e.g. a `Firmware` or `SCSIAdapter` INF targeting a
+/// device that has no class GUID yet), the stricter tier applies.
+fn effective_tier(device: &Device, candidate: &Candidate) -> Tier {
+    device.tier().max(crate::category::tier_for(
+        candidate.class_guid.as_ref(),
+        None,
+    ))
 }
 
 /// Decides whether `candidate` should be offered for `device`.
@@ -181,9 +192,15 @@ pub fn evaluate(
     if candidate.signer.trust() == 0 {
         return Err(RejectReason::UntrustedSignature);
     }
+    let tier = effective_tier(device, candidate);
     let from_pack = candidate.source.kind() == SourceKind::Pack;
-    if from_pack && device.tier() == Tier::BootCriticalStorage {
+    if from_pack && tier == Tier::BootCriticalStorage {
         return Err(RejectReason::StorageFromPack);
+    }
+    if from_pack && tier == Tier::Firmware {
+        return Err(RejectReason::Blocklisted(
+            "firmware updates cannot come from driver packs".into(),
+        ));
     }
     if candidate.is_extension() {
         if from_pack && !options.packs_for_working_devices && !device.needs_driver() {
@@ -251,9 +268,13 @@ pub fn rank(installed: &InstalledDriver, c: &Candidate) -> Verdict {
             Err(RejectReason::NotNewer)
         }
     };
-    let newer_version = |reject: RejectReason| match (c.version, installed.version) {
-        (Some(cv), Some(iv)) if cv > iv => Ok(OfferReason::Newer),
-        (Some(_), Some(_)) => Err(reject),
+    let compare_versions = |unknown_as_not_newer: bool| match (c.version, installed.version) {
+        (Some(cv), Some(iv)) => match cv.cmp(&iv) {
+            Greater => Ok(OfferReason::Newer),
+            Equal => strictly_better(),
+            Less => Err(RejectReason::NotNewer),
+        },
+        _ if unknown_as_not_newer => Err(RejectReason::NotNewer),
         _ => Err(RejectReason::UnknownDate),
     };
 
@@ -264,9 +285,7 @@ pub fn rank(installed: &InstalledDriver, c: &Candidate) -> Verdict {
     let i_sentinel = installed.date.map(DriverDate::sentinel);
     match (c_date.sentinel(), i_sentinel) {
         // Both placeholder-dated (e.g. Intel INF 1968 over Intel INF 1968): versions decide.
-        (Some(cs), Some(Some(is))) if cs == is => {
-            newer_version(RejectReason::NotNewer).or_else(|_| strictly_better())
-        }
+        (Some(cs), Some(Some(is))) if cs == is => compare_versions(false),
         // A placeholder-dated candidate never beats anything on date.
         (Some(_), _) => Err(RejectReason::SentinelDate),
         // Installed has no meaningful date.
@@ -276,7 +295,7 @@ pub fn rank(installed: &InstalledDriver, c: &Candidate) -> Verdict {
                 .as_deref()
                 .is_some_and(|p| p.eq_ignore_ascii_case(&installed.provider));
             if same_provider {
-                newer_version(RejectReason::NotNewer).or_else(|_| strictly_better())
+                compare_versions(false)
             } else if matches!(i_sentinel, Some(Some(SentinelDate::MicrosoftInbox)))
                 || installed.signer == SignerClass::Inbox
                 || matches!(i_sentinel, Some(Some(SentinelDate::Placeholder)))
@@ -292,10 +311,7 @@ pub fn rank(installed: &InstalledDriver, c: &Candidate) -> Verdict {
             match c_date.cmp(&i_date) {
                 Less => Err(RejectReason::Older),
                 Greater => Ok(OfferReason::Newer),
-                Equal => match (c.version, installed.version) {
-                    (Some(cv), Some(iv)) if cv > iv => Ok(OfferReason::Newer),
-                    _ => strictly_better(),
-                },
+                Equal => compare_versions(true),
             }
         }
     }
@@ -350,6 +366,34 @@ pub fn qualify_shared_ids(mut candidates: Vec<Candidate>) -> Vec<Candidate> {
     candidates
 }
 
+/// Compares two valid competing candidates for the same device under the same
+/// ranking order used by [`rank`]: signature trust → match quality (when both
+/// are known) → real non-sentinel date → version. Returns `(a_beats_b, reason)`
+/// where `reason` explains why the loser was dropped.
+fn compare_candidates(a: &Candidate, b: &Candidate) -> (bool, RejectReason) {
+    use std::cmp::Ordering::{Equal, Greater, Less};
+    match a.signer.trust().cmp(&b.signer.trust()) {
+        Greater => return (true, RejectReason::WeakerSignature),
+        Less => return (false, RejectReason::WeakerSignature),
+        Equal => {}
+    }
+    if let (Some(am), Some(bm)) = (a.match_rank, b.match_rank) {
+        // Smaller MatchRank is better.
+        match bm.cmp(&am) {
+            Greater => return (true, RejectReason::WorseMatch),
+            Less => return (false, RejectReason::WorseMatch),
+            Equal => {}
+        }
+    }
+    let real_date = |d: Option<DriverDate>| d.filter(|d| d.sentinel().is_none());
+    match real_date(a.date).cmp(&real_date(b.date)) {
+        Greater => return (true, RejectReason::NotNewer),
+        Less => return (false, RejectReason::NotNewer),
+        Equal => {}
+    }
+    (a.version > b.version, RejectReason::NotNewer)
+}
+
 /// Evaluates candidates against the device list; keeps the best offer per
 /// device (and, separately, the best extension offer per device).
 #[must_use]
@@ -381,7 +425,7 @@ pub fn evaluate_all(
                         device.installed.as_ref().and_then(|i| i.version)
                     },
                     category: device.category(),
-                    tier: device.tier(),
+                    tier: effective_tier(device, &c),
                     reason,
                     candidate: c,
                 };
@@ -391,15 +435,14 @@ pub fn evaluate_all(
                 );
                 if let Some(&i) = best.get(&key) {
                     let prev = &out.offered[i];
-                    let newer = (offer.candidate.date, offer.candidate.version)
-                        > (prev.candidate.date, prev.candidate.version);
-                    let (keep, drop) = if newer {
+                    let (beats, drop_reason) =
+                        compare_candidates(&offer.candidate, &prev.candidate);
+                    let (keep, drop) = if beats {
                         (offer, prev.clone())
                     } else {
                         (prev.clone(), offer)
                     };
-                    out.rejected
-                        .push((drop.candidate.id.clone(), RejectReason::NotNewer));
+                    out.rejected.push((drop.candidate.id.clone(), drop_reason));
                     out.offered[i] = keep;
                 } else {
                     best.insert(key, out.offered.len());
@@ -897,5 +940,135 @@ mod tests {
         assert_eq!(device("Firmware", None).tier(), Tier::Firmware);
         assert_eq!(device("hdc", None).tier(), Tier::BootCriticalStorage);
         assert_eq!(device("MEDIA", None).tier(), Tier::Normal);
+    }
+
+    #[test]
+    fn lower_version_on_same_or_sentinel_date_is_not_offered_for_better_sig_or_match() {
+        // Same real date, stronger signature, LOWER version -> must NOT downgrade.
+        let i = installed("2024-01-01", "2.0", A);
+        assert_eq!(
+            rank(&i, &wu(Some("2024-01-01"), Some("1.0"), W)),
+            Err(RejectReason::NotNewer)
+        );
+        // Unknown candidate version on same real date must not offer BetterSignature.
+        assert_eq!(
+            rank(&i, &wu(Some("2024-01-01"), None, W)),
+            Err(RejectReason::NotNewer)
+        );
+        // Same sentinel date, stronger signature, lower version -> must NOT downgrade.
+        let i = installed("1968-07-18", "10.1.18.1", A);
+        assert_eq!(
+            rank(&i, &wu(Some("1968-07-18"), Some("10.1.17.0"), W)),
+            Err(RejectReason::NotNewer)
+        );
+        // Same sentinel date, equal version, stronger signature -> BetterSignature.
+        assert_eq!(
+            rank(&i, &wu(Some("1968-07-18"), Some("10.1.18.1"), W)),
+            Ok(OfferReason::BetterSignature)
+        );
+    }
+
+    #[test]
+    fn evaluate_all_prefers_stronger_signature_and_match_over_date() {
+        let d = device("Display", Some(installed("2020-01-01", "1.0", A)));
+        let mut whql = wu(Some("2024-01-01"), Some("2.0"), W);
+        whql.id = CandidateId::new("wu:whql:1").unwrap();
+        let mut att = wu(Some("2025-06-01"), Some("3.0"), A);
+        att.id = CandidateId::new("wu:att:1").unwrap();
+        let ev = evaluate_all(
+            std::slice::from_ref(&d),
+            [att, whql],
+            &Blocklist::default(),
+            PolicyOptions::default(),
+        );
+        assert_eq!(ev.offered.len(), 1);
+        assert_eq!(ev.offered[0].candidate.id.as_str(), "wu:whql:1");
+        assert_eq!(
+            ev.rejected,
+            vec![(
+                CandidateId::new("wu:att:1").unwrap(),
+                RejectReason::WeakerSignature
+            )]
+        );
+
+        // Same signature: better hardware match beats newer compatible-id driver.
+        let d = device("Display", None);
+        let mut exact = wu(Some("2024-01-01"), Some("2.0"), W);
+        exact.id = CandidateId::new("wu:exact:1").unwrap();
+        exact.match_rank = Some(MatchRank::HardwareId(0));
+        let mut compat = wu(Some("2025-06-01"), Some("3.0"), W);
+        compat.id = CandidateId::new("wu:compat:1").unwrap();
+        compat.match_rank = Some(MatchRank::CompatibleId(0));
+        let ev = evaluate_all(
+            std::slice::from_ref(&d),
+            [compat, exact],
+            &Blocklist::default(),
+            PolicyOptions::default(),
+        );
+        assert_eq!(ev.offered[0].candidate.id.as_str(), "wu:exact:1");
+        assert_eq!(
+            ev.rejected,
+            vec![(
+                CandidateId::new("wu:compat:1").unwrap(),
+                RejectReason::WorseMatch
+            )]
+        );
+    }
+
+    #[test]
+    fn firmware_never_from_packs_and_candidate_class_raises_tier() {
+        let d = device("Firmware", None);
+        let c = pack(wu(Some("2025-01-01"), Some("2.0"), W));
+        assert!(matches!(
+            evaluate(&d, &c, &Blocklist::default(), PolicyOptions::default()),
+            Err(RejectReason::Blocklisted(_))
+        ));
+
+        // Even when the device has no class yet, a Firmware-class candidate is
+        // treated as Firmware tier (refused from packs, and never in Update all).
+        let mut unknown = device("Other", None);
+        unknown.class_name = None;
+        let mut fw_wu = wu(Some("2025-01-01"), Some("2.0"), W);
+        fw_wu.class_guid = Some(ClassGuid::new("{f2e7dd72-6468-4e36-b6f1-6488f42c1b52}").unwrap());
+        let fw_pack = pack(fw_wu.clone());
+        assert!(matches!(
+            evaluate(
+                &unknown,
+                &fw_pack,
+                &Blocklist::default(),
+                PolicyOptions::default()
+            ),
+            Err(RejectReason::Blocklisted(_))
+        ));
+        let ev = evaluate_all(
+            &[unknown],
+            [fw_wu],
+            &Blocklist::default(),
+            PolicyOptions::default(),
+        );
+        assert_eq!(ev.offered.len(), 1);
+        assert_eq!(ev.offered[0].tier, Tier::Firmware);
+    }
+
+    #[test]
+    fn blocklist_matches_compatible_ids() {
+        let mut d = device("Net", Some(installed("2020-01-01", "1.0", W)));
+        d.compatible_ids
+            .push(HardwareId::new(r"PCI\CC_020000").unwrap());
+        let c = wu(Some("2025-01-01"), Some("2.5"), W);
+        let bl = Blocklist {
+            entries: vec![BlockEntry {
+                hardware_id_prefix: Some(r"PCI\CC_0200".into()),
+                provider: None,
+                versions: None,
+                reason: "vulnerable compatible class".into(),
+            }],
+        };
+        assert_eq!(
+            evaluate(&d, &c, &bl, PolicyOptions::default()),
+            Err(RejectReason::Blocklisted(
+                "vulnerable compatible class".into()
+            ))
+        );
     }
 }
