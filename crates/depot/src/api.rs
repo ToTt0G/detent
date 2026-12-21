@@ -440,9 +440,11 @@ fn html(status: StatusCode, body: String) -> Response {
         header::CACHE_CONTROL,
         HeaderValue::from_static("no-store, no-transform"),
     );
+    // Not `no-referrer`: browsers then send `Origin: null` with the page's own
+    // forms, which `same_origin` refuses. Other sites still get no referrer.
     h.insert(
         header::REFERRER_POLICY,
-        HeaderValue::from_static("no-referrer"),
+        HeaderValue::from_static("same-origin"),
     );
     r
 }
@@ -731,6 +733,35 @@ mod tests {
     /// Runs blocking HTTP calls off the runtime.
     async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
         tokio::task::spawn_blocking(f).await.unwrap()
+    }
+
+    #[test]
+    fn the_sign_in_page_keeps_its_origin_for_its_own_form() {
+        // `no-referrer` makes browsers post the form with `Origin: null`,
+        // which the CSRF check refuses: nobody could sign in.
+        let r = html(StatusCode::OK, page::login(None));
+        assert_eq!(r.headers()[header::REFERRER_POLICY], "same-origin");
+        let body = page::login(None);
+        assert!(body.contains("<meta name=referrer content=same-origin>"));
+        assert!(!body.contains("no-referrer"));
+    }
+
+    #[test]
+    fn the_csrf_check_still_refuses_a_null_or_foreign_origin() {
+        let h = |origin: Option<&str>| {
+            let mut h = HeaderMap::new();
+            h.insert(header::HOST, HeaderValue::from_static("depot.lan:8080"));
+            if let Some(o) = origin {
+                h.insert(header::ORIGIN, HeaderValue::from_str(o).unwrap());
+            }
+            h
+        };
+        assert!(same_origin(&h(None)));
+        assert!(same_origin(&h(Some("http://depot.lan:8080"))));
+        assert!(same_origin(&h(Some("https://DEPOT.lan:8080"))));
+        assert!(!same_origin(&h(Some("null"))));
+        assert!(!same_origin(&h(Some("http://evil.example"))));
+        assert!(!same_origin(&h(Some("http://depot.lan:8081"))));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

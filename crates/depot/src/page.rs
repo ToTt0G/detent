@@ -169,7 +169,7 @@ pub fn render(s: &PageStatus, shown: Option<&ShownCode>, csrf: &str) -> String {
         h,
         "<!doctype html><html lang=en><head><meta charset=utf-8>\
          <meta name=viewport content=\"width=device-width,initial-scale=1\">\
-         <meta name=referrer content=no-referrer>\
+         <meta name=referrer content=same-origin>\
          <title>{name} · Detent depot</title><style>{STYLE}</style></head><body><main>\
          <header><h1>{name}<small>v{ver}</small></h1><div class=acts>{out}{pair}</div></header>",
         name = esc(&st.name),
@@ -321,7 +321,7 @@ pub fn login(message: Option<&str>) -> String {
     format!(
         "<!doctype html><html lang=en><head><meta charset=utf-8>\
          <meta name=viewport content=\"width=device-width,initial-scale=1\">\
-         <meta name=referrer content=no-referrer><title>Detent depot</title>\
+         <meta name=referrer content=same-origin><title>Detent depot</title>\
          <style>{STYLE}</style></head><body><main style=\"max-width:460px\"><section><h2>Detent depot</h2>\
          {msg}<form method=post action=/login><label for=t>Admin token</label>\
          <input id=t type=password name=token autocomplete=current-password required autofocus>\
