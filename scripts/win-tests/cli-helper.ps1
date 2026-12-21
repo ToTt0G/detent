@@ -16,7 +16,7 @@ $ErrorActionPreference = 'Stop'
 Set-Location $PSScriptRoot
 $Dir = (Get-Location).Path
 New-Item -ItemType Directory out -Force | Out-Null
-Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, System.Drawing
+Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, System.Drawing, System.Windows.Forms
 $UIA = [System.Windows.Automation.AutomationElement]
 $Tree = [System.Windows.Automation.TreeScope]
 $failures = 0
@@ -75,7 +75,7 @@ function Save-Shot($w, [string]$file) {
 # Install / Roll back; assumes an English Windows UI) and invokes it. First
 # as helper.ps1 does (a Button with that name), else any element with that
 # name that supports Invoke. Returns how it clicked, or '' if it couldn't.
-function Click($w, [string]$name) {
+function Click($w, [string]$name, [switch]$NoClose) {
     $named = New-Object System.Windows.Automation.PropertyCondition($UIA::NameProperty, $name)
     $button = New-Object System.Windows.Automation.AndCondition(
         (New-Object System.Windows.Automation.PropertyCondition($UIA::ControlTypeProperty, [System.Windows.Automation.ControlType]::Button)), $named)
@@ -91,6 +91,7 @@ function Click($w, [string]$name) {
         }
     }
     if (-not $b) {
+        if ($NoClose) { return '' }
         # Close the window (that is Cancel) so later steps don't find it.
         try { $w.GetCurrentPattern([System.Windows.Automation.WindowPattern]::Pattern).Close() } catch {}
         return ''
@@ -111,7 +112,14 @@ function Run-Answering([string]$argline, [string]$name, [string]$answer, [int]$s
             $windows++
             Add-Content "out\$name.dialogs.txt" (Dialog-Text $w)
             if ($windows -eq 1) { Save-Shot $w "$name.png" }
-            $how = Click $w $answer
+            # The window's buttons may not be invokable the instant it appears:
+            # retry for a few seconds before giving up.
+            $how = ''
+            for ($try = 0; $try -lt 10 -and -not $how; $try++) {
+                Start-Sleep -Milliseconds 500
+                $how = Click $w $answer -NoClose
+            }
+            if (-not $how) { $how = Click $w $answer }
             Add-Content "out\$name.dialogs.txt" "CLICK $answer -> $(if ($how) { $how } else { 'not found, window closed (= Cancel)' })"
             if (-not $how) { $script:failures++; Write-Host "FAIL  ${name}: could not click $answer" }
             Start-Sleep -Milliseconds 700
