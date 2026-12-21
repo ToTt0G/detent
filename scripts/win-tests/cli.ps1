@@ -14,7 +14,8 @@
 #   scp .\out\* t3dev@basement-server:/srv/t3/repos/detent/dist/windows/cli/results/
 
 $ErrorActionPreference = 'Stop'
-# detent writes UTF-8 (e.g. "566.36 → 581.42"); decode it as such.
+# detent writes UTF-8 (e.g. an arrow in "566.36 -> 581.42"); decode it as such.
+# Keep this file ASCII-only: Windows PowerShell 5.1 reads BOM-less files as cp1252.
 [Console]::OutputEncoding = [Text.Encoding]::UTF8
 Set-Location $PSScriptRoot
 $failures = 0
@@ -44,7 +45,7 @@ $r = Detent @('updates', '--fake')
 $r.out | Out-File -Encoding utf8 out\updates-fake.txt
 Check 'updates --fake: exit 0' ($r.code -eq 0) "($($r.code))"
 Check 'updates --fake: five updates' ($r.out -match '5 updates') ($r.out -split "`n")[0]
-Check 'updates --fake: shows the GPU' ($r.out -match 'NVIDIA GeForce RTX 4070\s+566\.36 → 581\.42')
+Check 'updates --fake: shows the GPU' ($r.out -match 'NVIDIA GeForce RTX 4070\s+566\.36 \u2192 581\.42')
 
 $r = Detent @('updates', '--fake=300', '--json')
 $doc = $r.out | ConvertFrom-Json
@@ -80,7 +81,7 @@ if ($scan) {
 }
 $r = Detent @('scan')
 $r.out | Out-File -Encoding utf8 out\scan.txt
-Check 'scan (human): exit 0, grouped' ($r.code -eq 0 -and $r.out -match '(?m)^Display$')
+Check 'scan (human): exit 0, grouped' ($r.code -eq 0 -and $r.out -match '(?m)^Display\r?$')
 
 # 3. Windows Update search (tens of seconds; standard user is enough).
 $sw = [Diagnostics.Stopwatch]::StartNew()
@@ -106,7 +107,7 @@ Check 'history --json: exit 0, history document' ($r.code -eq 0 -and $h.kind -eq
 # 5. Installing must not be possible from this build (no helper client yet),
 #    and must fail cleanly. The id is a made-up one; nothing is installed.
 $r = Detent @('install', '--all', '--json')
-$e = $null; try { $e = ($r.out -split "`r?`n" | Where-Object { $_ })[-1] | ConvertFrom-Json } catch {}
+$e = $null; try { $e = ($r.out -split "`r?`n" | Where-Object { $_ })[-1] | ConvertFrom-Json } catch {}  # JSON lines: the last line is the result or error
 Check 'install --all: refused, exit 6 (unavailable) or 0 (nothing offered)' (($r.code -eq 6 -and $e.data.error -eq 'unavailable') -or ($r.code -eq 0)) "($($r.code)) $($e.data.message)"
 $r = Detent @('undo', '--json')
 Check 'undo: exit 5 (nothing to undo) or 6 (unavailable)' ($r.code -in @(5, 6)) "($($r.code))"

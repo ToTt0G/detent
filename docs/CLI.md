@@ -86,8 +86,8 @@ These numbers are part of the contract and won't change.
 
 Every command prints **one JSON document** on stdout (pretty-printed), except
 `install`, which prints **JSON lines** (one compact document per line: events,
-then the result last). Errors are documents too (`kind: "error"`), printed on
-stdout with the exit code above. With `--json` nothing goes to stderr except
+then the result last; an error is one line too). Errors are documents too
+(`kind: "error"`), printed on stdout with the exit code above. With `--json` nothing goes to stderr except
 clap's own usage errors.
 
 Every document has the same envelope:
