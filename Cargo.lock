@@ -1375,6 +1375,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "detent-sources"
+version = "0.1.0"
+dependencies = [
+ "detent-catalog",
+ "detent-core",
+ "detent-sdio",
+ "detent-wu",
+ "futures",
+ "serde",
+ "serde_json",
+ "windows-registry",
+]
+
+[[package]]
 name = "detent-update"
 version = "0.1.0"
 dependencies = [
