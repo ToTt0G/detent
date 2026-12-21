@@ -1,0 +1,128 @@
+{
+  "_note": "Hand-written in the format of `wu-probe --raw` (raw_devices, raw_driver_updates), modelled on a desktop with an NVIDIA GTX 1060. Not recorded from a real PC; recorded fixtures sit next to it.",
+  "raw_devices": [
+    {
+      "instance_id": "PCI\\VEN_10DE&DEV_1C03&SUBSYS_85AE1043&REV_A1\\4&2B9E1F6F&0&0008",
+      "hardware_ids": [
+        "PCI\\VEN_10DE&DEV_1C03&SUBSYS_85AE1043&REV_A1",
+        "PCI\\VEN_10DE&DEV_1C03&SUBSYS_85AE1043",
+        "PCI\\VEN_10DE&DEV_1C03&CC_030000",
+        "PCI\\VEN_10DE&DEV_1C03&CC_0300"
+      ],
+      "compatible_ids": [
+        "PCI\\VEN_10DE&DEV_1C03&REV_A1",
+        "PCI\\VEN_10DE&DEV_1C03",
+        "PCI\\VEN_10DE&CC_030000",
+        "PCI\\VEN_10DE&CC_0300",
+        "PCI\\VEN_10DE",
+        "PCI\\CC_030000",
+        "PCI\\CC_0300"
+      ],
+      "class_guid": "{4d36e968-e325-11ce-bfc1-08002be10318}",
+      "class_name": "Display",
+      "friendly_name": null,
+      "device_desc": "NVIDIA GeForce GTX 1060 6GB",
+      "manufacturer": "NVIDIA",
+      "inf_name": "oem37.inf",
+      "driver_provider": "NVIDIA",
+      "driver_version": "31.0.15.3623",
+      "driver_date_filetime": 133300512000000000,
+      "matching_device_id": "pci\\ven_10de&dev_1c03&subsys_85ae1043",
+      "signer_score": 218103813,
+      "problem_code": null
+    },
+    {
+      "instance_id": "USB\\ROOT_HUB30\\4&1A2B3C4D&0&0",
+      "hardware_ids": ["USB\\ROOT_HUB30&VID8086&PID7AE0&REV0011", "USB\\ROOT_HUB30&VID8086&PID7AE0", "USB\\ROOT_HUB30"],
+      "compatible_ids": [],
+      "class_guid": "{36fc9e60-c465-11cf-8056-444553540000}",
+      "class_name": "USB",
+      "device_desc": "USB Root Hub (USB 3.0)",
+      "manufacturer": "(Standard USB HUBs)",
+      "inf_name": "usbhub3.inf",
+      "driver_provider": "Microsoft",
+      "driver_version": "10.0.22621.3672",
+      "driver_date_filetime": 127953216000000000,
+      "matching_device_id": "USB\\ROOT_HUB30",
+      "signer_score": null,
+      "problem_code": null
+    },
+    {
+      "instance_id": "PCI\\VEN_8086&DEV_7AA3&SUBSYS_86941043&REV_11\\3&11583659&0&FC",
+      "hardware_ids": ["PCI\\VEN_8086&DEV_7AA3&SUBSYS_86941043&REV_11", "PCI\\VEN_8086&DEV_7AA3"],
+      "compatible_ids": ["PCI\\VEN_8086&CC_0C0500", "PCI\\CC_0C05"],
+      "class_guid": "{4d36e97d-e325-11ce-bfc1-08002be10318}",
+      "class_name": "System",
+      "device_desc": "Intel(R) SMBus - 7AA3",
+      "manufacturer": "INTEL",
+      "inf_name": "oem12.inf",
+      "driver_provider": "INTEL",
+      "driver_version": "10.1.37.5",
+      "driver_date_filetime": 115985088000000000,
+      "matching_device_id": "PCI\\VEN_8086&DEV_7AA3",
+      "signer_score": 218103813,
+      "problem_code": null
+    },
+    {
+      "instance_id": "PCI\\VEN_10EC&DEV_C821&SUBSYS_C82110EC&REV_00\\4&3A9C8E1&0&00E4",
+      "hardware_ids": ["PCI\\VEN_10EC&DEV_C821&SUBSYS_C82110EC&REV_00", "PCI\\VEN_10EC&DEV_C821"],
+      "compatible_ids": ["PCI\\VEN_10EC&CC_028000"],
+      "class_guid": null,
+      "class_name": null,
+      "device_desc": "Network Controller",
+      "problem_code": 28
+    },
+    {
+      "instance_id": "ROOT\\VENDOR\\0000\u0001",
+      "hardware_ids": ["ROOT\\VENDOR"],
+      "device_desc": "Device with an id Detent refuses"
+    }
+  ],
+  "raw_driver_updates": [
+    {
+      "update_id": "6A7B2C1D-0E9F-4A3B-8C5D-1E2F3A4B5C6D",
+      "revision": 1,
+      "title": "NVIDIA - Display - 32.0.15.6094",
+      "hardware_id": "PCI\\VEN_10DE&DEV_1C03",
+      "provider": "NVIDIA",
+      "manufacturer": "NVIDIA",
+      "driver_class": "Display",
+      "ver_date": 45624.0,
+      "max_download_size": 912345678,
+      "reboot_behavior": 0,
+      "is_downloaded": false,
+      "is_hidden": false,
+      "eula_accepted": true
+    },
+    {
+      "update_id": "11111111-2222-3333-4444-555555555555",
+      "revision": 200,
+      "title": "Realtek Semiconductor Corp. - Net - 2024.10.105.2023",
+      "hardware_id": "pci\\ven_10ec&dev_c821",
+      "provider": "Realtek Semiconductor Corp.",
+      "manufacturer": "Realtek",
+      "driver_class": "Net",
+      "ver_date": 45078.0,
+      "max_download_size": 4100000,
+      "reboot_behavior": 2,
+      "is_downloaded": true,
+      "is_hidden": false,
+      "eula_accepted": true
+    },
+    {
+      "update_id": "22222222-3333-4444-5555-666666666666",
+      "revision": 3,
+      "title": "Synaptics - Mouse - SMBus touchpad",
+      "hardware_id": "ACPI\\SYN1234",
+      "provider": "Synaptics",
+      "manufacturer": "Synaptics",
+      "driver_class": "Mouse",
+      "ver_date": 45078.0,
+      "max_download_size": 100000,
+      "reboot_behavior": 0,
+      "is_downloaded": false,
+      "is_hidden": false,
+      "eula_accepted": true
+    }
+  ]
+}
