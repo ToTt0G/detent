@@ -206,8 +206,10 @@ pub fn evaluate(
     }
 }
 
-/// The device's installed extension INF from the candidate's provider.
-fn installed_extension<'d>(device: &'d Device, c: &Candidate) -> Option<&'d InstalledDriver> {
+/// The device's installed extension INF from the candidate's provider: the
+/// one an extension candidate replaces (or `None`: it adds one).
+#[must_use]
+pub fn installed_extension<'d>(device: &'d Device, c: &Candidate) -> Option<&'d InstalledDriver> {
     let provider = c.provider.as_deref()?;
     device
         .extensions
@@ -306,7 +308,9 @@ pub struct OfferedUpdate {
     pub candidate: Candidate,
     /// Device name (untrusted text, copied for display).
     pub device_name: crate::device::UntrustedText,
-    /// The installed driver's version, for "566.36 → 581.42".
+    /// The installed driver's version, for "566.36 → 581.42". For an
+    /// extension candidate: the installed extension it replaces (same
+    /// provider), `None` when it adds one.
     pub installed_version: Option<DriverVersion>,
     /// UI group.
     pub category: Category,
@@ -371,13 +375,20 @@ pub fn evaluate_all(
             Ok(reason) => {
                 let offer = OfferedUpdate {
                     device_name: device.name.clone(),
-                    installed_version: device.installed.as_ref().and_then(|i| i.version),
+                    installed_version: if c.is_extension() {
+                        installed_extension(device, &c).and_then(|i| i.version)
+                    } else {
+                        device.installed.as_ref().and_then(|i| i.version)
+                    },
                     category: device.category(),
                     tier: device.tier(),
                     reason,
                     candidate: c,
                 };
-                let key = (offer.candidate.device.clone(), offer.candidate.is_extension());
+                let key = (
+                    offer.candidate.device.clone(),
+                    offer.candidate.is_extension(),
+                );
                 if let Some(&i) = best.get(&key) {
                     let prev = &out.offered[i];
                     let newer = (offer.candidate.date, offer.candidate.version)
@@ -826,6 +837,19 @@ mod tests {
         );
         assert_eq!(ev.offered.len(), 2, "{ev:?}");
         assert!(ev.rejected.is_empty());
+        // The extension adds one: no "1.0 → 1.0" from the function driver.
+        let ext = ev
+            .offered
+            .iter()
+            .find(|o| o.candidate.is_extension())
+            .unwrap();
+        assert_eq!(ext.installed_version, None);
+        let func = ev
+            .offered
+            .iter()
+            .find(|o| !o.candidate.is_extension())
+            .unwrap();
+        assert_eq!(func.installed_version.unwrap().to_string(), "1.0.0.0");
     }
 
     #[test]

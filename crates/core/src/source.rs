@@ -157,6 +157,27 @@ pub trait Installer: Send + Sync {
         &'a self,
         device: &'a DeviceInstanceId,
     ) -> BoxFuture<'a, Result<RollbackOutcome, Failure>>;
+
+    /// Undoes an extension driver Detent installed on `device`: removes its
+    /// published package (`oemNN.inf`) from the driver store, after which
+    /// Windows re-evaluates the device without it. `DiRollbackDriver` would
+    /// roll back the device's *function* driver instead, so extensions
+    /// never go through [`Installer::rollback`]. `bound_after` is the
+    /// device's extension from the same provider afterwards, if any.
+    ///
+    /// The default refuses (installers that cannot install extensions).
+    fn remove_extension<'a>(
+        &'a self,
+        device: &'a DeviceInstanceId,
+        published_inf: &'a str,
+    ) -> BoxFuture<'a, Result<RollbackOutcome, Failure>> {
+        let _ = (device, published_inf);
+        Box::pin(futures::future::ready(Err(Failure::new(
+            FailureKind::Other,
+            "This installer cannot remove extension drivers.",
+            false,
+        ))))
+    }
 }
 
 /// A running batch: progress events out, user actions in.

@@ -11,12 +11,19 @@
 //!    bound **after** (read back by the installer; on failure, read again),
 //!    appending a `BatchItem` to the batch's journal entry at once.
 //!
+//! For an **extension** candidate (`Candidate::is_extension`) before and
+//! after are the device's extension INF from the candidate's provider, not
+//! its function driver: that is what changes, and what the journal must
+//! name so a rollback removes the extension instead of rolling back the
+//! function driver (`server.rs`). After is always read again from the
+//! device: Windows Update's own read-back names the function driver.
+//!
 //! It also writes the batch's restore-point status to the journal.
 
 use std::sync::Arc;
 
 use detent_core::{
-    device::{Candidate, Device},
+    device::{Candidate, Device, InstalledDriver},
     ids::{DeviceInstanceId, EntryId},
     journal::{BatchItem, ItemOutcome, RestorePointStatus},
     policy::{self, Blocklist, PolicyOptions},
@@ -112,18 +119,27 @@ impl CheckedInstaller {
                 false,
             ));
         }
-        let before = device.installed.clone();
-        let result = self.inner.install(c, staged).await;
-        let after = match &result {
-            Ok(o) => o.bound_after.clone(),
-            Err(_) => self
-                .devices
-                .read(&c.device)
-                .await
-                .ok()
-                .flatten()
-                .and_then(|d| d.installed),
+        let extension = c.is_extension();
+        let before = if extension {
+            policy::installed_extension(&device, c).cloned()
+        } else {
+            device.installed.clone()
         };
+        let mut result = self.inner.install(c, staged).await;
+        let after = match &result {
+            Ok(o) if !extension => o.bound_after.clone(),
+            _ => {
+                let now = self.devices.read(&c.device).await.ok().flatten();
+                if extension {
+                    now.and_then(|d| added_extension(&device.extensions, &d, c))
+                } else {
+                    now.and_then(|d| d.installed)
+                }
+            }
+        };
+        if extension && let Ok(o) = &mut result {
+            o.bound_after.clone_from(&after);
+        }
         let outcome = match &result {
             Ok(o) => ItemOutcome::Installed {
                 reboot_required: o.reboot_required,
@@ -152,6 +168,36 @@ impl CheckedInstaller {
         });
         result
     }
+}
+
+/// The extension an install added or changed: one of `after`'s extensions
+/// that was not there (with that version) before, the candidate's provider
+/// first; else the provider's extension as it is now.
+pub(crate) fn added_extension(
+    before: &[InstalledDriver],
+    after: &Device,
+    c: &Candidate,
+) -> Option<InstalledDriver> {
+    let same_provider = |e: &&InstalledDriver| {
+        c.provider
+            .as_deref()
+            .is_some_and(|p| e.provider.eq_ignore_ascii_case(p))
+    };
+    let new: Vec<&InstalledDriver> = after
+        .extensions
+        .iter()
+        .filter(|e| {
+            !before
+                .iter()
+                .any(|b| b.inf_name.eq_ignore_ascii_case(&e.inf_name) && b.version == e.version)
+        })
+        .collect();
+    new.iter()
+        .copied()
+        .find(same_provider)
+        .or_else(|| new.first().copied())
+        .or_else(|| after.extensions.iter().find(same_provider))
+        .cloned()
 }
 
 impl Installer for CheckedInstaller {
@@ -186,6 +232,14 @@ impl Installer for CheckedInstaller {
         device: &'a DeviceInstanceId,
     ) -> BoxFuture<'a, Result<RollbackOutcome, Failure>> {
         self.inner.rollback(device)
+    }
+
+    fn remove_extension<'a>(
+        &'a self,
+        device: &'a DeviceInstanceId,
+        published_inf: &'a str,
+    ) -> BoxFuture<'a, Result<RollbackOutcome, Failure>> {
+        self.inner.remove_extension(device, published_inf)
     }
 }
 
@@ -273,6 +327,38 @@ mod tests {
         futures::executor::block_on(ci.create_restore_point("x")).unwrap();
         assert!(ci.journal.read(|j| j.undo_targets(ci.entry).len()) == 1);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn added_extension_prefers_the_new_package_from_the_provider() {
+        let s = FakeScenario::prototype();
+        let mut d = s.devices[0].clone();
+        let drv = |inf: &str, p: &str, v: &str| InstalledDriver {
+            inf_name: inf.into(),
+            provider: p.into(),
+            version: Some(v.parse().unwrap()),
+            date: None,
+            signer: detent_core::SignerClass::Whql,
+            match_rank: None,
+        };
+        let old = drv("oem124.inf", "SteelSeries ApS", "1.0.18.0");
+        let other = drv("oem5.inf", "Realtek", "6.0.0.1");
+        let new = drv("oem200.inf", "SteelSeries ApS", "1.0.19.0");
+        let mut c = s.candidates[0].clone();
+        c.provider = Some("steelseries aps".into());
+        let before = vec![old.clone(), other.clone()];
+        d.extensions = vec![old.clone(), other.clone(), new.clone()];
+        assert_eq!(added_extension(&before, &d, &c), Some(new));
+        // Nothing new (Windows kept the old one): the provider's extension.
+        d.extensions = before.clone();
+        assert_eq!(added_extension(&before, &d, &c), Some(old));
+        // An unrelated new package is reported if the provider's is absent.
+        let mut e = drv("oem201.inf", "Other", "1.0.0.0");
+        d.extensions = vec![other.clone(), e.clone()];
+        assert_eq!(added_extension(&before, &d, &c), Some(e.clone()));
+        e.inf_name = "oem5.inf".into();
+        d.extensions = vec![];
+        assert_eq!(added_extension(&before, &d, &c), None);
     }
 
     #[test]

@@ -1035,7 +1035,10 @@ mod tests {
         let j = serde_json::to_string(&st).unwrap();
         assert_eq!(j, r#"{"start":"declined"}"#);
         assert_eq!(serde_json::from_str::<Stage>(&j).unwrap(), st);
-        assert_eq!(serde_json::to_string(&Stage::Install).unwrap(), r#""install""#);
+        assert_eq!(
+            serde_json::to_string(&Stage::Install).unwrap(),
+            r#""install""#
+        );
         assert!(StartFailure::ConnectionLost.retryable());
         assert!(!StartFailure::VersionMismatch.retryable());
     }

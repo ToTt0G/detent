@@ -20,7 +20,7 @@ use detent_core::{
     device::{Candidate, CandidateSource, Device},
     fake::{FakeConfig, FakeScenario},
     ids::DeviceInstanceId,
-    journal::RestorePointStatus,
+    journal::{RestorePointStatus, RollbackMethod},
     policy::{Blocklist, PolicyOptions},
     runner::RunnerOptions,
     source::{
@@ -228,6 +228,37 @@ impl Installer for SystemInstaller {
         device: &'a DeviceInstanceId,
     ) -> BoxFuture<'a, Result<RollbackOutcome, Failure>> {
         detent_wu::helper::rollback_driver(device.clone())
+    }
+
+    fn remove_extension<'a>(
+        &'a self,
+        device: &'a DeviceInstanceId,
+        published_inf: &'a str,
+    ) -> BoxFuture<'a, Result<RollbackOutcome, Failure>> {
+        let (device, inf) = (device.clone(), published_inf.to_owned());
+        async move {
+            let before = detent_wu::helper::read_device(device.clone()).await?;
+            let provider = before.as_ref().and_then(|d| {
+                d.extensions
+                    .iter()
+                    .find(|e| e.inf_name.eq_ignore_ascii_case(&inf))
+                    .map(|e| e.provider.clone())
+            });
+            let reboot_required = detent_wu::helper::uninstall_package(inf).await?;
+            let after = detent_wu::helper::read_device(device).await?;
+            Ok(RollbackOutcome {
+                method: RollbackMethod::RemoveAndRescan,
+                bound_after: after.and_then(|d| {
+                    d.extensions.into_iter().find(|e| {
+                        provider
+                            .as_deref()
+                            .is_some_and(|p| e.provider.eq_ignore_ascii_case(p))
+                    })
+                }),
+                reboot_required,
+            })
+        }
+        .boxed()
     }
 }
 

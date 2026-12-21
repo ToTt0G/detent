@@ -34,7 +34,9 @@ mod win {
 
     use windows::{
         Win32::{
-            System::Com::{CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx},
+            System::Com::{
+                CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
+            },
             UI::Accessibility::{
                 CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationInvokePattern,
                 IUIAutomationLegacyIAccessiblePattern, TreeScope_Children, TreeScope_Descendants,
@@ -67,8 +69,13 @@ mod win {
                     UIA_LegacyIAccessiblePatternId,
                 )
                 .ok();
-            let role = legacy.as_ref().and_then(|l| l.CurrentRole().ok()).unwrap_or(0);
-            let action = legacy.map(|l| s(l.CurrentDefaultAction())).unwrap_or_default();
+            let role = legacy
+                .as_ref()
+                .and_then(|l| l.CurrentRole().ok())
+                .unwrap_or(0);
+            let action = legacy
+                .map(|l| s(l.CurrentDefaultAction()))
+                .unwrap_or_default();
             (invoke, role, action)
         }
     }
@@ -84,15 +91,20 @@ mod win {
         // interface is used on this thread only.
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-            let uia: IUIAutomation = match CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) {
-                Ok(u) => u,
-                Err(e) => {
-                    eprintln!("CUIAutomation: {e}");
-                    return 1;
-                }
+            let uia: IUIAutomation =
+                match CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) {
+                    Ok(u) => u,
+                    Err(e) => {
+                        eprintln!("CUIAutomation: {e}");
+                        return 1;
+                    }
+                };
+            let Ok(root) = uia.GetRootElement() else {
+                return 1;
             };
-            let Ok(root) = uia.GetRootElement() else { return 1 };
-            let Ok(all) = uia.CreateTrueCondition() else { return 1 };
+            let Ok(all) = uia.CreateTrueCondition() else {
+                return 1;
+            };
             let deadline = Instant::now() + Duration::from_secs(wait);
             let window = loop {
                 let found = root.FindAll(TreeScope_Children, &all).ok().and_then(|arr| {
@@ -114,14 +126,19 @@ mod win {
                 s(window.CurrentName()),
                 s(window.CurrentClassName())
             );
-            let Ok(items) = window.FindAll(TreeScope_Descendants, &all) else { return 1 };
+            let Ok(items) = window.FindAll(TreeScope_Descendants, &all) else {
+                return 1;
+            };
             let mut target: Option<IUIAutomationElement> = None;
             for i in 0..items.Length().unwrap_or(0) {
                 let Ok(e) = items.GetElement(i) else { continue };
                 let name = s(e.CurrentName());
                 let ctype = s(e.CurrentLocalizedControlType());
                 let class = s(e.CurrentClassName());
-                let focusable = e.CurrentIsKeyboardFocusable().map(windows::core::BOOL::as_bool).unwrap_or(false);
+                let focusable = e
+                    .CurrentIsKeyboardFocusable()
+                    .map(windows::core::BOOL::as_bool)
+                    .unwrap_or(false);
                 let (inv, role, action) = patterns(&e);
                 println!(
                     "ELEMENT type={ctype:?} id={} name={name:?} class={class:?} invoke={inv} focusable={focusable} msaa_role={role} msaa_action={action:?}",

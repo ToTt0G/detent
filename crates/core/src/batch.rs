@@ -4,7 +4,11 @@
 //!   or whole categories). An explicit selection (`Selection::Only`) is the
 //!   user's direct choice and ignores the skip set.
 //! - Firmware is **never** part of `Selection::All`; it must be selected explicitly.
-//! - Order: normal → network → boot-critical storage → firmware (stable within a tier).
+//! - Order: normal → network → boot-critical storage → **graphics** →
+//!   firmware (stable otherwise). Graphics drivers go last (before firmware,
+//!   which is only ever chosen explicitly): installing one blanks or flickers
+//!   the screen and can take minutes, so everything else is done first and
+//!   the user is not left wondering whether other installs are stuck.
 
 use std::collections::BTreeSet;
 
@@ -132,7 +136,14 @@ pub fn plan(offers: &[OfferedUpdate], selection: &Selection, skip: &SkipSet) -> 
             None => items.push(o.clone()),
         }
     }
-    items.sort_by_key(|o| o.tier); // stable: keeps the offer order within a tier
+    // Stable: keeps the offer order within a group.
+    items.sort_by_key(|o| {
+        (
+            o.tier == Tier::Firmware,
+            o.category == Category::Display,
+            o.tier,
+        )
+    });
     let restore_point = if items
         .iter()
         .any(|o| matches!(o.tier, Tier::BootCriticalStorage | Tier::Firmware))
@@ -202,7 +213,8 @@ mod tests {
     #[test]
     fn all_orders_by_tier_and_excludes_firmware() {
         let p = plan(&sample(), &Selection::All, &SkipSet::default());
-        assert_eq!(ids(&p), ["device 3", "device 5", "device 2", "device 1"]);
+        // Display (3) goes after network and storage.
+        assert_eq!(ids(&p), ["device 5", "device 2", "device 1", "device 3"]);
         assert_eq!(p.excluded.len(), 1);
         assert_eq!(p.excluded[0].1, Exclusion::FirmwareNeedsExplicitChoice);
         assert_eq!(p.restore_point, RestorePointRule::Required); // storage present
@@ -234,6 +246,20 @@ mod tests {
         assert_eq!(ids(&p), ["device 4"]);
         assert_eq!(p.restore_point, RestorePointRule::Required);
         assert_eq!(p.excluded.len(), 4);
+    }
+
+    #[test]
+    fn graphics_install_last_but_before_firmware() {
+        let mut offers = sample();
+        offers.push(offer(6, Category::Display, Tier::Normal));
+        let sel = Selection::Only(offers.iter().map(|o| o.candidate.id.clone()).collect());
+        let p = plan(&offers, &sel, &SkipSet::default());
+        assert_eq!(
+            ids(&p),
+            [
+                "device 5", "device 2", "device 1", "device 3", "device 6", "device 4"
+            ]
+        );
     }
 
     #[test]

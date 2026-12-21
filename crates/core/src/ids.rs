@@ -314,7 +314,10 @@ mod tests {
         let c = CandidateId::catalog(&u);
         assert_eq!(c.as_str(), "catalog:764a9445-cb87-4b73-9d7d-c23b4654d2e9");
         assert!(CandidateId::new(c.as_str()).is_ok());
-        assert_eq!(CandidateId::nvidia(280_034, false).as_str(), "nvidia:280034");
+        assert_eq!(
+            CandidateId::nvidia(280_034, false).as_str(),
+            "nvidia:280034"
+        );
         assert_eq!(
             CandidateId::nvidia(280_034, true).as_str(),
             "nvidia-studio:280034"

@@ -50,8 +50,12 @@ use std::{
 
 use detent_core::{
     batch::{self, Selection, SkipSet},
-    ids::{CandidateId, DeviceInstanceId},
-    journal::{BatchRecord, RestorePointStatus, RollbackMethod, RollbackRecord, Timestamp},
+    device::{Device, InstalledDriver},
+    ids::{CandidateId, DeviceInstanceId, EntryId},
+    journal::{
+        BatchRecord, EntryKind, ItemOutcome, Journal, RestorePointStatus, RollbackMethod,
+        RollbackRecord, Timestamp,
+    },
     pipeline::{ItemState, ItemView},
     policy::OfferedUpdate,
     runner::{BatchEvent, Control, LocalRunner, RunnerOptions},
@@ -675,15 +679,20 @@ impl Helper {
         let current = futures::executor::block_on(self.svc.devices.read(device))
             .map_err(|f| err(ErrorCode::Internal, f.message))?
             .ok_or_else(|| err(ErrorCode::NotFound, "This device is no longer present."))?;
+        let undo = self
+            .svc
+            .journal
+            .read(|j| undo_kind(j, target.entry, device, &current))
+            .map_err(|why| err(ErrorCode::Policy, why))?;
+        let from = match &undo {
+            Undo::RemoveExtension(e) => e.version,
+            Undo::Rollback => current.installed.as_ref().and_then(|d| d.version),
+        };
         self.confirm(&Confirmation {
             action: Action::Rollback,
             lines: vec![Line {
                 device: target.device_name.clone(),
-                from: current
-                    .installed
-                    .as_ref()
-                    .and_then(|d| d.version)
-                    .map(|v| v.to_string()),
+                from: from.map(|v| v.to_string()),
                 to: target
                     .restores
                     .as_ref()
@@ -691,19 +700,41 @@ impl Helper {
                     .map(|v| v.to_string()),
                 source: None,
                 firmware: false,
+                extension: matches!(undo, Undo::RemoveExtension(_)),
+                display: false,
             }],
             warnings: Vec::new(),
             requested_by: client,
             restore_point: false,
         })?;
         self.lock().phase = Phase::Working;
-        let result = futures::executor::block_on(self.svc.installer.rollback(device));
+        let (result, before) = match &undo {
+            Undo::Rollback => (
+                futures::executor::block_on(self.svc.installer.rollback(device)),
+                current.installed.clone(),
+            ),
+            Undo::RemoveExtension(e) => (
+                futures::executor::block_on(
+                    self.svc.installer.remove_extension(device, &e.inf_name),
+                ),
+                Some(e.clone()),
+            ),
+        };
         let after = match &result {
             Ok(o) => o.bound_after.clone(),
-            Err(_) => futures::executor::block_on(self.svc.devices.read(device))
-                .ok()
-                .flatten()
-                .and_then(|d| d.installed),
+            Err(_) => {
+                let now = futures::executor::block_on(self.svc.devices.read(device))
+                    .ok()
+                    .flatten();
+                match &undo {
+                    Undo::Rollback => now.and_then(|d| d.installed),
+                    Undo::RemoveExtension(e) => now.and_then(|d| {
+                        d.extensions
+                            .into_iter()
+                            .find(|x| x.provider.eq_ignore_ascii_case(&e.provider))
+                    }),
+                }
+            }
         };
         let record = RollbackRecord {
             at: Timestamp::now(),
@@ -713,7 +744,7 @@ impl Helper {
             method: result
                 .as_ref()
                 .map_or(RollbackMethod::DiRollbackDriver, |o| o.method),
-            before: current.installed,
+            before,
             after,
             succeeded: result.is_ok(),
             message: result.as_ref().err().map(|f| f.message.clone()),
@@ -804,5 +835,149 @@ impl Helper {
     }
 }
 
+/// How a device's change from a journal entry is undone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Undo {
+    /// `DiRollbackDriver` (and its fallbacks): a function driver.
+    Rollback,
+    /// The extension driver Detent installed is still on the device:
+    /// remove its package. Rolling back would change the function driver.
+    RemoveExtension(InstalledDriver),
+}
+
+/// Decides how to undo `device`'s change in journal `entry`: the newest
+/// installed item for the device in that batch names the driver it left
+/// bound (`after`); if that is one of the device's extension INFs now, it
+/// was an extension install. A rollback that removed an extension cannot
+/// itself be undone by Detent (it would have to reinstall the package):
+/// refused with a reason.
+fn undo_kind(
+    j: &Journal,
+    entry: EntryId,
+    device: &DeviceInstanceId,
+    current: &Device,
+) -> Result<Undo, String> {
+    match j.get(entry).map(|e| &e.kind) {
+        Some(EntryKind::Batch(b)) => {
+            let after = b
+                .items
+                .iter()
+                .rev()
+                .find(|i| &i.device == device && matches!(i.outcome, ItemOutcome::Installed { .. }))
+                .and_then(|i| i.after.as_ref());
+            Ok(after
+                .and_then(|a| {
+                    current
+                        .extensions
+                        .iter()
+                        .find(|e| e.inf_name.eq_ignore_ascii_case(&a.inf_name))
+                })
+                .map_or(Undo::Rollback, |e| Undo::RemoveExtension(e.clone())))
+        }
+        Some(EntryKind::Rollback(r)) if r.method == RollbackMethod::RemoveAndRescan => Err(
+            "Detent removed this extension driver and can't put it back itself. \
+             Windows Update or the vendor will offer it again."
+                .to_owned(),
+        ),
+        _ => Ok(Undo::Rollback),
+    }
+}
+
 #[cfg(all(test, unix))]
 mod tests;
+
+#[cfg(test)]
+mod undo_tests {
+    #![allow(clippy::unwrap_used)]
+    use detent_core::{
+        device::{SignerClass, UntrustedText},
+        journal::{BatchItem, Journal, RollbackRecord},
+    };
+
+    use super::*;
+
+    fn drv(inf: &str, provider: &str, v: &str) -> InstalledDriver {
+        InstalledDriver {
+            inf_name: inf.into(),
+            provider: provider.into(),
+            version: Some(v.parse().unwrap()),
+            date: None,
+            signer: SignerClass::Whql,
+            match_rank: None,
+        }
+    }
+
+    fn dev(function: InstalledDriver, extensions: Vec<InstalledDriver>) -> Device {
+        Device {
+            instance_id: DeviceInstanceId::new(r"USB\VID_1038&PID_12AA\1").unwrap(),
+            hardware_ids: vec![],
+            compatible_ids: vec![],
+            class_guid: None,
+            class_name: Some("USB".into()),
+            name: UntrustedText::new("USB Composite Device"),
+            manufacturer: None,
+            installed: Some(function),
+            problem_code: None,
+            extensions,
+        }
+    }
+
+    fn journal(after: InstalledDriver) -> (Journal, EntryId) {
+        let mut j = Journal::default();
+        let id = j.record_batch(BatchRecord {
+            started_at: Timestamp(1),
+            finished_at: Some(Timestamp(2)),
+            restore_point: RestorePointStatus::NotRequested,
+            items: vec![BatchItem {
+                device: DeviceInstanceId::new(r"USB\VID_1038&PID_12AA\1").unwrap(),
+                device_name: UntrustedText::new("USB Composite Device"),
+                candidate: CandidateId::new("wu:x:1").unwrap(),
+                before: Some(drv("oem124.inf", "SteelSeries ApS", "1.0.18.0")),
+                after: Some(after),
+                outcome: ItemOutcome::Installed {
+                    reboot_required: false,
+                },
+            }],
+            reboot_pending: false,
+        });
+        (j, id)
+    }
+
+    #[test]
+    fn an_installed_extension_is_removed_not_rolled_back() {
+        let ext = drv("oem200.inf", "SteelSeries ApS", "1.0.19.0");
+        let (j, id) = journal(ext.clone());
+        let d = dev(drv("usb.inf", "Microsoft", "10.0.1.0"), vec![ext.clone()]);
+        assert_eq!(
+            undo_kind(&j, id, &d.instance_id, &d),
+            Ok(Undo::RemoveExtension(ext))
+        );
+    }
+
+    #[test]
+    fn a_function_driver_is_rolled_back() {
+        let f = drv("oem7.inf", "Contoso", "2.0.0.0");
+        let (j, id) = journal(f.clone());
+        let d = dev(f, vec![drv("oem124.inf", "SteelSeries ApS", "1.0.18.0")]);
+        assert_eq!(undo_kind(&j, id, &d.instance_id, &d), Ok(Undo::Rollback));
+    }
+
+    #[test]
+    fn a_removed_extension_cannot_be_put_back() {
+        let (mut j, _) = journal(drv("oem200.inf", "SteelSeries ApS", "1.0.19.0"));
+        let d = dev(drv("usb.inf", "Microsoft", "10.0.1.0"), vec![]);
+        let r = j.record_rollback(RollbackRecord {
+            at: Timestamp(3),
+            undoes: EntryId(1),
+            device: d.instance_id.clone(),
+            device_name: d.name.clone(),
+            method: RollbackMethod::RemoveAndRescan,
+            before: None,
+            after: None,
+            succeeded: true,
+            message: None,
+            reboot_required: false,
+        });
+        assert!(undo_kind(&j, r, &d.instance_id, &d).is_err());
+    }
+}
