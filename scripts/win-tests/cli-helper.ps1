@@ -71,17 +71,23 @@ function Save-Shot($w, [string]$file) {
     $g.Dispose(); $bmp.Dispose()
 }
 
-# TaskDialog buttons carry their id in the AutomationId (any UI language):
-# 'CommandButton_2' = Cancel, 'CommandButton_100' = accept. Command-link
-# buttons are exposed as panes, so match the id only; older builds use '2'/'100'.
+# Finds the button labelled $name ("Cancel" or the helper's accept label:
+# Install / Roll back; assumes an English Windows UI, as helper.ps1 does) and
+# invokes it. TaskDialog wraps each button in a CommandButton_<id> pane that
+# can't be invoked, so take the element with that name that can.
 function Click($w, [string]$name) {
-    $id = if ($name -eq 'Cancel') { '2' } else { '100' }
-    $c = New-Object System.Windows.Automation.OrCondition(
-        (New-Object System.Windows.Automation.PropertyCondition($UIA::AutomationIdProperty, "CommandButton_$id")),
-        (New-Object System.Windows.Automation.PropertyCondition($UIA::AutomationIdProperty, $id)))
-    $b = $w.FindFirst($Tree::Descendants, $c)
-    if (-not $b) { return $false }
-    $b.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
+    $named = New-Object System.Windows.Automation.PropertyCondition($UIA::NameProperty, $name)
+    $b = $null
+    foreach ($e in $w.FindAll($Tree::Descendants, $named)) {
+        $pat = $null
+        if ($e.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$pat)) { $b = $pat; break }
+    }
+    if (-not $b) {
+        # Close the window (that is Cancel) so later steps don't find it.
+        try { $w.GetCurrentPattern([System.Windows.Automation.WindowPattern]::Pattern).Close() } catch {}
+        return $false
+    }
+    $b.Invoke()
     return $true
 }
 
