@@ -277,12 +277,18 @@ pub fn verify_dir(
         if let Err(e) = check_date(expect.date, date) {
             why.push(e);
         }
-        if let (Some(want), Some(real)) = (&expect.provider, &provider)
-            && !want.eq_ignore_ascii_case(real)
-        {
-            why.push(format!(
-                "Provider is {real:?}, but the source said {want:?}"
-            ));
+        match (&expect.provider, &provider) {
+            (Some(want), Some(real)) if !want.eq_ignore_ascii_case(real) => {
+                why.push(format!(
+                    "Provider is {real:?}, but the source said {want:?}"
+                ));
+            }
+            (Some(want), None) => {
+                why.push(format!(
+                    "the INF names no Provider, but the source said {want:?}"
+                ));
+            }
+            _ => {}
         }
         if !why.is_empty() {
             problems.push(format!("{rel}: {}", why.join("; ")));
@@ -411,6 +417,15 @@ pub(crate) mod tests {
         let mut e = expect();
         e.provider = Some("Someone Else".into());
         assert!(verify_dir(&dir, &e, &t).is_err());
+        let _ = fs::remove_dir_all(dir);
+        // An INF with no Provider cannot match a source that named one.
+        let dir = package(true);
+        fs::write(dir.join("x64/net.inf"), INF.replace("Provider=%P%\r\n", "")).unwrap();
+        let err = verify_dir(&dir, &expect(), &t).unwrap_err().to_string();
+        assert!(err.contains("no Provider"), "{err}");
+        let mut e = expect();
+        e.provider = None;
+        assert!(verify_dir(&dir, &e, &t).is_ok());
         let _ = fs::remove_dir_all(dir);
         // Attestation-only catalog claimed as WHQL.
         let dir = package(false);
