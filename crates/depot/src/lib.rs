@@ -5,4 +5,6 @@
 //! [`source::Fetcher`] per upstream.
 
 pub mod bundle;
+pub mod config;
 pub mod source;
+pub mod sources;
