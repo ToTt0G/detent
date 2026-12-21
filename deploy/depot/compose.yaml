@@ -1,0 +1,30 @@
+# Detent depot. See docs/DEPOT.md, "Running it".
+#
+# Settings come from .env next to this file:
+#   DEPOT_BIND_IP       this server's Tailscale IPv4 (`tailscale ip -4`). The
+#                       API and status page are published on it only.
+#   DEPOT_DATA          data folder on a big disk (default ./data)
+#   DEPOT_UID/GID       owner of DEPOT_DATA (default 10001)
+#   DEPOT_PEER_BIND_IP  where torrent peers may connect (default: the
+#                       Tailscale IP, so only outgoing peer connections;
+#                       0.0.0.0 to accept incoming peers too)
+#   DEPOT_PEER_PORT     host port for peers (default 8741)
+name: detent-depot
+services:
+  depot:
+    build:
+      context: ../..
+      dockerfile: deploy/depot/Dockerfile
+    image: detent-depot:local
+    init: true
+    restart: unless-stopped
+    user: "${DEPOT_UID:-10001}:${DEPOT_GID:-10001}"
+    environment:
+      DETENT_DEPOT_URL: "http://${DEPOT_BIND_IP:?set DEPOT_BIND_IP in .env (tailscale ip -4)}:8740"
+      RUST_LOG: "${RUST_LOG:-info}"
+    ports:
+      - "${DEPOT_BIND_IP:?set DEPOT_BIND_IP in .env (tailscale ip -4)}:8740:8740"
+      - "${DEPOT_PEER_BIND_IP:-${DEPOT_BIND_IP}}:${DEPOT_PEER_PORT:-8741}:8741/tcp"
+      - "${DEPOT_PEER_BIND_IP:-${DEPOT_BIND_IP}}:${DEPOT_PEER_PORT:-8741}:8741/udp"
+    volumes:
+      - "${DEPOT_DATA:-./data}:/data"

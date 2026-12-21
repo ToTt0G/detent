@@ -1,0 +1,9 @@
+# Build context: the repository root. Keep it small: no build output,
+# history, local data or secrets.
+.git
+target
+target-*
+dist
+**/*.pdb
+deploy/depot/data
+deploy/depot/.env

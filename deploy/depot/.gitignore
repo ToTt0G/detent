@@ -1,0 +1,3 @@
+# Local settings (this server's addresses) and data stay out of the repository.
+.env
+data/
