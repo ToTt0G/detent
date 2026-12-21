@@ -176,6 +176,12 @@ impl Inf {
             .flat_map(|(_, l)| l.iter())
     }
 
+    /// Every section name, in file order, as written (a name repeated in
+    /// the file appears once per occurrence).
+    pub fn section_names(&self) -> impl Iterator<Item = &str> + '_ {
+        self.sections.iter().map(|(n, _)| n.as_str())
+    }
+
     /// The first value of `key` in `section`, `%strkey%` substituted.
     #[must_use]
     pub fn value(&self, section: &str, key: &str) -> Option<String> {
@@ -624,6 +630,13 @@ DiskName = "SteelSeries ""Disk"""
             let inf = Inf::parse(&format!("[SourceDisksFiles]\n{bad}\n"));
             assert!(source_files(&inf).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn section_names_in_file_order() {
+        let inf = Inf::parse("[Version]\nA=1\n[SourceDisksFiles.x86]\nb.sys=1\n[version]\n");
+        let names: Vec<&str> = inf.section_names().collect();
+        assert_eq!(names, ["Version", "SourceDisksFiles.x86", "version"]);
     }
 
     #[test]
