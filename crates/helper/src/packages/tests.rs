@@ -138,6 +138,7 @@ struct Setup {
     after: Device,
     signer: Result<SignerClass, Failure>,
     catalog: PathBuf,
+    staging: Option<PathBuf>,
 }
 
 impl Setup {
@@ -153,6 +154,7 @@ impl Setup {
             before: device(vec![]),
             after,
             signer: Ok(SignerClass::Whql),
+            staging: Some(PathBuf::from(r"C:\staging")),
         }
     }
 
@@ -169,6 +171,7 @@ impl Setup {
             devices: Arc::new(Reader(self.before)),
             blocklist: Blocklist::default(),
             policy: PolicyOptions::default(),
+            staging: self.staging,
         };
         let staged = Staged {
             candidate: c.id.clone(),
@@ -303,6 +306,7 @@ fn a_payload_for_another_candidate_is_refused() {
         devices: Arc::new(Reader(s.before)),
         blocklist: Blocklist::default(),
         policy: PolicyOptions::default(),
+        staging: s.staging,
     };
     let staged = Staged {
         candidate: CandidateId::new("catalog:00000000-0000-0000-0000-000000000000").unwrap(),
@@ -310,4 +314,30 @@ fn a_payload_for_another_candidate_is_refused() {
     };
     let e = futures::executor::block_on(pi.install(&candidate(), &staged)).unwrap_err();
     assert_eq!(e.kind, FailureKind::Verification);
+}
+
+#[test]
+fn a_package_outside_staging_is_refused() {
+    let mut s = Setup::new();
+    s.pkg.inf = PathBuf::from(r"C:\Users\me\Downloads\hdx.inf");
+    s.pkg.catalog = PathBuf::from(r"C:\Users\me\Downloads\hdx.cat");
+    s.catalog = s.pkg.catalog.clone();
+    let (r, done) = s.run(&candidate());
+    assert_eq!(r.unwrap_err().kind, FailureKind::Verification);
+    assert!(done.is_empty());
+}
+
+#[test]
+fn match_rank_comes_from_the_inf_not_the_candidate() {
+    // Device is currently bound via HardwareId(0); candidate claims HardwareId(0),
+    // but the INF only matches a compatible id (worse match -> policy refuses).
+    let compat = r"HDAUDIO\FUNC_01&VEN_10EC";
+    let mut s = Setup::new();
+    s.before.compatible_ids = vec![HardwareId::new(compat).unwrap()];
+    s.pkg.hardware_ids = vec![HardwareId::new(compat).unwrap()];
+    let (r, done) = s.run(&candidate());
+    let e = r.unwrap_err();
+    assert_eq!(e.kind, FailureKind::Policy);
+    assert!(e.message.contains("matches"), "{}", e.message);
+    assert!(done.is_empty());
 }

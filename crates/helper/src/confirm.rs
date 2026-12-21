@@ -229,6 +229,13 @@ impl Confirmation {
                      driver's signature is checked again first. A restore point is created \
                      first, and you can undo this in History.\n",
                 );
+                if self.lines.iter().any(|l| l.display) {
+                    out.push_str(
+                        "Graphics drivers restore last. While one installs, your screen \
+                         may go black or flicker for a while; that is normal, so don't \
+                         turn the PC off.\n",
+                    );
+                }
             }
             Action::Rollback if self.lines.iter().all(|l| l.extension) => {
                 out.push_str(

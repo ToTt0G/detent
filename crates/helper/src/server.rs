@@ -58,7 +58,7 @@ use detent_core::{
         RollbackRecord, Timestamp, UndoTarget,
     },
     pipeline::{ItemState, ItemView},
-    policy::OfferedUpdate,
+    policy::{OfferedUpdate, Tier},
     runner::{BatchEvent, Control, LocalRunner, RunnerOptions},
     source::{BatchRunner, Failure, RollbackOutcome},
 };
@@ -85,6 +85,8 @@ pub trait ServerConn: Read + Write + Send {
 
 /// Events queued per subscriber before it is considered stuck and dropped.
 pub const SUBSCRIBER_QUEUE: usize = 4096;
+/// Maximum concurrent event subscribers (caps spawned subscriber threads).
+pub const MAX_SUBSCRIBERS: usize = 16;
 /// How long a subscription made while idle waits for a batch.
 pub const IDLE_SUBSCRIPTION_TTL: Duration = Duration::from_secs(30);
 /// How long an idle batch waits for someone to re-attach before closing.
@@ -121,6 +123,8 @@ struct Running {
     idle: bool,
     /// An `Install` that adds items is showing its window.
     adding: bool,
+    /// A restore point was successfully created for this batch.
+    restore_point_created: bool,
     _guard: BatchGuard,
 }
 
@@ -247,16 +251,26 @@ impl Helper {
                 ClientMessage::Request {
                     id,
                     body: Request::Subscribe,
-                } => {
-                    let ok = HelperMessage::Response {
-                        id,
-                        result: Ok(Response::Subscribed),
-                    };
-                    if write_frame(&mut conn, &ok).is_ok() {
-                        self.subscribe(conn);
+                } => match self.reserve_subscriber() {
+                    Ok((rx, alive)) => {
+                        let ok = HelperMessage::Response {
+                            id,
+                            result: Ok(Response::Subscribed),
+                        };
+                        if write_frame(&mut conn, &ok).is_ok() {
+                            Self::spawn_subscriber(conn, rx, &alive);
+                        } else {
+                            alive.store(false, Ordering::SeqCst);
+                        }
+                        return;
                     }
-                    return;
-                }
+                    Err(e) => {
+                        let reply = HelperMessage::Response { id, result: Err(e) };
+                        if write_frame(&mut conn, &reply).is_err() {
+                            return;
+                        }
+                    }
+                },
                 ClientMessage::Request { id, body } => {
                     let result = self.handle(body, client);
                     if let Err(e) = &result {
@@ -272,9 +286,29 @@ impl Helper {
         }
     }
 
-    fn subscribe(self: &Arc<Self>, mut conn: Box<dyn ServerConn>) {
+    fn reserve_subscriber(
+        &self,
+    ) -> Result<(mpsc::Receiver<HelperMessage>, Arc<AtomicBool>), IpcError> {
+        let mut s = self.lock();
+        s.subs.retain(|sub| sub.alive.load(Ordering::SeqCst));
+        if s.subs.len() >= MAX_SUBSCRIBERS {
+            return Err(busy());
+        }
         let (tx, rx) = mpsc::sync_channel::<HelperMessage>(SUBSCRIBER_QUEUE);
         let alive = Arc::new(AtomicBool::new(true));
+        s.subs.push(Sub {
+            tx,
+            alive: alive.clone(),
+            since: Instant::now(),
+        });
+        Ok((rx, alive))
+    }
+
+    fn spawn_subscriber(
+        mut conn: Box<dyn ServerConn>,
+        rx: mpsc::Receiver<HelperMessage>,
+        alive: &Arc<AtomicBool>,
+    ) {
         let flag = alive.clone();
         let spawned = thread::Builder::new()
             .name("detent-subscriber".into())
@@ -297,13 +331,8 @@ impl Helper {
                 flag.store(false, Ordering::SeqCst);
             });
         if spawned.is_err() {
-            return;
+            alive.store(false, Ordering::SeqCst);
         }
-        self.lock().subs.push(Sub {
-            tx,
-            alive,
-            since: Instant::now(),
-        });
     }
 
     fn broadcast(s: &mut State, msg: &HelperMessage) {
@@ -541,6 +570,7 @@ impl Helper {
             },
         );
         let (fut, handle) = runner.run(plan.clone());
+        let cancel_on_err = handle.control.clone();
         {
             let mut s = self.lock();
             s.phase = Phase::Running(Running {
@@ -560,6 +590,7 @@ impl Helper {
                 offers: plan.items.clone(),
                 idle: false,
                 adding: false,
+                restore_point_created: false,
                 _guard: guard,
             });
             s.unwatched_since = None;
@@ -579,6 +610,7 @@ impl Helper {
                     })
             });
         if let Err(e) = spawned {
+            let _ = cancel_on_err.unbounded_send(Control::Cancel);
             crate::log::line(format!("could not start the batch threads: {e}"));
             return Err(err(
                 ErrorCode::Internal,
@@ -597,45 +629,58 @@ impl Helper {
         items: Vec<InstallItem>,
         client: ClientKind,
     ) -> Result<Response, IpcError> {
-        let (control, existing) = match &self.lock().phase {
-            Phase::Running(r) => (r.control.clone(), r.offers.clone()),
+        let (existing, current_items, rp_created) = match &self.lock().phase {
+            Phase::Running(r) => (r.offers.clone(), r.items.clone(), r.restore_point_created),
             _ => return Err(busy()),
         };
         let (retry, new): (Vec<InstallItem>, Vec<InstallItem>) = items
             .into_iter()
             .partition(|i| existing.iter().any(|o| resolve::matches(i, &o.candidate)));
-        for i in &retry {
-            if let Some(o) = existing.iter().find(|o| resolve::matches(i, &o.candidate)) {
-                let _ = control.unbounded_send(Control::Retry(o.candidate.id.clone()));
+
+        // Validate and confirm every new item before causing any retry side
+        // effects on the running batch.
+        let to_enqueue = if new.is_empty() {
+            Vec::new()
+        } else {
+            let resolved = futures::executor::block_on(self.resolver().resolve(&new))
+                .map_err(|e| e.to_ipc())?;
+            if let Some(o) = resolved.offers.iter().find(|o| {
+                existing.iter().any(|e| {
+                    e.candidate.device == o.candidate.device
+                        && e.candidate.is_extension() == o.candidate.is_extension()
+                })
+            }) {
+                return Err(err(
+                    ErrorCode::Policy,
+                    format!("{} already has a driver in this batch.", o.device_name),
+                ));
             }
-        }
-        if new.is_empty() {
-            return Ok(Response::Accepted);
-        }
-        let resolved =
-            futures::executor::block_on(self.resolver().resolve(&new)).map_err(|e| e.to_ipc())?;
-        if let Some(o) = resolved.offers.iter().find(|o| {
-            existing.iter().any(|e| {
-                e.candidate.device == o.candidate.device
-                    && e.candidate.is_extension() == o.candidate.is_extension()
-            })
-        }) {
-            return Err(err(
-                ErrorCode::Policy,
-                format!("{} already has a driver in this batch.", o.device_name),
-            ));
-        }
-        let findings = preflight::evaluate(&self.svc.facts.gather(), &resolved.offers);
-        if let Some(why) = preflight::blocking(&findings) {
-            return Err(err(ErrorCode::Preflight, why));
-        }
-        self.confirm(&Confirmation::install(
-            Action::Add,
-            &resolved.offers,
-            &findings,
-            client,
-            false,
-        ))?;
+            if !rp_created
+                && resolved
+                    .offers
+                    .iter()
+                    .any(|o| matches!(o.tier, Tier::BootCriticalStorage | Tier::Firmware))
+            {
+                return Err(err(
+                    ErrorCode::Policy,
+                    "Storage and firmware updates require a restore point; wait for the \
+                     current batch to finish and install them in their own batch.",
+                ));
+            }
+            let findings = preflight::evaluate(&self.svc.facts.gather(), &resolved.offers);
+            if let Some(why) = preflight::blocking(&findings) {
+                return Err(err(ErrorCode::Preflight, why));
+            }
+            self.confirm(&Confirmation::install(
+                Action::Add,
+                &resolved.offers,
+                &findings,
+                client,
+                false,
+            ))?;
+            resolved.offers
+        };
+
         let mut s = self.lock();
         let Phase::Running(r) = &mut s.phase else {
             return Err(err(
@@ -643,7 +688,35 @@ impl Helper {
                 "The batch finished before the drivers could be added.",
             ));
         };
-        for o in resolved.offers {
+        for i in &retry {
+            let matching: Vec<&OfferedUpdate> = existing
+                .iter()
+                .filter(|o| resolve::matches(i, &o.candidate))
+                .collect();
+            let failed: Vec<&OfferedUpdate> = matching
+                .iter()
+                .copied()
+                .filter(|o| {
+                    current_items.iter().any(|it| {
+                        it.id == o.candidate.id
+                            && matches!(
+                                it.state,
+                                ItemState::Failed {
+                                    retryable: true,
+                                    ..
+                                }
+                            )
+                    })
+                })
+                .collect();
+            let targets = if failed.is_empty() { matching } else { failed };
+            for o in targets {
+                let _ = r
+                    .control
+                    .unbounded_send(Control::Retry(o.candidate.id.clone()));
+            }
+        }
+        for o in to_enqueue {
             if r.control
                 .unbounded_send(Control::Enqueue(Box::new(o.clone())))
                 .is_ok()
@@ -843,14 +916,16 @@ impl Helper {
                 }
             }
         };
+        let fallback_method = match &undo {
+            Undo::Rollback => RollbackMethod::DiRollbackDriver,
+            Undo::RemoveExtension(_) => RollbackMethod::RemoveAndRescan,
+        };
         let record = RollbackRecord {
             at: Timestamp::now(),
             undoes: target.entry,
             device: device.clone(),
             device_name: target.device_name,
-            method: result
-                .as_ref()
-                .map_or(RollbackMethod::DiRollbackDriver, |o| o.method),
+            method: result.as_ref().map_or(fallback_method, |o| o.method),
             before,
             after,
             succeeded: result.is_ok(),
@@ -896,6 +971,9 @@ impl Helper {
                         r.idle = true;
                     }
                     BatchEvent::Finished(rep) => r.items.clone_from(&rep.items),
+                    BatchEvent::RestorePoint(RestorePointStatus::Created { .. }) => {
+                        r.restore_point_created = true;
+                    }
                     BatchEvent::RestorePoint(_)
                     | BatchEvent::Progress { .. }
                     | BatchEvent::Rejected { .. } => {}
@@ -1011,20 +1089,34 @@ fn undo_kind(
 ) -> Result<Undo, String> {
     match j.get(entry).map(|e| &e.kind) {
         Some(EntryKind::Batch(b)) => {
-            let after = b
-                .items
-                .iter()
-                .rev()
-                .find(|i| &i.device == device && matches!(i.outcome, ItemOutcome::Installed { .. }))
-                .and_then(|i| i.after.as_ref());
-            Ok(after
-                .and_then(|a| {
-                    current
-                        .extensions
-                        .iter()
-                        .find(|e| e.inf_name.eq_ignore_ascii_case(&a.inf_name))
-                })
-                .map_or(Undo::Rollback, |e| Undo::RemoveExtension(e.clone())))
+            let item = b.items.iter().rev().find(|i| {
+                &i.device == device && matches!(i.outcome, ItemOutcome::Installed { .. })
+            });
+            let after = item.and_then(|i| i.after.as_ref());
+            let before = item.and_then(|i| i.before.as_ref());
+            if let Some(ext) = after.and_then(|a| {
+                current
+                    .extensions
+                    .iter()
+                    .find(|e| e.inf_name.eq_ignore_ascii_case(&a.inf_name))
+            }) {
+                return Ok(Undo::RemoveExtension(ext.clone()));
+            }
+            if let (Some(a), Some(b)) = (after, before) {
+                let matches_installed = current.installed.as_ref().is_some_and(|cur| {
+                    cur.inf_name.eq_ignore_ascii_case(&a.inf_name)
+                        || cur.inf_name.eq_ignore_ascii_case(&b.inf_name)
+                });
+                if !matches_installed {
+                    return Err(
+                        "This device is no longer using the driver Detent installed \
+                         (it may have already been removed or updated), so Detent won't \
+                         roll back a different driver."
+                            .to_owned(),
+                    );
+                }
+            }
+            Ok(Undo::Rollback)
         }
         Some(EntryKind::Rollback(r)) if r.method == RollbackMethod::RemoveAndRescan => Err(
             "Detent removed this extension driver and can't put it back itself. \
@@ -1113,6 +1205,15 @@ mod undo_tests {
         let (j, id) = journal(f.clone());
         let d = dev(f, vec![drv("oem124.inf", "SteelSeries ApS", "1.0.18.0")]);
         assert_eq!(undo_kind(&j, id, &d.instance_id, &d), Ok(Undo::Rollback));
+    }
+
+    #[test]
+    fn a_manually_removed_extension_does_not_roll_back_the_function_driver() {
+        let ext = drv("oem200.inf", "SteelSeries ApS", "1.0.19.0");
+        let (j, id) = journal(ext);
+        // The extension is no longer present; only the USB function driver remains.
+        let d = dev(drv("usb.inf", "Microsoft", "10.0.1.0"), vec![]);
+        assert!(undo_kind(&j, id, &d.instance_id, &d).is_err());
     }
 
     #[test]

@@ -12,12 +12,19 @@
 //! overwritten: the store refuses to open, and the helper refuses to install.
 
 use std::{
-    io::Write,
+    io::{Read, Write},
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{
+        Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use detent_core::journal::{Journal, JournalError, Timestamp};
+
+/// Maximum journal size we are willing to read (16 MiB).
+const MAX_JOURNAL_BYTES: u64 = 16 * 1024 * 1024;
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Journal storage errors.
 #[derive(Debug, thiserror::Error)]
@@ -40,17 +47,34 @@ pub struct JournalStore {
     journal: Mutex<Journal>,
 }
 
+fn read_capped(path: &Path) -> std::io::Result<String> {
+    let f = std::fs::File::open(path)?;
+    let mut text = String::new();
+    f.take(MAX_JOURNAL_BYTES + 1).read_to_string(&mut text)?;
+    if text.len() as u64 > MAX_JOURNAL_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("{} exceeds {MAX_JOURNAL_BYTES} bytes", path.display()),
+        ));
+    }
+    Ok(text)
+}
+
 impl JournalStore {
     /// Opens `path` (a missing file is an empty journal).
     pub fn open(path: impl Into<PathBuf>) -> Result<Self, StoreError> {
         let path = path.into();
-        let journal = match std::fs::read_to_string(&path) {
+        let journal = match read_capped(&path) {
             Ok(text) => match Journal::from_json(&text) {
                 Ok(j) => j,
                 Err(e @ JournalError::TooNew { .. }) => return Err(StoreError::TooNew(e)),
                 Err(e) => {
-                    let aside =
-                        path.with_file_name(format!("journal.corrupt-{}.json", Timestamp::now().0));
+                    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+                    let aside = path.with_file_name(format!(
+                        "journal.corrupt-{}-{}-{seq}.json",
+                        Timestamp::now().0,
+                        std::process::id()
+                    ));
                     std::fs::rename(&path, &aside)?;
                     crate::log::line(format!(
                         "journal was unreadable ({e}); moved to {}",
@@ -101,7 +125,8 @@ fn save_atomically(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.subsec_nanos());
-    let tmp = path.with_file_name(format!("journal.{}.{nanos}.tmp", std::process::id()));
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_file_name(format!("journal.{}.{nanos}.{seq}.tmp", std::process::id()));
     let write = || -> std::io::Result<()> {
         let mut f = std::fs::OpenOptions::new()
             .write(true)

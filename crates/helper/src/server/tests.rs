@@ -774,6 +774,26 @@ fn adding_pack_folders_is_confirmed_removing_is_not() {
 }
 
 #[test]
+fn subscriber_count_is_bounded() {
+    let e = env(&[], Facts::default());
+    let mut conns = Vec::new();
+    for _ in 0..super::MAX_SUBSCRIBERS {
+        let mut c = raw(&e);
+        assert_eq!(
+            request(&mut c, Request::Subscribe),
+            Ok(Response::Subscribed)
+        );
+        conns.push(c);
+    }
+    let mut extra = raw(&e);
+    assert_eq!(
+        request(&mut extra, Request::Subscribe).unwrap_err().code,
+        ErrorCode::Busy
+    );
+    drop(conns);
+}
+
+#[test]
 fn the_fake_helper_has_no_backups() {
     let e = env(&[], Facts::default());
     let r = client(&e, ClientKind::App).backup();
@@ -962,15 +982,55 @@ mod restore {
     }
 
     #[test]
-    fn an_unsigned_backup_is_not_installed() {
-        let mut e = env(&[true], Facts::default());
-        let (id, ops, _, _) = setup(&mut e, SignerClass::Unsigned);
-        let results = client(&e, ClientKind::App).restore_backup(id).unwrap();
-        assert!(
-            matches!(&results[0].result, RollbackResult::Failed { message } if message.contains("not signed")),
-            "{results:?}"
+    fn an_unsigned_or_non_microsoft_backup_is_not_installed_and_staging_cleaned() {
+        for signer in [SignerClass::Unsigned, SignerClass::Authenticode] {
+            let mut e = env(&[true], Facts::default());
+            let (id, ops, _, _) = setup(&mut e, signer);
+            let results = client(&e, ClientKind::App).restore_backup(id).unwrap();
+            assert!(
+                matches!(&results[0].result, RollbackResult::Failed { message } if message.contains("not signed")),
+                "{signer:?}: {results:?}"
+            );
+            assert!(ops.calls.lock().unwrap().is_empty());
+            // Staged restore folder must be removed on failure too.
+            let leftover = std::fs::read_dir(e.dir.join("staging"))
+                .map(Iterator::count)
+                .unwrap_or(0);
+            assert_eq!(leftover, 0, "staging leaked after failed restore");
+        }
+    }
+
+    #[test]
+    fn restore_runs_preflight_and_cleans_staging() {
+        // Low battery blocks restore before any confirmation window.
+        let mut e = env(
+            &[true],
+            Facts {
+                power: Some(crate::preflight::Power {
+                    on_ac: false,
+                    battery_percent: Some(5),
+                }),
+                ..Facts::default()
+            },
         );
+        let (id, ops, _, _) = setup(&mut e, SignerClass::Whql);
+        let r = client(&e, ClientKind::App).restore_backup(id);
+        assert!(
+            matches!(r, Err(ClientError::Helper(ref x)) if x.code == ErrorCode::Preflight),
+            "{r:?}"
+        );
+        assert!(e.script.shown().is_empty());
         assert!(ops.calls.lock().unwrap().is_empty());
+
+        // Successful restore also removes its staged folder afterwards.
+        let mut e = env(&[true], Facts::default());
+        let (id, _, _, _) = setup(&mut e, SignerClass::Whql);
+        let results = client(&e, ClientKind::App).restore_backup(id).unwrap();
+        assert!(matches!(results[0].result, RollbackResult::RolledBack(_)));
+        let leftover = std::fs::read_dir(e.dir.join("staging"))
+            .map(Iterator::count)
+            .unwrap_or(0);
+        assert_eq!(leftover, 0, "staging leaked after successful restore");
     }
 
     #[test]

@@ -113,13 +113,33 @@ pub const MIN_BATTERY_PERCENT: u8 = 20;
 #[must_use]
 pub fn evaluate(facts: &Facts, items: &[OfferedUpdate]) -> Vec<Finding> {
     let has = |t: Tier| items.iter().any(|o| o.tier == t);
-    let firmware = has(Tier::Firmware);
-    let storage = has(Tier::BootCriticalStorage);
-    let network = has(Tier::Network);
     let wu = items
         .iter()
         .any(|o| o.candidate.source.kind() == SourceKind::WindowsUpdate);
-    let download: u64 = items.iter().map(|o| o.candidate.size_bytes).sum();
+    let download: u64 = items
+        .iter()
+        .fold(0u64, |acc, o| acc.saturating_add(o.candidate.size_bytes));
+    evaluate_summary(
+        facts,
+        has(Tier::Firmware),
+        has(Tier::BootCriticalStorage),
+        has(Tier::Network),
+        wu,
+        download,
+    )
+}
+
+/// Evaluates `facts` given summary flags for an operation (batch install or
+/// backup restore).
+#[must_use]
+pub fn evaluate_summary(
+    facts: &Facts,
+    firmware: bool,
+    storage: bool,
+    network: bool,
+    wu: bool,
+    download: u64,
+) -> Vec<Finding> {
     let mut out = Vec::new();
 
     if facts.pending_reboot == Some(true) {

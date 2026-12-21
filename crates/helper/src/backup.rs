@@ -51,6 +51,8 @@ type Copied = (String, String, u64);
 pub const MIN_BACKUP_INTERVAL_SECS: u64 = 60;
 /// Most files copied from one package.
 const MAX_FILES_PER_PACKAGE: usize = 20_000;
+/// Most bytes copied from one package (4 GiB).
+const MAX_BYTES_PER_PACKAGE: u64 = 4 * 1024 * 1024 * 1024;
 /// Deepest folder level copied.
 const MAX_DEPTH: usize = 12;
 
@@ -140,6 +142,19 @@ pub fn needs_restore(b: &BackedUpDriver, device: &Device) -> Option<Option<Insta
     }
 }
 
+fn is_reparse_point(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0
+    }
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
+}
+
 /// Copies `from` (a folder) into `to`, regular files and folders only (no
 /// links or reparse points). Returns the bytes copied.
 ///
@@ -147,33 +162,59 @@ pub fn needs_restore(b: &BackedUpDriver, device: &Device) -> Option<Option<Insta
 /// Reading or writing failed, or the package is unreasonably large.
 pub fn copy_tree(from: &Path, to: &Path) -> Result<u64, String> {
     let mut files = 0usize;
-    copy_level(from, to, 0, &mut files)
+    let mut bytes = 0u64;
+    copy_level(from, to, 0, &mut files, &mut bytes)?;
+    Ok(bytes)
 }
 
-fn copy_level(from: &Path, to: &Path, depth: usize, files: &mut usize) -> Result<u64, String> {
+fn copy_level(
+    from: &Path,
+    to: &Path,
+    depth: usize,
+    files: &mut usize,
+    bytes: &mut u64,
+) -> Result<(), String> {
+    use std::io::Read as _;
     if depth > MAX_DEPTH {
         return Err(format!("{} is nested too deeply", from.display()));
     }
-    fs::create_dir_all(to).map_err(|e| format!("{}: {e}", to.display()))?;
-    let mut bytes = 0;
+    let from_meta = fs::symlink_metadata(from).map_err(|e| format!("{}: {e}", from.display()))?;
+    if !from_meta.is_dir() || is_reparse_point(&from_meta) {
+        return Err(format!("{} is not a regular folder", from.display()));
+    }
+    fs::create_dir(to).map_err(|e| format!("{}: {e}", to.display()))?;
     for entry in fs::read_dir(from).map_err(|e| format!("{}: {e}", from.display()))? {
         let entry = entry.map_err(|e| format!("{}: {e}", from.display()))?;
-        let meta = fs::symlink_metadata(entry.path())
-            .map_err(|e| format!("{}: {e}", entry.path().display()))?;
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        if is_reparse_point(&meta) {
+            continue;
+        }
         let target = to.join(entry.file_name());
         if meta.is_dir() {
-            bytes += copy_level(&entry.path(), &target, depth + 1, files)?;
+            copy_level(&path, &target, depth + 1, files, bytes)?;
         } else if meta.is_file() {
             *files += 1;
             if *files > MAX_FILES_PER_PACKAGE {
                 return Err(format!("{} has too many files", from.display()));
             }
-            bytes += fs::copy(entry.path(), &target)
-                .map_err(|e| format!("{}: {e}", entry.path().display()))?;
+            let remaining = MAX_BYTES_PER_PACKAGE.saturating_sub(*bytes);
+            let src = fs::File::open(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+            let mut dst = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&target)
+                .map_err(|e| format!("{}: {e}", target.display()))?;
+            let copied = std::io::copy(&mut src.take(remaining.saturating_add(1)), &mut dst)
+                .map_err(|e| format!("{}: {e}", path.display()))?;
+            *bytes = bytes.saturating_add(copied);
+            if *bytes > MAX_BYTES_PER_PACKAGE {
+                return Err(format!("{} exceeds the size limit", from.display()));
+            }
         }
         // Links and anything else are left out.
     }
-    Ok(bytes)
+    Ok(())
 }
 
 impl Backups {
@@ -189,7 +230,7 @@ impl Backups {
     /// the manifest's `skipped` instead.
     pub async fn make(&self, devices: &[Device], now: Timestamp) -> Result<BackupInfo, Failure> {
         if let Some(last) = files::list_backups(&self.data_dir).first()
-            && now.0 < last.at.0 + MIN_BACKUP_INTERVAL_SECS
+            && now.0 < last.at.0.saturating_add(MIN_BACKUP_INTERVAL_SECS)
         {
             return Err(Failure::new(
                 FailureKind::ServiceUnavailable,
@@ -205,13 +246,19 @@ impl Backups {
         }
         let id = BackupId::at(now);
         let root = self.root();
+        if let Ok(m) = fs::symlink_metadata(&root)
+            && (!m.is_dir() || is_reparse_point(&m))
+        {
+            return Err(other("The backups folder is not a regular directory."));
+        }
+        fs::create_dir_all(&root).map_err(|e| other(format!("{}: {e}", root.display())))?;
         let done = root.join(id.as_str());
         if done.exists() {
             return Err(other(format!("A backup named {id} already exists.")));
         }
         let partial = root.join(format!("{id}.partial"));
         let _ = fs::remove_dir_all(&partial);
-        fs::create_dir_all(&partial).map_err(|e| other(format!("{}: {e}", partial.display())))?;
+        fs::create_dir(&partial).map_err(|e| other(format!("{}: {e}", partial.display())))?;
 
         // One copy per package, however many devices use it.
         let mut copied: Vec<(String, Result<Copied, String>)> = Vec::new();
@@ -327,10 +374,18 @@ impl Backups {
     /// # Errors
     /// Copying failed.
     pub fn stage(&self, id: &BackupId, b: &BackedUpDriver) -> Result<PathBuf, Failure> {
+        fs::create_dir_all(&self.staging).map_err(|e| {
+            Failure::new(
+                FailureKind::Other,
+                format!("The staging folder could not be prepared: {e}"),
+                false,
+            )
+        })?;
         let from = self.root().join(id.as_str()).join(&b.folder);
         let to = self.staging.join(format!("restore-{id}-{}", b.folder));
         let _ = fs::remove_dir_all(&to);
         copy_tree(&from, &to).map_err(|e| {
+            let _ = fs::remove_dir_all(&to);
             Failure::new(
                 FailureKind::Other,
                 format!("The backed-up driver can't be copied: {e}"),

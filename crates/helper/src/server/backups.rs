@@ -8,6 +8,7 @@ use detent_core::{
     device::{Device, InstalledDriver, SignerClass},
     ids::CandidateId,
     journal::{BatchItem, BatchRecord, ItemOutcome, RestorePointStatus, RollbackMethod, Timestamp},
+    policy::Tier,
     source::{Failure, FailureKind, RollbackOutcome},
 };
 use detent_ipc::{
@@ -21,6 +22,7 @@ use super::{Helper, Phase, busy, err};
 use crate::{
     backup::{Backups, needs_restore},
     confirm::{Action, Confirmation, Line},
+    preflight,
 };
 
 /// One device to restore.
@@ -65,6 +67,7 @@ impl Helper {
         }
         self.claim(Phase::Confirming)?;
         let r = (|| {
+            let _guard = self.svc.batch_lock.try_acquire().ok_or_else(busy)?;
             let current = self.svc.pack_folders.folders();
             let added: Vec<&PathBuf> = clean
                 .iter()
@@ -124,6 +127,7 @@ impl Helper {
         let backups = self.backups()?;
         self.claim(Phase::Working)?;
         let r = (|| {
+            let _guard = self.svc.batch_lock.try_acquire().ok_or_else(busy)?;
             let devices = block_on(self.svc.inventory.devices())
                 .map_err(|f| err(ErrorCode::Internal, f.message))?;
             let info = block_on(backups.make(&devices, Timestamp::now())).map_err(|f| {
@@ -192,6 +196,33 @@ impl Helper {
                 ),
             ));
         }
+        // Restore in safe order: normal -> network -> boot-critical storage ->
+        // display -> firmware, matching `batch::plan`.
+        steps.sort_by_key(|s| {
+            let tier = s.device.tier();
+            (
+                tier == Tier::Firmware,
+                s.device.category() == Category::Display,
+                tier,
+            )
+        });
+        let has_tier = |t: Tier| steps.iter().any(|s| s.device.tier() == t);
+        let findings = preflight::evaluate_summary(
+            &self.svc.facts.gather(),
+            has_tier(Tier::Firmware),
+            has_tier(Tier::BootCriticalStorage),
+            has_tier(Tier::Network),
+            false,
+            0,
+        );
+        if let Some(why) = preflight::blocking(&findings) {
+            return Err(err(ErrorCode::Preflight, why));
+        }
+        let warnings: Vec<String> = findings
+            .iter()
+            .filter(|f| f.severity == preflight::Severity::Warn)
+            .map(|f| f.message.clone())
+            .collect();
         self.confirm(&Confirmation {
             action: Action::RestoreBackup,
             lines: steps
@@ -201,32 +232,74 @@ impl Helper {
                     from: version_text(s.current.as_ref()),
                     to: version_text(Some(&s.entry.driver)),
                     source: None,
-                    firmware: false,
+                    firmware: s.device.tier() == Tier::Firmware,
                     extension: s.entry.extension,
                     display: s.device.category() == Category::Display,
                 })
                 .collect(),
-            warnings: Vec::new(),
+            warnings,
             requested_by: client,
             restore_point: true,
         })?;
         self.lock().phase = Phase::Working;
         let candidate = CandidateId::new(format!("backup:{id}"))
             .map_err(|e| err(ErrorCode::Internal, format!("{e}")))?;
-        let started_at = Timestamp::now();
+        let journal_entry = self
+            .svc
+            .journal
+            .update(|j| {
+                j.record_batch(BatchRecord {
+                    started_at: Timestamp::now(),
+                    finished_at: None,
+                    restore_point: RestorePointStatus::NotRequested,
+                    items: Vec::new(),
+                    reboot_pending: false,
+                })
+            })
+            .map_err(|e| err(ErrorCode::Internal, format!("{e}; nothing was restored.")))?;
         let restore_point = block_on(
             self.svc
                 .installer
                 .create_restore_point(&self.svc.runner.restore_point_description),
         )
         .unwrap_or_else(|f| RestorePointStatus::Failed { reason: f.message });
-        let mut items = Vec::new();
+        let rp_created = matches!(restore_point, RestorePointStatus::Created { .. });
+        if let Err(e) = self.svc.journal.update(|j| {
+            if let Some(b) = j.batch_mut(journal_entry) {
+                b.restore_point = restore_point;
+            }
+        }) {
+            crate::log::line(format!("journal: could not record restore point: {e}"));
+        }
         let mut results = Vec::new();
         for step in steps {
-            let r = block_on(restore_one(backups, id, &step));
+            let needs_rp = matches!(
+                step.device.tier(),
+                Tier::BootCriticalStorage | Tier::Firmware
+            );
+            let r = if needs_rp && !rp_created {
+                Err(Failure::new(
+                    FailureKind::Policy,
+                    "A restore point is required to restore storage or firmware drivers and could not be created.",
+                    false,
+                ))
+            } else {
+                block_on(restore_one(backups, id, &step))
+            };
             let after = match &r {
                 Ok(o) => o.bound_after.clone(),
-                Err(_) => None,
+                Err(_) => block_on(self.svc.devices.read(&step.entry.device))
+                    .ok()
+                    .flatten()
+                    .and_then(|d| {
+                        if step.entry.extension {
+                            d.extensions.into_iter().find(|e| {
+                                e.provider.eq_ignore_ascii_case(&step.entry.driver.provider)
+                            })
+                        } else {
+                            d.installed
+                        }
+                    }),
             };
             crate::log::line(format!(
                 "restore {id} {}: {}",
@@ -234,7 +307,8 @@ impl Helper {
                 r.as_ref()
                     .map_or_else(|f| f.message.clone(), |_| "ok".to_owned())
             ));
-            items.push(BatchItem {
+            let reboot = matches!(&r, Ok(o) if o.reboot_required);
+            let item = BatchItem {
                 device: step.entry.device.clone(),
                 device_name: step.entry.device_name.clone(),
                 candidate: candidate.clone(),
@@ -248,7 +322,15 @@ impl Helper {
                         message: f.message.clone(),
                     },
                 },
-            });
+            };
+            if let Err(e) = self.svc.journal.update(|j| {
+                if let Some(b) = j.batch_mut(journal_entry) {
+                    b.items.push(item);
+                    b.reboot_pending |= reboot;
+                }
+            }) {
+                crate::log::line(format!("journal: could not record a restore item: {e}"));
+            }
             results.push(DeviceRollback {
                 device_instance_id: step.entry.device.clone(),
                 result: match r {
@@ -265,25 +347,25 @@ impl Helper {
                 },
             });
         }
-        let reboot_pending = items.iter().any(|i| {
-            matches!(
-                i.outcome,
-                ItemOutcome::Installed {
-                    reboot_required: true
-                }
-            )
-        });
-        let record = BatchRecord {
-            started_at,
-            finished_at: Some(Timestamp::now()),
-            restore_point,
-            items,
-            reboot_pending,
-        };
-        if let Err(e) = self.svc.journal.update(|j| j.record_batch(record)) {
-            crate::log::line(format!("journal: could not record a restore: {e}"));
+        if let Err(e) = self.svc.journal.update(|j| {
+            if let Some(b) = j.batch_mut(journal_entry) {
+                b.finished_at = Some(Timestamp::now());
+            }
+        }) {
+            crate::log::line(format!("journal: could not finish restore record: {e}"));
         }
         Ok(Response::RestoreBackup { results })
+    }
+}
+
+/// Removes a staged restore folder on drop so staging never accumulates old packages.
+struct StagedCleanup(Option<PathBuf>);
+
+impl Drop for StagedCleanup {
+    fn drop(&mut self) {
+        if let Some(dir) = self.0.take() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 }
 
@@ -294,6 +376,7 @@ async fn restore_one(
     step: &RestoreStep,
 ) -> Result<RollbackOutcome, Failure> {
     let inf = backups.stage(id, &step.entry)?;
+    let _cleanup = StagedCleanup(inf.parent().map(PathBuf::from));
     let verification = |m: String| Failure::new(FailureKind::Verification, m, false);
     let members = backups
         .ops
@@ -310,7 +393,10 @@ async fn restore_one(
         .ops
         .verify_signature(members.catalog, members.members)
         .await?;
-    if matches!(signer, SignerClass::Unsigned | SignerClass::Unknown) {
+    if !matches!(
+        signer,
+        SignerClass::Inbox | SignerClass::Whql | SignerClass::Attestation
+    ) {
         return Err(verification(
             "The backed-up package is not signed by Microsoft.".to_owned(),
         ));

@@ -154,6 +154,7 @@ impl Services {
                     devices: devices.clone(),
                     blocklist: blocklist.clone(),
                     policy,
+                    staging: Some(cfg.staging.clone()),
                 },
             }),
             devices,

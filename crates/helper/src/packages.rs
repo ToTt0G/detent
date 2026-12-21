@@ -131,6 +131,9 @@ pub struct PackageInstaller {
     pub blocklist: Blocklist,
     /// Policy options.
     pub policy: PolicyOptions,
+    /// Admin-only staging root; when set, every verified INF, catalog and
+    /// member file must lie strictly inside it (THREAT_MODEL T2).
+    pub staging: Option<PathBuf>,
 }
 
 impl std::fmt::Debug for PackageInstaller {
@@ -154,6 +157,31 @@ fn same_path(a: &Path, b: &Path) -> bool {
         .eq_ignore_ascii_case(&b.to_string_lossy())
 }
 
+/// Whether `path` lies strictly inside `staging` (case-insensitive, no `..`,
+/// canonicalized when on disk so links cannot escape).
+fn in_staging(path: &Path, staging: &Path) -> bool {
+    let norm = |p: &Path| -> Option<Vec<String>> {
+        let p = p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+        let s = p.to_string_lossy().replace('/', "\\");
+        let s = s.strip_prefix(r"\\?\").unwrap_or(&s);
+        let mut parts = Vec::new();
+        for seg in s.split('\\') {
+            if seg.is_empty() || seg == "." {
+                continue;
+            }
+            if seg == ".." {
+                return None;
+            }
+            parts.push(seg.to_ascii_lowercase());
+        }
+        Some(parts)
+    };
+    let (Some(p), Some(s)) = (norm(path), norm(staging)) else {
+        return false;
+    };
+    p.len() > s.len() && p[..s.len()] == s[..]
+}
+
 /// Steps 2, 3 and 5 of the module docs, given what the package and its
 /// certificate say: the candidate as the package really is, and how to
 /// install it.
@@ -170,12 +198,14 @@ pub fn checked_candidate(
     blocklist: &Blocklist,
     options: PolicyOptions,
 ) -> Result<(Candidate, PackageKind), Failure> {
-    let fits = device
+    // Recompute the match rank from the INF's actual hardware ids instead of
+    // trusting the candidate's match_rank (which came from an untrusted index).
+    let real_match_rank = pkg
         .hardware_ids
         .iter()
-        .chain(&device.compatible_ids)
-        .any(|id| pkg.hardware_ids.contains(id));
-    if !fits {
+        .filter_map(|id| device.match_rank_of(id))
+        .min();
+    if real_match_rank.is_none() {
         return Err(verification(
             "The driver package is not for this device: its INF lists none of the device's ids.",
         ));
@@ -194,9 +224,10 @@ pub fn checked_candidate(
     let real = Candidate {
         version: pkg.version,
         date: pkg.date,
-        provider: pkg.provider.clone().or_else(|| c.provider.clone()),
+        provider: pkg.provider.clone(),
         signer,
-        class_guid: pkg.class_guid.clone().or_else(|| c.class_guid.clone()),
+        match_rank: real_match_rank,
+        class_guid: pkg.class_guid.clone(),
         ..c.clone()
     };
     policy::evaluate(device, &real, blocklist, options).map_err(|r| {
@@ -247,6 +278,13 @@ impl PackageInstaller {
                 )
             })?;
         let pkg = check.verify_staged(c, staged).await?;
+        if let Some(root) = &self.staging
+            && (!in_staging(&pkg.inf, root) || !in_staging(&pkg.catalog, root))
+        {
+            return Err(verification(
+                "The driver package is outside Detent's admin staging folder.",
+            ));
+        }
         let device = self.devices.read(&c.device).await?.ok_or_else(|| {
             Failure::new(
                 FailureKind::Policy,
@@ -261,6 +299,14 @@ impl PackageInstaller {
         if !same_path(&members.catalog, &pkg.catalog) {
             return Err(verification(
                 "The driver package names two different catalog files.",
+            ));
+        }
+        if let Some(root) = &self.staging
+            && (!in_staging(&members.catalog, root)
+                || members.members.iter().any(|m| !in_staging(m, root)))
+        {
+            return Err(verification(
+                "A driver package file lies outside Detent's admin staging folder.",
             ));
         }
         if !members.missing.is_empty() {
