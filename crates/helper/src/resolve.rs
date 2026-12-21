@@ -121,6 +121,21 @@ pub fn matches(item: &InstallItem, c: &Candidate) -> bool {
             InstallItem::InstallPackDriver { manifest_id },
             CandidateSource::Pack { manifest_id: m, .. },
         ) => m == manifest_id,
+        (
+            InstallItem::InstallCatalogDriver { update_id },
+            CandidateSource::Catalog { update_id: u, .. },
+        ) => u == update_id,
+        (
+            InstallItem::InstallNvidiaDriver {
+                download_id,
+                studio,
+            },
+            CandidateSource::Nvidia {
+                download_id: d,
+                studio: s,
+                ..
+            },
+        ) => d == download_id && s == studio,
         _ => false,
     }
 }
@@ -129,6 +144,8 @@ fn kind_of(item: &InstallItem) -> SourceKind {
     match item {
         InstallItem::InstallWindowsUpdate { .. } => SourceKind::WindowsUpdate,
         InstallItem::InstallPackDriver { .. } => SourceKind::Pack,
+        InstallItem::InstallCatalogDriver { .. } => SourceKind::Catalog,
+        InstallItem::InstallNvidiaDriver { .. } => SourceKind::Nvidia,
     }
 }
 
@@ -138,6 +155,16 @@ fn describe(item: &InstallItem) -> String {
         InstallItem::InstallPackDriver { manifest_id } => {
             format!("driver pack entry {manifest_id}")
         }
+        InstallItem::InstallCatalogDriver { update_id } => {
+            format!("Microsoft Update Catalog driver {update_id}")
+        }
+        InstallItem::InstallNvidiaDriver {
+            download_id,
+            studio,
+        } => format!(
+            "NVIDIA {} driver {download_id}",
+            if *studio { "Studio" } else { "Game Ready" }
+        ),
     }
 }
 

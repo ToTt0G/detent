@@ -206,11 +206,23 @@ pub fn install_item(candidate: &Candidate) -> InstallItem {
         CandidateSource::Pack { manifest_id, .. } => InstallItem::InstallPackDriver {
             manifest_id: manifest_id.clone(),
         },
+        CandidateSource::Catalog { update_id, .. } => InstallItem::InstallCatalogDriver {
+            update_id: update_id.clone(),
+        },
+        CandidateSource::Nvidia {
+            download_id,
+            studio,
+            ..
+        } => InstallItem::InstallNvidiaDriver {
+            download_id: *download_id,
+            studio: *studio,
+        },
     }
 }
 
-/// The install request for a candidate id (`wu:<update>:<rev>` or
-/// `pack:<manifest>`), for items known only by id after re-attaching.
+/// The install request for a candidate id (`wu:<update>:<rev>`,
+/// `pack:<manifest>`, `catalog:<update>`, `nvidia:<download>` or
+/// `nvidia-studio:<download>`), for items known only by id after re-attaching.
 #[must_use]
 pub fn install_item_for_id(id: &CandidateId) -> Option<InstallItem> {
     let s = id.as_str();
@@ -219,6 +231,19 @@ pub fn install_item_for_id(id: &CandidateId) -> Option<InstallItem> {
         return Some(InstallItem::InstallWindowsUpdate {
             update_id: UpdateId::new(update).ok()?,
         });
+    }
+    if let Some(update) = s.strip_prefix("catalog:") {
+        return Some(InstallItem::InstallCatalogDriver {
+            update_id: UpdateId::new(update).ok()?,
+        });
+    }
+    for (prefix, studio) in [("nvidia-studio:", true), ("nvidia:", false)] {
+        if let Some(n) = s.strip_prefix(prefix) {
+            return Some(InstallItem::InstallNvidiaDriver {
+                download_id: n.parse().ok()?,
+                studio,
+            });
+        }
     }
     let manifest = s.strip_prefix("pack:")?;
     Some(InstallItem::InstallPackDriver {
@@ -897,12 +922,36 @@ mod tests {
         let id = CandidateId::windows_update(&u, 201);
         assert_eq!(
             install_item_for_id(&id),
-            Some(InstallItem::InstallWindowsUpdate { update_id: u })
+            Some(InstallItem::InstallWindowsUpdate { update_id: u.clone() })
         );
         let m = ManifestId::new("dp-wlan-1").unwrap();
         assert_eq!(
             install_item_for_id(&CandidateId::pack(&m)),
             Some(InstallItem::InstallPackDriver { manifest_id: m })
+        );
+        assert_eq!(
+            install_item_for_id(&CandidateId::catalog(&u)),
+            Some(InstallItem::InstallCatalogDriver {
+                update_id: u.clone()
+            })
+        );
+        assert_eq!(
+            install_item_for_id(&CandidateId::nvidia(280_034, true)),
+            Some(InstallItem::InstallNvidiaDriver {
+                download_id: 280_034,
+                studio: true
+            })
+        );
+        assert_eq!(
+            install_item_for_id(&CandidateId::nvidia(280_034, false)),
+            Some(InstallItem::InstallNvidiaDriver {
+                download_id: 280_034,
+                studio: false
+            })
+        );
+        assert_eq!(
+            install_item_for_id(&CandidateId::new("nvidia:x").unwrap()),
+            None
         );
     }
 

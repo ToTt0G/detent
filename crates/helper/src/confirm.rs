@@ -72,6 +72,8 @@ impl Line {
         let source = match self.source {
             Some(SourceKind::WindowsUpdate) => " (Windows Update)",
             Some(SourceKind::Pack) => " (driver pack)",
+            Some(SourceKind::Catalog) => " (Microsoft Update Catalog)",
+            Some(SourceKind::Nvidia) => " (NVIDIA)",
             None => "",
         };
         let fw = if self.firmware {

@@ -5,7 +5,9 @@
 //!
 //! **The request list is short on purpose** (PLAN §3, THREAT_MODEL): install
 //! Windows Update items *by id* (the helper queries WUA again itself), install
-//! pack drivers *by manifest id* (from a manifest the helper verified), roll
+//! pack drivers *by manifest id* (from a manifest the helper verified),
+//! Microsoft Update Catalog drivers *by update id* and NVIDIA drivers *by
+//! download id* (the helper repeats the lookup and downloads itself), roll
 //! back a device, create a restore point, plus status/subscribe/cancel. No
 //! paths, hashes or commands ever come from the caller, and every id is
 //! validated on deserialization (see `detent_core::ids`).
@@ -31,7 +33,7 @@ use futures::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 /// Protocol version. Bump on any incompatible change to the messages below.
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 
 /// Largest accepted frame payload (1 MiB). A 300-driver status fits easily.
 pub const MAX_FRAME_LEN: usize = 1 << 20;
@@ -79,6 +81,13 @@ pub enum InstallItem {
     InstallWindowsUpdate { update_id: UpdateId },
     /// Install a driver-pack entry from a manifest the helper verified.
     InstallPackDriver { manifest_id: ManifestId },
+    /// Install a Microsoft Update Catalog driver by its update id; the helper
+    /// searches the catalog again for the devices it sees and takes the
+    /// download link only from the catalog's own answer.
+    InstallCatalogDriver { update_id: UpdateId },
+    /// Install an NVIDIA driver by NVIDIA's download id; the helper repeats
+    /// NVIDIA's lookup for the GPUs it sees and requires the same id.
+    InstallNvidiaDriver { download_id: u32, studio: bool },
 }
 
 /// Correlates a response with its request.
@@ -368,6 +377,13 @@ mod tests {
                     InstallItem::InstallPackDriver {
                         manifest_id: ManifestId::new("dp-biometric-goodix-3f2a").unwrap(),
                     },
+                    InstallItem::InstallCatalogDriver {
+                        update_id: UpdateId::new("764a9445-cb87-4b73-9d7d-c23b4654d2e9").unwrap(),
+                    },
+                    InstallItem::InstallNvidiaDriver {
+                        download_id: 280_034,
+                        studio: false,
+                    },
                 ],
                 restore_point: true,
             },
@@ -380,7 +396,7 @@ mod tests {
         let json = serde_json::to_string(&install()).unwrap();
         assert_eq!(
             json,
-            r#"{"type":"request","id":7,"body":{"request":"install","items":[{"kind":"install_windows_update","update_id":"0b4a5f2e-1c3d-4e5f-8a9b-0c1d2e3f4a5b"},{"kind":"install_pack_driver","manifest_id":"dp-biometric-goodix-3f2a"}],"restore_point":true}}"#
+            r#"{"type":"request","id":7,"body":{"request":"install","items":[{"kind":"install_windows_update","update_id":"0b4a5f2e-1c3d-4e5f-8a9b-0c1d2e3f4a5b"},{"kind":"install_pack_driver","manifest_id":"dp-biometric-goodix-3f2a"},{"kind":"install_catalog_driver","update_id":"764a9445-cb87-4b73-9d7d-c23b4654d2e9"},{"kind":"install_nvidia_driver","download_id":280034,"studio":false}],"restore_point":true}}"#
         );
     }
 

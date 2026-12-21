@@ -212,9 +212,11 @@ impl Installer for SystemInstaller {
                 *revision,
                 candidate.device.clone(),
             ),
-            CandidateSource::Pack { .. } => futures::future::ready(Err(Failure::new(
+            CandidateSource::Pack { .. }
+            | CandidateSource::Catalog { .. }
+            | CandidateSource::Nvidia { .. } => futures::future::ready(Err(Failure::new(
                 FailureKind::Other,
-                "Installing drivers from driver packs is not available yet.",
+                "Installing drivers from this source is not available yet.",
                 false,
             )))
             .boxed(),
