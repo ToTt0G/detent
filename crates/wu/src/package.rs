@@ -357,11 +357,13 @@ pub(crate) fn install_on_device(
     inf: &Path,
     device: &DeviceInstanceId,
 ) -> Result<(bool, String), Failure> {
-    let published = stage(inf)?;
+    // The device first: a device that is gone must not leave a package in
+    // the driver store.
     let set = DevInfoSet::empty()?;
     let mut data = set
         .open(device)?
         .ok_or_else(|| Failure::new(FailureKind::Policy, "the device is not present", false))?;
+    let published = stage(inf)?;
     let f = failure("choosing the new driver for the device");
     let mut params = SP_DEVINSTALL_PARAMS_W {
         cbSize: u32::try_from(size_of::<SP_DEVINSTALL_PARAMS_W>()).unwrap_or(0),
