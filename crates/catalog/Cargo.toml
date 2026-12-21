@@ -19,6 +19,8 @@ futures.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+# Logs what a scan skipped without telling the person (a flaky catalog page).
+tracing.workspace = true
 # HTML parsing of the catalog's pages (html5ever underneath): no regexes on HTML.
 scraper = { version = "0.29", default-features = false }
 # Same HTTP stack as detent-update: rustls with ring, the OS certificate
