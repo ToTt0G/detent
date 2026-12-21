@@ -45,18 +45,41 @@ pub struct Extracted {
     pub bytes: u64,
 }
 
+/// Most bytes decoded from a pack to reach one driver folder (the folder
+/// plus whatever shares its solid blocks before it).
+pub const MAX_DECODED_BYTES: u64 = 2 * MAX_EXTRACT_BYTES;
+
 /// Normalizes a 7z entry name or SDIO INF path for comparison: `/` and `\`
 /// alike, ASCII case-insensitive.
 fn norm(s: &str) -> String {
     s.replace('/', "\\").to_ascii_lowercase()
 }
 
+/// Whether `stem` (a name up to its first `.`) is a DOS device name Win32
+/// opens instead of a file: `CON`, `PRN`, `AUX`, `NUL`, `COM0`–`COM9`,
+/// `LPT0`–`LPT9` (also with superscript ¹²³), `CONIN$`, `CONOUT$`. Trailing
+/// spaces are ignored, as Win32 does (`"nul .txt"` is `NUL`).
+#[must_use]
+pub fn is_dos_device(stem: &str) -> bool {
+    let s = stem.trim_end_matches([' ', '.']).to_lowercase();
+    if matches!(
+        s.as_str(),
+        "con" | "prn" | "aux" | "nul" | "conin$" | "conout$"
+    ) {
+        return true;
+    }
+    let Some(rest) = s.strip_prefix("com").or_else(|| s.strip_prefix("lpt")) else {
+        return false;
+    };
+    let mut chars = rest.chars();
+    matches!(
+        (chars.next(), chars.next()),
+        (Some('0'..='9' | '\u{00B9}' | '\u{00B2}' | '\u{00B3}'), None)
+    )
+}
+
 /// Whether `c` is a path component we are willing to create on Windows.
 fn safe_component(c: &str) -> bool {
-    const RESERVED: [&str; 22] = [
-        "con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8",
-        "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
-    ];
     if c.is_empty() || c == "." || c == ".." || c.len() > 255 {
         return false;
     }
@@ -68,8 +91,7 @@ fn safe_component(c: &str) -> bool {
     {
         return false;
     }
-    let stem = c.split('.').next().unwrap_or(c).to_ascii_lowercase();
-    !RESERVED.contains(&stem.as_str())
+    !is_dos_device(c.split('.').next().unwrap_or(c))
 }
 
 /// Turns a 7z entry name into a relative path, or `None` if unsafe.
@@ -166,6 +188,30 @@ fn extract_into(
         return Err(archive_err(pack, &"driver folder is implausibly large"));
     }
 
+    // Everything a block holds up to the last wanted file is decoded,
+    // wanted or not: cap that too, so a small pack can't declare a huge
+    // entry in front of a driver folder and keep the helper decoding.
+    let mut decoded: u64 = 0;
+    for &b in &blocks {
+        let last = wanted
+            .iter()
+            .copied()
+            .filter(|&i| archive.stream_map.file_block_index.get(i) == Some(&Some(b)))
+            .max();
+        let first = archive.stream_map.block_first_file_index.get(b).copied();
+        if let (Some(first), Some(last)) = (first, last) {
+            for e in archive.files.get(first..=last).unwrap_or_default() {
+                decoded = decoded.saturating_add(e.size());
+            }
+        }
+    }
+    if decoded > MAX_DECODED_BYTES {
+        return Err(archive_err(
+            pack,
+            &"the driver folder's archive blocks are implausibly large",
+        ));
+    }
+
     let mut out = Extracted {
         files: Vec::new(),
         bytes: 0,
@@ -206,6 +252,20 @@ fn extract_into(
                     failure = Some(PackError::Cancelled);
                     return Ok(false);
                 }
+                if !wanted.contains(&i) && entry.has_stream() && i < last {
+                    // Decoded only to reach the files after it: read it
+                    // here, so cancelling works in the middle of a large one.
+                    let mut buf = [0u8; 64 * 1024];
+                    loop {
+                        if cancel.load(Ordering::Relaxed) {
+                            failure = Some(PackError::Cancelled);
+                            return Ok(false);
+                        }
+                        if reader.read(&mut buf)? == 0 {
+                            break;
+                        }
+                    }
+                }
                 if wanted.contains(&i)
                     && entry.has_stream()
                     && let Err(e) = write_entry(
@@ -228,6 +288,18 @@ fn extract_into(
         if let Some(e) = failure {
             return Err(e);
         }
+    }
+    // Every wanted file must have been written (one with data but no
+    // block, or a block that ended early, is a broken pack).
+    if out.files.len() != wanted.len() {
+        return Err(archive_err(
+            pack,
+            &format!(
+                "only {} of the folder's {} files could be read",
+                out.files.len(),
+                wanted.len()
+            ),
+        ));
     }
     Ok(out)
 }

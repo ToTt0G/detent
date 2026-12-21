@@ -25,6 +25,9 @@ use crate::error::SourceError;
 pub const MAX_EXTRACT_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 /// Most files we write for one driver.
 pub const MAX_EXTRACT_FILES: usize = 20_000;
+/// Most bytes decoded from an installer's archive to reach the driver
+/// folder (the folder plus whatever shares its solid blocks).
+pub const MAX_DECODED_BYTES: u64 = 2 * MAX_EXTRACT_BYTES;
 /// Per-dictionary memory limit for the 7z decoder, in KiB.
 const DECODER_MEMORY_LIMIT_KB: usize = 1536 * 1024;
 /// How far into NVIDIA's EXE we look for the 7z archive (it starts after
@@ -33,10 +36,6 @@ const SFX_SEARCH_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Whether `c` is a path component we are willing to create on Windows.
 fn safe_component(c: &str) -> bool {
-    const RESERVED: [&str; 22] = [
-        "con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8",
-        "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
-    ];
     if c.is_empty() || c == "." || c == ".." || c.len() > 255 {
         return false;
     }
@@ -48,8 +47,7 @@ fn safe_component(c: &str) -> bool {
     {
         return false;
     }
-    let stem = c.split('.').next().unwrap_or(c).to_ascii_lowercase();
-    !RESERVED.contains(&stem.as_str())
+    !detent_sdio::extract::is_dos_device(c.split('.').next().unwrap_or(c))
 }
 
 /// `name` (with `/` or `\`) as a relative path of safe components, or `None`.
@@ -332,13 +330,48 @@ pub fn extract_sfx_folder(
     if wanted.len() > MAX_EXTRACT_FILES || total > MAX_EXTRACT_BYTES {
         return Err(bad(&"driver folder is implausibly large"));
     }
-    let block_of: Vec<Option<usize>> = archive.archive().stream_map.file_block_index.clone();
-    let names: Vec<String> = archive
-        .archive()
-        .files
-        .iter()
-        .map(|e| e.name().to_owned())
-        .collect();
+    // Everything in a block we decode is decompressed, wanted or not: cap
+    // it too, so a small archive can't declare a huge entry in front of the
+    // driver files and keep the helper decoding for hours.
+    let decoded = {
+        let a = archive.archive();
+        a.files
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| {
+                a.stream_map
+                    .file_block_index
+                    .get(*i)
+                    .copied()
+                    .flatten()
+                    .is_some_and(|b| blocks.contains(&b))
+            })
+            .fold(0u64, |n, (_, e)| n.saturating_add(e.size()))
+    };
+    if decoded > MAX_DECODED_BYTES {
+        return Err(bad(
+            &"the driver folder's archive blocks are implausibly large",
+        ));
+    }
+    // Whether an entry's block holds something we want, by entry name. The
+    // callback is not called once per archive entry in order (a skipped
+    // block's other entries, and empty entries, are visited differently),
+    // so a running counter would describe the wrong entry.
+    let needed_by_name: std::collections::HashMap<String, bool> = {
+        let a = archive.archive();
+        let mut m = std::collections::HashMap::new();
+        for (i, e) in a.files.iter().enumerate() {
+            let needed = a
+                .stream_map
+                .file_block_index
+                .get(i)
+                .copied()
+                .flatten()
+                .is_some_and(|b| blocks.contains(&b));
+            *m.entry(e.name().to_owned()).or_insert(false) |= needed;
+        }
+        m
+    };
     let count = wanted.len();
     into_fresh_dir(dest, |dest| {
         let mut w = Writer {
@@ -350,28 +383,33 @@ pub fn extract_sfx_folder(
             cancel,
         };
         let mut failure = None;
-        let mut index = 0usize;
         let mut left = count;
         let r = archive.for_each_entries_with_decision(|entry, reader| {
-            let i = index;
-            index += 1;
             if left == 0 {
+                return Ok(EntryDecision::Stop);
+            }
+            if cancel.load(Ordering::Relaxed) {
+                failure = Some(SourceError::Cancelled);
                 return Ok(EntryDecision::Stop);
             }
             if entry.is_directory() || !wanted.contains(entry.name()) {
                 // Blocks holding nothing we want are skipped, not decoded.
-                let needed = block_of
-                    .get(i)
-                    .copied()
-                    .flatten()
-                    .is_some_and(|b| blocks.contains(&b));
-                return Ok(if needed {
-                    EntryDecision::Continue
-                } else {
-                    EntryDecision::SkipBlock
-                });
+                if !needed_by_name.get(entry.name()).copied().unwrap_or(false) {
+                    return Ok(EntryDecision::SkipBlock);
+                }
+                // Decoded only to reach the files after it: read it here, so
+                // cancelling works in the middle of a large one.
+                let mut buf = [0u8; 64 * 1024];
+                loop {
+                    if cancel.load(Ordering::Relaxed) {
+                        failure = Some(SourceError::Cancelled);
+                        return Ok(EntryDecision::Stop);
+                    }
+                    if reader.read(&mut buf)? == 0 {
+                        return Ok(EntryDecision::Continue);
+                    }
+                }
             }
-            debug_assert_eq!(names.get(i).map(String::as_str), Some(entry.name()));
             match w.write(entry.name(), reader) {
                 Ok(()) => {
                     left -= 1;
@@ -418,10 +456,30 @@ pub(crate) mod tests {
     #[test]
     fn unsafe_names_rejected() {
         for bad in [
-            "../x", "a/../b", "/abs", "C:/x", "a:b", "con.txt", "a/nul", "x.", "a\u{1}b", "",
+            "../x",
+            "a/../b",
+            "/abs",
+            "C:/x",
+            "a:b",
+            "con.txt",
+            "a/nul",
+            "x.",
+            "a\u{1}b",
+            "",
             "a//b",
+            "COM0",
+            "lpt0.dat",
+            "com\u{00B9}",
+            "LPT\u{00B3}.x",
+            "conin$",
+            "CONOUT$.log",
+            "nul .txt",
+            "Aux.tar.gz",
         ] {
             assert!(safe_relative(bad).is_none(), "{bad:?}");
+        }
+        for good in ["com10", "console.inf", "nul_x.sys", "lpt", "comx"] {
+            assert!(safe_relative(good).is_some(), "{good:?}");
         }
         assert_eq!(
             safe_relative(r"Display.Driver\nv_dispi.inf").unwrap(),
