@@ -52,7 +52,7 @@ use windows::{
             SP_COPY_STYLE, SP_DEVINSTALL_PARAMS_W, SP_DRVINFO_DATA_V2_W, SPDIT_COMPATDRIVER,
             SPOST_PATH, SetupCopyOEMInfW, SetupDiBuildDriverInfoList,
             SetupDiGetDeviceInstallParamsW, SetupDiGetSelectedDriverW, SetupDiSelectBestCompatDrv,
-            SetupDiSetDeviceInstallParamsW,
+            SetupDiSetDeviceInstallParamsW, SetupGetInfDriverStoreLocationW,
         },
         Foundation::{HANDLE, HWND},
         Security::{
@@ -414,13 +414,7 @@ pub(crate) fn install_extension(inf: &Path) -> Result<bool, Failure> {
 /// Removes a published package (`oemNN.inf`) from the devices using it and
 /// from the driver store.
 pub(crate) fn uninstall_package(published: &str) -> Result<bool, Failure> {
-    let ok = published.len() > 7
-        && published.to_ascii_lowercase().starts_with("oem")
-        && published.to_ascii_lowercase().ends_with(".inf")
-        && published[3..published.len() - 4]
-            .bytes()
-            .all(|b| b.is_ascii_digit());
-    if !ok {
+    if !crate::inf::is_published_inf(published) {
         return Err(Failure::new(
             FailureKind::Policy,
             "only third-party (oemNN.inf) packages can be removed",
@@ -449,4 +443,36 @@ pub(crate) fn uninstall_package(published: &str) -> Result<bool, Failure> {
     }
     .map_err(failure("removing the driver package"))?;
     Ok(reboot.as_bool())
+}
+
+/// The driver store folder of a published package (`oemNN.inf`): the
+/// folder under `System32\DriverStore\FileRepository` that holds the
+/// package as it was installed, original INF name included.
+pub(crate) fn driver_store_inf(published: &str) -> Result<std::path::PathBuf, Failure> {
+    if !crate::inf::is_published_inf(published) {
+        return Err(Failure::new(
+            FailureKind::Policy,
+            "only third-party (oemNN.inf) packages are in the driver store this way",
+            false,
+        ));
+    }
+    let name = HSTRING::from(published);
+    let mut buf = vec![0u16; 1024];
+    let mut needed = 0u32;
+    // SAFETY: the name and buffer outlive the call; the wrapper passes the
+    // buffer's length.
+    unsafe {
+        SetupGetInfDriverStoreLocationW(
+            &name,
+            None,
+            PCWSTR::null(),
+            &mut buf,
+            Some(&raw mut needed),
+        )
+    }
+    .map_err(failure("finding the package in the driver store"))?;
+    let n = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    Ok(std::path::PathBuf::from(String::from_utf16_lossy(
+        &buf[..n],
+    )))
 }

@@ -31,6 +31,11 @@ pub enum Action {
     Add,
     /// Roll one device back.
     Rollback,
+    /// Let the helper install from these driver-pack folders (each line's
+    /// `device` is a folder path).
+    TrustFolders,
+    /// Put back drivers from a backup.
+    RestoreBackup,
 }
 
 /// One row of the list.
@@ -177,6 +182,14 @@ impl Confirmation {
             format!("{n} drivers")
         };
         match self.action {
+            Action::TrustFolders => {
+                if n == 1 {
+                    "Let Detent install drivers from this folder?".to_owned()
+                } else {
+                    format!("Let Detent install drivers from these {n} folders?")
+                }
+            }
+            Action::RestoreBackup => format!("Restore {drivers} from the backup?"),
             Action::Install => format!("Install {drivers}?"),
             Action::Add => format!("Add {drivers} to the running update?"),
             Action::Rollback => match &self.lines[..] {
@@ -202,6 +215,21 @@ impl Confirmation {
         }
         out.push('\n');
         match self.action {
+            Action::TrustFolders => {
+                out.push_str(
+                    "Detent will look for drivers in these driver-pack folders. Each driver \
+                     is still checked (Microsoft signature, the device it is for) and shown \
+                     to you before it installs. Only add folders you trust: anyone who can \
+                     change files there can change what Detent offers.\n",
+                );
+            }
+            Action::RestoreBackup => {
+                out.push_str(
+                    "Each device gets the driver it had when the backup was made. Each \
+                     driver's signature is checked again first. A restore point is created \
+                     first, and you can undo this in History.\n",
+                );
+            }
             Action::Rollback if self.lines.iter().all(|l| l.extension) => {
                 out.push_str(
                     "Windows removes the extension driver Detent installed; \
@@ -272,8 +300,9 @@ impl Confirmation {
     #[must_use]
     pub fn line_text(&self, l: &Line) -> String {
         match self.action {
-            Action::Rollback => l.rollback_text(),
+            Action::Rollback | Action::RestoreBackup => l.rollback_text(),
             Action::Install | Action::Add => l.text(),
+            Action::TrustFolders => l.device.to_string(),
         }
     }
 
@@ -284,6 +313,8 @@ impl Confirmation {
             Action::Install => "Install",
             Action::Add => "Add",
             Action::Rollback => "Roll back",
+            Action::TrustFolders => "Allow",
+            Action::RestoreBackup => "Restore",
         }
     }
 }
@@ -445,5 +476,54 @@ mod tests {
         };
         assert!(!c.body().contains("flicker"));
         assert!(!c.body().contains("licence"));
+    }
+
+    #[test]
+    fn trusting_folders_and_restoring_a_backup() {
+        let folder = |p: &str| Line {
+            device: UntrustedText::new(p),
+            from: None,
+            to: None,
+            source: Some(SourceKind::Pack),
+            firmware: false,
+            extension: false,
+            display: false,
+        };
+        let c = Confirmation {
+            action: Action::TrustFolders,
+            lines: vec![folder(r"C:\SDIO")],
+            warnings: Vec::new(),
+            requested_by: ClientKind::App,
+            restore_point: false,
+        };
+        assert_eq!(c.heading(), "Let Detent install drivers from this folder?");
+        assert!(c.body().starts_with("• C:\\SDIO\n"), "{}", c.body());
+        assert!(c.body().contains("Only add folders you trust"));
+        assert_eq!(c.accept_label(), "Allow");
+
+        let r = Confirmation {
+            action: Action::RestoreBackup,
+            lines: vec![Line {
+                device: UntrustedText::new("NVIDIA GeForce GTX 1060"),
+                from: Some("32.0.15.8278".into()),
+                to: Some("32.0.15.8266".into()),
+                source: None,
+                firmware: false,
+                extension: false,
+                display: true,
+            }],
+            warnings: Vec::new(),
+            requested_by: ClientKind::Cli,
+            restore_point: true,
+        };
+        assert_eq!(r.heading(), "Restore 1 driver from the backup?");
+        assert!(
+            r.body()
+                .starts_with("• NVIDIA GeForce GTX 1060: 32.0.15.8278 → 32.0.15.8266\n"),
+            "{}",
+            r.body()
+        );
+        assert!(r.body().contains("command line"));
+        assert_eq!(r.accept_label(), "Restore");
     }
 }

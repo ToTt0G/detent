@@ -23,7 +23,10 @@ there to the user's PC.
 | Driver packs | `detent-sdio` | Snappy Driver Installer Origin packs **the user already has** | the user's disk | when folders are picked |
 
 The defaults are the person's settings (`detent-sources`,
-`%LOCALAPPDATA%\Detent\settings.json`).
+`%LOCALAPPDATA%\Detent\settings.json`). Driver-pack folders must also be on
+the helper's own list (`%ProgramData%\Detent\pack-folders.json`, changed
+only through `SetPackFolders` and the helper's confirmation window) before
+the helper installs from them.
 
 When two sources offer the same driver for a device, Detent keeps the one
 Windows trusts most: **Windows Update, then the catalog, then NVIDIA, then
@@ -47,8 +50,8 @@ it by removing the package it added.
 The helper never trusts what the app found. For an install request it asks
 the sources again, by id where it can: a fresh WUA search; the catalog
 update's details page (`CatalogSource::resolve_update`, one request); NVIDIA's
-lookup on the requested channel; a scan of the person's pack folders (local
-folders from their settings file only). Its web sources run **without a
+lookup on the requested channel; a scan of the folders on its own trusted
+pack-folder list (`%ProgramData%\Detent\pack-folders.json`). Its web sources run **without a
 cache** and download into `%ProgramData%\Detent\staging`.
 
 ## Windows Update (`detent-wu`)

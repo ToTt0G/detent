@@ -261,14 +261,17 @@ Microsoft Update Catalog, NVIDIA.
   the web sources run **without a cache** (a cache in a user-writable
   folder would let the user's processes feed the helper answers). NVIDIA's
   installer is never run: only its display driver folder is extracted.
-- **Pack folders** come from the session user's own settings file, found
-  through `HKLM\...\ProfileList\<SID>` (the helper's own `%LOCALAPPDATA%`
-  is not the person's). The file is user-writable and read as untrusted
-  text, at most 256 KiB: only local absolute folder paths are taken (no
-  UNC, device, verbatim or `..` paths), at most 16. It says where to look,
-  never what is safe: the packs are read as untrusted input, the needed
-  driver is extracted into staging, and only that copy is checked and
-  installed.
+- **Pack folders** come from the helper's **own** list,
+  `%ProgramData%\Detent\pack-folders.json` (administrators write, users
+  read), never from the person's settings file, which anything running as
+  the person can write. A folder gets on the list only through
+  `SetPackFolders` **and the person's approval in the helper's window**
+  (which warns that whoever can write to the folder decides what is
+  offered); taking one off needs no approval. Only local absolute folder
+  paths are kept (no UNC, device, verbatim or `..` paths), at most 16. The
+  list says where to look, never what is safe: the packs are read as
+  untrusted input, the needed driver is extracted into staging, and only
+  that copy is checked and installed.
 - **Right before installing**, on the staged copy: the source re-verifies
   the folder (the INF listing the claimed hardware id on a model line for
   this OS and architecture; a catalog in the package whose `OSAttr` covers
@@ -288,6 +291,28 @@ Microsoft Update Catalog, NVIDIA.
   device); an extension with `DiInstallDriverW`. The bound driver is read
   back; if Windows bound a different version, the item fails and says what
   Windows kept.
+
+### Driver backups (`backup.rs`, `server/backups.rs`) (T2, T7, T8)
+
+- **Backup** copies, for every `oemNN.inf` bound to a present device
+  (function drivers and extensions; inbox drivers are part of Windows), the
+  whole package folder Windows reports (`SetupGetInfDriverStoreLocationW`)
+  into `%ProgramData%\Detent\backups\<id>\`, regular files only (links and
+  reparse points are skipped), with a `manifest.json`. It is built under a
+  `.partial` name and renamed when complete. It changes no driver, so there
+  is no window; to keep a caller from filling the disk, at most one backup
+  per minute and the newest three are kept. The folder inherits the data
+  folder's ACL (administrators write, users read).
+- **Restore** reads the manifest (ids and folder names are checked to be
+  plain names: a manifest cannot point outside its backup), lists **every
+  device whose driver differs from the backup in one confirmation**, makes a
+  restore point, then per device copies the package into the admin-only
+  staging folder and, on that copy, requires every file the INF names to
+  hash into its catalog and the catalog to pass `WinVerifyTrust` (an
+  unsigned package is refused), installs it on exactly that device and
+  reads the device back. It is journaled as a batch, so History can undo
+  it. Policy is not applied (a restore deliberately puts back older
+  versions); the person approved the exact list.
 
 ### The confirmation window (`confirm.rs`, `sys/dialog.rs`) (T1, T6)
 

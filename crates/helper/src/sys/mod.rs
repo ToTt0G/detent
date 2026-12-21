@@ -15,7 +15,6 @@ pub mod dialog;
 pub mod facts;
 pub mod paths;
 pub mod pipe_server;
-pub mod profile;
 pub mod security;
 
 use std::{path::PathBuf, sync::Arc, time::Instant};
@@ -147,7 +146,6 @@ pub fn run(args: &Args) -> i32 {
     let svc = if args.fake {
         Services::fake(platform, detent_core::fake::FakeConfig::demo())
     } else {
-        let pack_folders = profile::user_pack_folders(&user_sid);
         let facts = detent_wu::system::system_facts_blocking();
         let target = detent_sdio::matcher::Target::for_system(
             facts.build,
@@ -155,16 +153,16 @@ pub fn run(args: &Args) -> i32 {
             facts.manufacturer.as_deref(),
         );
         crate::log::line(format!(
-            "sources: Windows {}, {} driver-pack folder(s)",
+            "sources: Windows {}, {} trusted driver-pack folder(s)",
             target.build,
-            pack_folders.len()
+            detent_ipc::files::read_pack_folders(&dir).len()
         ));
         Services::real(
             platform,
             &SourceConfig {
                 target,
                 staging,
-                pack_folders,
+                data_dir: dir.clone(),
             },
         )
     };

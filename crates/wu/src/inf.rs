@@ -433,6 +433,18 @@ pub fn extension_infs(config_ids: &[String]) -> Vec<String> {
     out
 }
 
+/// Whether `name` is a third-party package's published name in the driver
+/// store (`oem12.inf`): the only packages Detent removes or backs up.
+#[must_use]
+pub fn is_published_inf(name: &str) -> bool {
+    let l = name.to_ascii_lowercase();
+    l.len() > 7
+        && l.len() < 20
+        && l.starts_with("oem")
+        && l.ends_with(".inf")
+        && l[3..l.len() - 4].bytes().all(|b| b.is_ascii_digit())
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
@@ -575,5 +587,22 @@ DiskName = "SteelSeries ""Disk"""
                 .contains("no catalog")
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn published_names() {
+        for ok in ["oem1.inf", "OEM124.INF"] {
+            assert!(super::is_published_inf(ok), "{ok}");
+        }
+        for bad in [
+            "oem.inf",
+            "oemx.inf",
+            "usb.inf",
+            r"..\oem1.inf",
+            "oem1.inf.bak",
+            "oem1.in",
+        ] {
+            assert!(!super::is_published_inf(bad), "{bad}");
+        }
     }
 }

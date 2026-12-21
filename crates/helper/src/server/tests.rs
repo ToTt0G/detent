@@ -666,3 +666,253 @@ fn a_whole_batch_is_undone_after_one_confirmation() {
     ));
     assert_eq!(e.script.shown().len(), 2);
 }
+
+// ------------------------------------------------- pack folders and backups
+
+#[test]
+fn adding_pack_folders_is_confirmed_removing_is_not() {
+    let e = env(&[false, true], Facts::default());
+    let c = client(&e, ClientKind::App);
+    // Declined: the list stays empty.
+    let r = c.set_pack_folders(vec![r"C:\SDIO".into()]);
+    assert!(
+        matches!(r, Err(ClientError::Helper(ref x)) if x.code == ErrorCode::Declined),
+        "{r:?}"
+    );
+    assert!(e.helper.svc.pack_folders.folders().is_empty());
+    // Approved: kept (cleaned), the window listed the folder.
+    let kept = c
+        .set_pack_folders(vec![r"C:\SDIO\".into(), r"d:\packs".into()])
+        .unwrap();
+    assert_eq!(kept, [r"C:\SDIO", r"d:\packs"]);
+    let shown = e.script.shown();
+    assert_eq!(shown[1].action, Action::TrustFolders);
+    assert_eq!(shown[1].lines.len(), 2);
+    // Taking one off (same folder, other case): no window.
+    assert_eq!(
+        c.set_pack_folders(vec![r"c:\sdio".into()]).unwrap(),
+        [r"c:\sdio"]
+    );
+    assert_eq!(e.script.shown().len(), 2);
+    // Network and relative paths are refused before any window.
+    let r = c.set_pack_folders(vec![r"\\nas\SDIO".into()]);
+    assert!(
+        matches!(r, Err(ClientError::Helper(ref x)) if x.code == ErrorCode::Invalid),
+        "{r:?}"
+    );
+    assert_eq!(e.script.shown().len(), 2);
+}
+
+#[test]
+fn the_fake_helper_has_no_backups() {
+    let e = env(&[], Facts::default());
+    let r = client(&e, ClientKind::App).backup();
+    assert!(
+        matches!(r, Err(ClientError::Helper(ref x)) if x.code == ErrorCode::NotFound),
+        "{r:?}"
+    );
+}
+
+mod restore {
+    use std::sync::Arc;
+
+    use detent_core::{
+        device::{Device, InstalledDriver, SignerClass},
+        ids::DeviceInstanceId,
+        journal::{EntryKind, ItemOutcome, RollbackMethod, Timestamp},
+        source::Failure,
+    };
+    use detent_ipc::{
+        ClientKind, ErrorCode, RollbackResult,
+        client::ClientError,
+        files::{BACKUP_MANIFEST, BACKUPS_DIR, BackedUpDriver, BackupId, BackupManifest},
+    };
+    use detent_wu::{
+        helper::{PackageInstall, PackageKind},
+        inf::PackageMembers,
+    };
+    use futures::{FutureExt, future::BoxFuture};
+
+    use super::{client, env};
+    use crate::{
+        backup::{Backups, DriverStore},
+        confirm::Action,
+        packages::PackageOps,
+        preflight::Facts,
+    };
+
+    struct NoStore;
+    impl DriverStore for NoStore {
+        fn package_inf(&self, _: &str) -> BoxFuture<'static, Result<std::path::PathBuf, Failure>> {
+            async {
+                Err(Failure::new(
+                    detent_core::source::FailureKind::Other,
+                    "x",
+                    false,
+                ))
+            }
+            .boxed()
+        }
+    }
+
+    /// Installs by making the device report the backed-up driver.
+    struct FakeOps {
+        device: Device,
+        installed: InstalledDriver,
+        signer: SignerClass,
+        calls: std::sync::Mutex<Vec<(std::path::PathBuf, PackageKind)>>,
+    }
+    impl PackageOps for FakeOps {
+        fn members(&self, inf: &std::path::Path) -> Result<PackageMembers, String> {
+            assert!(
+                inf.is_file(),
+                "the staged copy is checked: {}",
+                inf.display()
+            );
+            Ok(PackageMembers {
+                catalog: inf.with_file_name("vendor.cat"),
+                members: vec![inf.to_owned()],
+                missing: Vec::new(),
+            })
+        }
+        fn verify_signature(
+            &self,
+            _: std::path::PathBuf,
+            _: Vec<std::path::PathBuf>,
+        ) -> BoxFuture<'static, Result<SignerClass, Failure>> {
+            let s = self.signer;
+            async move { Ok(s) }.boxed()
+        }
+        fn install(
+            &self,
+            inf: std::path::PathBuf,
+            _: DeviceInstanceId,
+            kind: PackageKind,
+        ) -> BoxFuture<'static, Result<PackageInstall, Failure>> {
+            self.calls.lock().unwrap().push((inf, kind));
+            let mut d = self.device.clone();
+            d.installed = Some(self.installed.clone());
+            async move {
+                Ok(PackageInstall {
+                    reboot_required: false,
+                    device_after: Some(d),
+                })
+            }
+            .boxed()
+        }
+    }
+
+    fn setup(
+        e: &mut super::Env,
+        signer: SignerClass,
+    ) -> (BackupId, Arc<FakeOps>, InstalledDriver, Device) {
+        let device = detent_core::fake::FakeScenario::prototype()
+            .devices
+            .into_iter()
+            .find(|d| d.installed.is_some())
+            .unwrap();
+        let mut old = device.installed.clone().unwrap();
+        old.inf_name = "oem5.inf".into();
+        old.version = "0.0.0.1".parse().ok();
+        let id = BackupId::at(Timestamp(1_798_000_000));
+        let data = e.dir.join("data");
+        let pkg = data.join(BACKUPS_DIR).join(id.as_str()).join("oem5");
+        std::fs::create_dir_all(&pkg).unwrap();
+        std::fs::write(pkg.join("vendor.inf"), "[Version]").unwrap();
+        let m = BackupManifest {
+            version: 1,
+            id: id.clone(),
+            at: Timestamp(1_798_000_000),
+            drivers: vec![BackedUpDriver {
+                device: device.instance_id.clone(),
+                device_name: device.name.clone(),
+                driver: old.clone(),
+                extension: false,
+                folder: "oem5".into(),
+                inf_file: "vendor.inf".into(),
+                bytes: 9,
+            }],
+            skipped: Vec::new(),
+        };
+        std::fs::write(
+            data.join(BACKUPS_DIR)
+                .join(id.as_str())
+                .join(BACKUP_MANIFEST),
+            serde_json::to_string(&m).unwrap(),
+        )
+        .unwrap();
+        let ops = Arc::new(FakeOps {
+            device: device.clone(),
+            installed: old.clone(),
+            signer,
+            calls: std::sync::Mutex::default(),
+        });
+        let helper = Arc::get_mut(&mut e.helper).unwrap();
+        helper.svc.backups = Some(Arc::new(Backups {
+            data_dir: data,
+            staging: e.dir.join("staging"),
+            store: Arc::new(NoStore),
+            ops: ops.clone(),
+        }));
+        (id, ops, old, device)
+    }
+
+    #[test]
+    fn a_restore_is_confirmed_checked_installed_and_journaled() {
+        let mut e = env(&[true], Facts::default());
+        let (id, ops, old, device) = setup(&mut e, SignerClass::Whql);
+        let results = client(&e, ClientKind::App).restore_backup(id).unwrap();
+        assert_eq!(results.len(), 1);
+        let RollbackResult::RolledBack(o) = &results[0].result else {
+            panic!("{results:?}")
+        };
+        assert_eq!(o.method, RollbackMethod::FromBackup);
+        assert_eq!(o.bound_after.as_ref(), Some(&old));
+        let shown = e.script.shown();
+        assert_eq!(shown.len(), 1);
+        assert_eq!(shown[0].action, Action::RestoreBackup);
+        assert!(shown[0].restore_point);
+        // Installed from the staging copy, as a function driver.
+        let calls = ops.calls.lock().unwrap();
+        assert!(calls[0].0.starts_with(e.dir.join("staging")), "{calls:?}");
+        assert_eq!(calls[0].1, PackageKind::FunctionDriver);
+        // Journaled as a batch, so History can undo it.
+        let last = e
+            .helper
+            .svc
+            .journal
+            .read(|j| j.entries.last().cloned())
+            .unwrap();
+        let EntryKind::Batch(b) = last.kind else {
+            panic!("{last:?}")
+        };
+        assert_eq!(b.items[0].device, device.instance_id);
+        assert_eq!(b.items[0].before, device.installed);
+        assert!(matches!(b.items[0].outcome, ItemOutcome::Installed { .. }));
+    }
+
+    #[test]
+    fn an_unsigned_backup_is_not_installed() {
+        let mut e = env(&[true], Facts::default());
+        let (id, ops, _, _) = setup(&mut e, SignerClass::Unsigned);
+        let results = client(&e, ClientKind::App).restore_backup(id).unwrap();
+        assert!(
+            matches!(&results[0].result, RollbackResult::Failed { message } if message.contains("not signed")),
+            "{results:?}"
+        );
+        assert!(ops.calls.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_declined_restore_changes_nothing() {
+        let mut e = env(&[false], Facts::default());
+        let (id, ops, _, _) = setup(&mut e, SignerClass::Whql);
+        let r = client(&e, ClientKind::App).restore_backup(id);
+        assert!(
+            matches!(r, Err(ClientError::Helper(ref x)) if x.code == ErrorCode::Declined),
+            "{r:?}"
+        );
+        assert!(ops.calls.lock().unwrap().is_empty());
+        assert!(!e.dir.join("staging").exists());
+    }
+}

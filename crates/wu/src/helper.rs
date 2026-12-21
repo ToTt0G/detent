@@ -17,6 +17,7 @@
 //! | [`verify_package_signature`] | `WinVerifyTrust` (driver policy) per catalog member | no |
 //! | [`install_package`] | `SetupCopyOEMInfW` + `DiInstallDevice`, or `DiInstallDriverW` (extensions) | yes |
 //! | [`uninstall_package`] | `DiUninstallDriverW` | yes |
+//! | [`driver_store_inf`] | `SetupGetInfDriverStoreLocationW` | no |
 //!
 //! Typical install, as the helper's `Installer` would do it:
 //!
@@ -211,6 +212,21 @@ pub fn uninstall_package(published_inf: String) -> BoxFuture<'static, Result<boo
     #[cfg(windows)]
     return crate::on_mta_thread("uninstall-package", move || {
         crate::package::uninstall_package(&published_inf)
+    });
+    #[cfg(not(windows))]
+    {
+        drop(published_inf);
+        crate::needs_windows()
+    }
+}
+
+/// The INF of a published package (`oemNN.inf`) in the driver store, with
+/// its original name; its folder holds the whole package (how a backup
+/// copies it).
+pub fn driver_store_inf(published_inf: String) -> BoxFuture<'static, Result<PathBuf, Failure>> {
+    #[cfg(windows)]
+    return crate::on_mta_thread("driver-store-inf", move || {
+        crate::package::driver_store_inf(&published_inf)
     });
     #[cfg(not(windows))]
     {

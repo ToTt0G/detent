@@ -96,6 +96,8 @@ pub enum RollbackMethod {
     RemoveAndRescan,
     /// Reinstalled the driver a previous rollback removed (undo of a rollback).
     Reinstall,
+    /// Reinstalled the driver from a Detent backup.
+    FromBackup,
 }
 
 /// One device rolled back.

@@ -19,6 +19,7 @@
 //! answers [`HelloAck`] or an error and closes on a protocol mismatch.
 
 pub mod client;
+pub mod files;
 pub mod pipe;
 
 use std::io::{Read, Write};
@@ -34,7 +35,7 @@ use futures::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 /// Protocol version. Bump on any incompatible change to the messages below.
-pub const PROTOCOL_VERSION: u32 = 3;
+pub const PROTOCOL_VERSION: u32 = 4;
 
 /// Largest accepted frame payload (1 MiB). A 300-driver status fits easily.
 pub const MAX_FRAME_LEN: usize = 1 << 20;
@@ -121,6 +122,18 @@ pub enum Request {
     Subscribe,
     /// `item: None` cancels the batch; `Some` takes one item out (skip).
     Cancel { item: Option<CandidateId> },
+    /// Replaces the helper's list of driver-pack folders it may install
+    /// from ([`files::PACK_FOLDERS_FILE`]). Folders that are not on the list
+    /// yet are shown in the helper's window first; taking folders off needs
+    /// no confirmation. Only local `X:\...` folders are kept.
+    SetPackFolders { folders: Vec<String> },
+    /// Copies every third-party driver package a present device uses into a
+    /// new backup ([`files::BACKUPS_DIR`]). Keeps the newest
+    /// [`files::MAX_BACKUPS`]; at most one backup per minute.
+    Backup,
+    /// Puts back, from a backup, the driver of every device whose driver
+    /// changed since, after **one** confirmation that lists them.
+    RestoreBackup { backup: files::BackupId },
 }
 
 /// Client → helper.
@@ -159,6 +172,16 @@ pub enum Response {
     },
     Subscribed,
     Cancelled,
+    /// The helper's pack-folder list now.
+    PackFolders {
+        folders: Vec<String>,
+    },
+    /// The new backup.
+    Backup(files::BackupInfo),
+    /// One result per device of a [`Request::RestoreBackup`].
+    RestoreBackup {
+        results: Vec<DeviceRollback>,
+    },
 }
 
 /// One device of a [`Request::RollbackEntry`].
@@ -451,6 +474,22 @@ mod tests {
             ClientMessage::Request {
                 id: 3,
                 body: Request::Status,
+            },
+            ClientMessage::Request {
+                id: 9,
+                body: Request::SetPackFolders {
+                    folders: vec![r"C:\SDIO".into()],
+                },
+            },
+            ClientMessage::Request {
+                id: 10,
+                body: Request::Backup,
+            },
+            ClientMessage::Request {
+                id: 11,
+                body: Request::RestoreBackup {
+                    backup: files::BackupId::new("20261221-045012").unwrap(),
+                },
             },
             ClientMessage::Request {
                 id: 4,

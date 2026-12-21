@@ -351,6 +351,9 @@ impl Helper {
                 items,
                 restore_point,
             } => self.install(items, restore_point, client),
+            Request::SetPackFolders { folders } => self.set_pack_folders(&folders, client),
+            Request::Backup => self.backup(),
+            Request::RestoreBackup { backup } => self.restore_backup(&backup, client),
         }
     }
 
@@ -989,6 +992,7 @@ fn undo_kind(
     }
 }
 
+mod backups;
 #[cfg(all(test, unix))]
 mod tests;
 

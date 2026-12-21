@@ -72,6 +72,11 @@
           "const": "reinstall",
           "description": "Reinstalled the driver a rollback removed.",
           "type": "string"
+        },
+        {
+          "const": "from_backup",
+          "description": "Reinstalled the driver from a Detent backup.",
+          "type": "string"
         }
       ]
     },

@@ -30,10 +30,12 @@ use detent_core::{
 use futures::{FutureExt, future::BoxFuture};
 
 use crate::{
+    backup::{Backups, WindowsDriverStore},
     checked::{DeviceReader, InventoryReader},
     confirm::Confirmer,
     journal_store::JournalStore,
-    packages::{PackageInstaller, WindowsPackageOps},
+    pack_folders::{MemoryPackFolders, PackFolderStore},
+    packages::{PackageInstaller, PackageOps, WindowsPackageOps},
     preflight::FactSource,
     resolve::ItemLookup,
     sources::SourceConfig,
@@ -97,6 +99,10 @@ pub struct Services {
     pub policy: PolicyOptions,
     /// Scheduler and restore-point options.
     pub runner: RunnerOptions,
+    /// The driver-pack folders the helper may install from.
+    pub pack_folders: Arc<dyn PackFolderStore>,
+    /// Driver backups (`None` in fake mode).
+    pub backups: Option<Arc<Backups>>,
 }
 
 impl std::fmt::Debug for Services {
@@ -136,6 +142,7 @@ impl Services {
     pub fn real(p: Platform, cfg: &SourceConfig) -> Self {
         let real = crate::sources::real(cfg);
         let devices: Arc<dyn DeviceReader> = Arc::new(WuDeviceReader);
+        let ops: Arc<dyn PackageOps> = Arc::new(WindowsPackageOps);
         let blocklist = Blocklist::default();
         let policy = PolicyOptions::default();
         Self {
@@ -143,7 +150,7 @@ impl Services {
             installer: Arc::new(SystemInstaller {
                 packages: PackageInstaller {
                     checks: real.checks,
-                    ops: Arc::new(WindowsPackageOps),
+                    ops: ops.clone(),
                     devices: devices.clone(),
                     blocklist: blocklist.clone(),
                     policy,
@@ -159,6 +166,13 @@ impl Services {
             blocklist,
             policy,
             runner: RunnerOptions::default(),
+            pack_folders: real.packs,
+            backups: Some(Arc::new(Backups {
+                data_dir: cfg.data_dir.clone(),
+                staging: cfg.staging.clone(),
+                store: Arc::new(WindowsDriverStore),
+                ops,
+            })),
         }
     }
 
@@ -181,6 +195,8 @@ impl Services {
             blocklist: Blocklist::default(),
             policy: PolicyOptions::default(),
             runner: RunnerOptions::default(),
+            pack_folders: Arc::new(MemoryPackFolders::default()),
+            backups: None,
         }
     }
 }

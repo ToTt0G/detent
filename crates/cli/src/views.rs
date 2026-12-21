@@ -550,6 +550,8 @@ pub enum RollbackMethodJson {
     RemoveAndRescan,
     /// Reinstalled the driver a rollback removed.
     Reinstall,
+    /// Reinstalled the driver from a Detent backup.
+    FromBackup,
 }
 
 impl From<RollbackMethod> for RollbackMethodJson {
@@ -559,6 +561,7 @@ impl From<RollbackMethod> for RollbackMethodJson {
             RollbackMethod::Snapshot => Self::Snapshot,
             RollbackMethod::RemoveAndRescan => Self::RemoveAndRescan,
             RollbackMethod::Reinstall => Self::Reinstall,
+            RollbackMethod::FromBackup => Self::FromBackup,
         }
     }
 }

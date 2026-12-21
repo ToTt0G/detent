@@ -26,10 +26,12 @@
 )]
 
 pub mod args;
+pub mod backup;
 pub mod checked;
 pub mod confirm;
 pub mod journal_store;
 pub mod log;
+pub mod pack_folders;
 pub mod packages;
 pub mod preflight;
 pub mod resolve;

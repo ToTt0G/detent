@@ -409,6 +409,46 @@ impl HelperClient {
         }
     }
 
+    /// Replaces the helper's driver-pack folder list (see
+    /// [`Request::SetPackFolders`]); returns the list the helper kept. Read
+    /// the list without the helper with [`crate::files::read_pack_folders`].
+    pub fn set_pack_folders(&self, folders: Vec<String>) -> Result<Vec<String>, ClientError> {
+        match self
+            .inner
+            .open(true)?
+            .request(Request::SetPackFolders { folders })?
+        {
+            Response::PackFolders { folders } => Ok(folders),
+            other => Err(unexpected(&other)),
+        }
+    }
+
+    /// Backs up every third-party driver in use (no confirmation window:
+    /// it changes no driver). List backups with
+    /// [`crate::files::list_backups`].
+    pub fn backup(&self) -> Result<crate::files::BackupInfo, ClientError> {
+        match self.inner.open(true)?.request(Request::Backup)? {
+            Response::Backup(b) => Ok(b),
+            other => Err(unexpected(&other)),
+        }
+    }
+
+    /// Puts back the drivers from `backup` that changed since, after one
+    /// confirmation in the helper's window. One result per device.
+    pub fn restore_backup(
+        &self,
+        backup: crate::files::BackupId,
+    ) -> Result<Vec<DeviceRollback>, ClientError> {
+        match self
+            .inner
+            .open(true)?
+            .request(Request::RestoreBackup { backup })?
+        {
+            Response::RestoreBackup { results } => Ok(results),
+            other => Err(unexpected(&other)),
+        }
+    }
+
     /// Rolls back `device`'s driver. The helper confirms in its own window
     /// and only rolls back devices its journal shows Detent changed.
     pub fn rollback(&self, device: DeviceInstanceId) -> Result<RollbackOutcome, ClientError> {
