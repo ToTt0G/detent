@@ -21,10 +21,10 @@ five weight/optical-size pairs. The 400 Bricolage weight the prototype uses for
 the knob's `~`/`<` prefix is drawn with the 500 instance.
 
 The script also rewrites each file's family/style names (legacy, typographic and
-WWS: `Bricolage Grotesque` / `Medium`). The instancer's own Bricolage names put
-the optical size in the style ("96pt Medium"), which DirectWrite folds into the
-family, so on Windows `Bricolage Grotesque` was not found and a system font
-was drawn instead.
+WWS: `Bricolage Grotesque` / `Medium`) and drops the STAT table. The instancer
+leaves the optical size in the Bricolage style name ("96pt Medium") and as a
+non-elidable STAT value; DirectWrite folds either into the family, so on Windows
+`Bricolage Grotesque` was not found and a system font was drawn instead.
 
 To regenerate (needs `python3-fonttools` and network access), run
 `./build-fonts.sh`. It prints the sha256 of the downloaded sources. These were

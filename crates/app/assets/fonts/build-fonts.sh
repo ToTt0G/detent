@@ -31,9 +31,11 @@ inst() { # src out axes...
     --name-IDs='*' --name-languages='*' --output-file="$out"
 }
 # Plain family/style names. The instancer names the Bricolage instances
-# "96pt Medium" / "14pt SemiBold"; DirectWrite folds such non-weight words into
-# the family ("Bricolage Grotesque 96pt"), so a lookup of "Bricolage Grotesque"
-# falls back to a system font on Windows. Set legacy, typographic and WWS names.
+# "96pt Medium" / "14pt SemiBold", and their STAT tables keep a non-elidable
+# "96pt"/"14pt" optical-size value; DirectWrite folds either into the family
+# ("Bricolage Grotesque 96pt"), so a lookup of "Bricolage Grotesque" falls back
+# to a system font on Windows. Set legacy, typographic and WWS names and drop
+# STAT (static fonts don't need it).
 names() { # file family style
   python3 -I - "$@" <<'PY'
 import sys
@@ -45,6 +47,8 @@ for i, v in {1: full, 2: "Regular", 4: full, 6: f"{fam.replace(' ', '')}-{style}
              16: fam, 17: style, 21: fam, 22: style}.items():
     n.setName(v, i, 3, 1, 0x409)
     n.removeNames(nameID=i, platformID=1)
+if "STAT" in f:
+    del f["STAT"]
 f.save(path)
 PY
 }
