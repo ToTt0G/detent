@@ -158,11 +158,12 @@ pub fn run(args: &Args) -> i32 {
         client_dir,
     };
     let h = helper.clone();
+    let test = args.test_unelevated;
     let (tx, rx) = std::sync::mpsc::channel();
     let spawned = std::thread::Builder::new()
         .name("detent-pipe".into())
         .spawn(move || {
-            let r = pipe_server::serve(&pipe, &user_sid, &rules, &h);
+            let r = pipe_server::serve(&pipe, &user_sid, test, &rules, &h);
             let _ = tx.send(r);
         });
     if let Err(e) = spawned {

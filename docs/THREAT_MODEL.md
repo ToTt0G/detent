@@ -181,7 +181,10 @@ window); on Windows by `scripts/win-tests/helper.ps1` (no admin, `--fake
   an administrator's credentials.
 - The user's mask grants read/write of data and attributes but **not**
   `FILE_CREATE_PIPE_INSTANCE`, so nobody can add a server instance under our
-  name. The client opens with exactly that mask, plus
+  name. The one exception is the unelevated `--fake --test-unelevated`
+  helper, whose user entry adds that right: without Administrators it could
+  not make its own second instance. That mode installs nothing and uses
+  its own pipe name. The client opens with exactly the client mask, plus
   `SECURITY_IDENTIFICATION` QoS (a fake server cannot impersonate the client).
 - `FILE_FLAG_FIRST_PIPE_INSTANCE`: if the name already exists (a squatter,
   or another helper), the helper exits with code 5.

@@ -55,13 +55,30 @@ use crate::server::{Helper, ServerConn};
 /// Covers `detent_ipc::pipe::CLIENT_PIPE_ACCESS`; excludes FILE_CREATE_PIPE_INSTANCE.
 pub const USER_PIPE_ACCESS: u32 = 0x0012_0183;
 
+/// [`USER_PIPE_ACCESS`] plus FILE_CREATE_PIPE_INSTANCE: the session user's
+/// access in `--test-unelevated` mode only.
+///
+/// After the first instance, every new instance is created with an access
+/// check of FILE_CREATE_PIPE_INSTANCE against the pipe's DACL. Elevated,
+/// the helper gets it through Administrators. Unelevated, Administrators is
+/// deny-only in its token, so the user's entry must grant it, or the server
+/// fails as soon as its first client connects. Test mode runs at medium
+/// integrity, installs nothing and serves a separate pipe name, so letting
+/// the same user add instances there gives nothing away.
+pub const TEST_USER_PIPE_ACCESS: u32 = USER_PIPE_ACCESS | 0x4;
+
 const MAX_INSTANCES: u32 = 32;
 const BUFFER: u32 = 64 * 1024;
 
-/// The pipe DACL for `user_sid`.
+/// The pipe DACL for `user_sid` (see [`TEST_USER_PIPE_ACCESS`] for `test`).
 #[must_use]
-pub fn pipe_sddl(user_sid: &str) -> String {
-    format!("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;{USER_PIPE_ACCESS:#x};;;{user_sid})S:(ML;;NW;;;ME)")
+pub fn pipe_sddl(user_sid: &str, test: bool) -> String {
+    let user = if test {
+        TEST_USER_PIPE_ACCESS
+    } else {
+        USER_PIPE_ACCESS
+    };
+    format!("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;{user:#x};;;{user_sid})S:(ML;;NW;;;ME)")
 }
 
 /// One connected pipe instance.
@@ -219,10 +236,11 @@ fn vet(pipe: &OwnedHandle, rules: &ClientRules) -> Result<(), String> {
 pub fn serve(
     pipe_name: &str,
     user_sid: &str,
+    test: bool,
     rules: &ClientRules,
     helper: &Arc<Helper>,
 ) -> io::Result<()> {
-    let sd = SecurityDescriptor::from_sddl(&pipe_sddl(user_sid)).map_err(io::Error::other)?;
+    let sd = SecurityDescriptor::from_sddl(&pipe_sddl(user_sid, test)).map_err(io::Error::other)?;
     let sa = SECURITY_ATTRIBUTES {
         nLength: u32::try_from(size_of::<SECURITY_ATTRIBUTES>()).unwrap_or(0),
         lpSecurityDescriptor: sd.as_ptr().0,
@@ -278,10 +296,14 @@ mod tests {
             USER_PIPE_ACCESS & detent_ipc::pipe::CLIENT_PIPE_ACCESS,
             detent_ipc::pipe::CLIENT_PIPE_ACCESS
         );
-        let s = pipe_sddl("S-1-5-21-1-2-3-1001");
+        let s = pipe_sddl("S-1-5-21-1-2-3-1001", false);
         assert!(s.starts_with("D:P(")); // protected: nothing inherited
         assert!(s.contains("(A;;0x120183;;;S-1-5-21-1-2-3-1001)"));
         assert!(SecurityDescriptor::from_sddl(&s).is_ok());
+        // Only the unelevated test helper lets the user add instances.
+        let t = pipe_sddl("S-1-5-21-1-2-3-1001", true);
+        assert!(t.contains("(A;;0x120187;;;S-1-5-21-1-2-3-1001)"));
+        assert!(SecurityDescriptor::from_sddl(&t).is_ok());
     }
 
     #[test]
