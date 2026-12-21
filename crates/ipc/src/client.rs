@@ -854,9 +854,14 @@ impl Connector for PipeConnector {
             )
         };
         if process.is_none() {
+            // No inherited stdio: the helper outlives this process, and a
+            // caller capturing our output would otherwise wait for it.
             std::process::Command::new(&self.helper_exe)
                 .args(self.args.split_whitespace())
                 .env("__COMPAT_LAYER", "RunAsInvoker")
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
                 .spawn()
                 .map_err(|e| ClientError::Launch(e.to_string()))?;
         }
