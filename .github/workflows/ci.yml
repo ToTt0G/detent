@@ -56,6 +56,9 @@ jobs:
       - name: Clippy (Windows-only code)
         run: cargo clippy -p detent-helper -p detent-wu -p detent-ipc -p detent-cli -p detent-catalog -p detent-sdio -p detent-sources -p detent-update -p detent-core -p detent-winres -p xtask --all-targets --locked -- -D warnings
       # fxc.exe comes from the Windows SDK on the runner; no GPUI_SHADERS_DIR needed.
+      - name: Clippy (depot upstreams, the PC half)
+        if: ${{ !cancelled() }}
+        run: cargo clippy -p detent-depot --no-default-features --features upstreams --all-targets --locked -- -D warnings
       - name: Clippy (app)
         if: ${{ !cancelled() }}
         run: cargo clippy -p detent-app --locked -- -D warnings
