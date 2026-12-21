@@ -238,6 +238,13 @@ fn percent_decode(s: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
+/// Whether `t` can be a depot token: 1 to 512 visible ASCII characters
+/// (it goes into an `Authorization` header and the helper's file).
+#[must_use]
+pub fn valid_token(t: &str) -> bool {
+    (1..=512).contains(&t.len()) && t.bytes().all(|b| b.is_ascii_graphic())
+}
+
 /// `s` as one URL path segment: everything but unreserved characters is
 /// percent-encoded (so `/` in an offer id stays inside the segment).
 #[must_use]
@@ -343,6 +350,16 @@ mod tests {
         ] {
             assert!(Endpoint::parse(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn tokens_are_visible_ascii() {
+        assert!(valid_token("dt_abc-123.XYZ"));
+        assert!(!valid_token(""));
+        assert!(!valid_token("a b"));
+        assert!(!valid_token("a\r\nX-Evil: 1"));
+        assert!(!valid_token("é"));
+        assert!(!valid_token(&"a".repeat(513)));
     }
 
     #[test]

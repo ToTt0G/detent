@@ -165,7 +165,7 @@ fn parts(c: &Candidate) -> Result<(&DepotOfferId, Option<&Sha256Digest>), Failur
 }
 
 /// Runs `f` on its own thread; dropping the future sets the flag `f` gets.
-fn on_thread<T: Send + 'static>(
+pub fn on_thread<T: Send + 'static>(
     name: &str,
     f: impl FnOnce(&AtomicBool) -> Result<T, Failure> + Send + 'static,
 ) -> BoxFuture<'static, Result<T, Failure>> {
