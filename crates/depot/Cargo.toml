@@ -61,6 +61,8 @@ detent-catalog = { path = "../catalog" }
 roxmltree = "0.21"
 
 [dev-dependencies]
+# Builds small 7z packs for the SDIO upstream's tests.
+sevenz-rust2 = { version = "0.29", default-features = false, features = ["compress"] }
 # Plain HTTP client for the end-to-end test (no TLS needed on 127.0.0.1).
 ureq = { version = "3", default-features = false, features = ["json"] }
 
