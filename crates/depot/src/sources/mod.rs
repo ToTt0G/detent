@@ -17,11 +17,11 @@ use crate::{
 };
 
 // One line per upstream, kept in this order:
+pub mod amd;
+pub mod catalog;
+pub mod intel;
+pub mod nvidia;
 pub mod sdio;
-// catalog   (engineer C)
-// nvidia    (engineer C)
-// amd       (engineer C)
-// intel     (engineer C)
 // dell, hp, lenovo: not yet
 
 /// A day, the default refresh schedule.
@@ -144,10 +144,16 @@ pub fn upstreams(cfg: &Config) -> Vec<Upstream> {
         )
         .with_torrent(sdio),
     );
-    // catalog: out.push(Upstream::new(cfg, catalog::CatalogUpstream::new(), DAILY));
-    // nvidia:  out.push(Upstream::new(cfg, nvidia::NvidiaUpstream::new(), …));
-    // amd:     out.push(Upstream::new(cfg, amd::AmdUpstream::new(), DAILY));
-    // intel:   out.push(Upstream::new(cfg, intel::IntelUpstream::new(…), DAILY));
+    out.push(Upstream::new(cfg, catalog::CatalogUpstream::new(), DAILY));
+    out.push(Upstream::new(cfg, nvidia::NvidiaUpstream::new(), DAILY));
+    out.push(Upstream::new(cfg, amd::AmdUpstream::new(), DAILY));
+    // Intel's offers are informational unless `store = true` (its terms).
+    let intel_store = cfg.upstream(UpstreamKind::Intel).store;
+    out.push(Upstream::new(
+        cfg,
+        intel::IntelUpstream::new(intel_store),
+        DAILY,
+    ));
     // dell, hp, lenovo: not yet.
     out
 }
