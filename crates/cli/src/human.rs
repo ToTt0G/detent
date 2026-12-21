@@ -6,9 +6,9 @@
 use std::fmt::Write as _;
 
 use crate::views::{
-    CategoryJson, DeviceJson, DeviceStatus, EntryJson, EntryKindJson, HistoryData,
-    InstallData, InstallEventJson, OutcomeJson, PlanItemJson, RestorePointState, ResultOutcomeJson,
-    ScanData, UndoData, UpdatesData,
+    CategoryJson, DeviceJson, DeviceStatus, EntryJson, EntryKindJson, HistoryData, InstallData,
+    InstallEventJson, OutcomeJson, PlanItemJson, RestorePointState, ResultOutcomeJson, ScanData,
+    UndoData, UpdatesData,
 };
 
 /// Removes control characters (escape sequences, newlines) from third-party
@@ -92,7 +92,12 @@ pub fn scan(d: &ScanData) -> String {
             let _ = writeln!(out, "{}", category_label(dev.category));
             last = Some(dev.category);
         }
-        let _ = writeln!(out, "  {}  {}", col(&clean(&dev.name), 44), device_state(dev));
+        let _ = writeln!(
+            out,
+            "  {}  {}",
+            col(&clean(&dev.name), 44),
+            device_state(dev)
+        );
     }
     if d.devices.is_empty() {
         out.push_str("No devices found.\n");
@@ -104,7 +109,11 @@ fn device_state(d: &DeviceJson) -> String {
     match (d.status, &d.driver) {
         (DeviceStatus::NeedsDriver, _) | (_, None) => "no driver".into(),
         (DeviceStatus::Problem, Some(drv)) => {
-            format!("{}  problem {}", ver(drv.version.as_ref()), d.problem_code.unwrap_or(0))
+            format!(
+                "{}  problem {}",
+                ver(drv.version.as_ref()),
+                d.problem_code.unwrap_or(0)
+            )
         }
         (DeviceStatus::Ok, Some(drv)) => ver(drv.version.as_ref()),
     }
@@ -115,7 +124,12 @@ fn device_state(d: &DeviceJson) -> String {
 pub fn updates(d: &UpdatesData) -> String {
     let mut out = String::new();
     for w in &d.warnings {
-        let _ = writeln!(out, "Couldn't check {}: {}", source_label(w.source), clean(&w.message));
+        let _ = writeln!(
+            out,
+            "Couldn't check {}: {}",
+            source_label(w.source),
+            clean(&w.message)
+        );
     }
     if d.updates.is_empty() {
         out.push_str("Up to date.\n");
@@ -139,9 +153,15 @@ pub fn updates(d: &UpdatesData) -> String {
         let change = format!(
             "{} → {}",
             ver(u.installed_version.as_ref()),
-            u.version.as_deref().map_or_else(|| "newer".into(), short_version)
+            u.version
+                .as_deref()
+                .map_or_else(|| "newer".into(), short_version)
         );
-        let note = if u.in_install_all { "" } else { "  firmware, install by id" };
+        let note = if u.in_install_all {
+            ""
+        } else {
+            "  firmware, install by id"
+        };
         let _ = writeln!(
             out,
             "  {}  {}  {:>7}  {}{note}",
@@ -194,7 +214,11 @@ fn entry(out: &mut String, e: &EntryJson) {
                 Some(RestorePointState::Failed) => "no restore point (failed)",
                 Some(RestorePointState::NotRequested) | None => "no restore point",
             };
-            let restart = if e.reboot_pending { " · restart needed" } else { "" };
+            let restart = if e.reboot_pending {
+                " · restart needed"
+            } else {
+                ""
+            };
             let _ = writeln!(
                 out,
                 "#{:<3} {day}  {} · {rp}{restart}",
@@ -373,7 +397,11 @@ pub fn installed(d: &InstallData) -> String {
         parts.push(format!("{} cancelled", s.cancelled));
     }
     let _ = writeln!(out, "Done. {}.", parts.join(", "));
-    for i in d.items.iter().filter(|i| i.outcome == ResultOutcomeJson::Failed) {
+    for i in d
+        .items
+        .iter()
+        .filter(|i| i.outcome == ResultOutcomeJson::Failed)
+    {
         let _ = writeln!(
             out,
             "  {} failed, still on {}",
@@ -397,7 +425,10 @@ pub fn undone(d: &UndoData) -> String {
                 .driver
                 .as_ref()
                 .and_then(|d| d.version.as_deref())
-                .map_or_else(|| " to the previous driver".into(), |v| format!(" to {}", short_version(v)));
+                .map_or_else(
+                    || " to the previous driver".into(),
+                    |v| format!(" to {}", short_version(v)),
+                );
             let _ = writeln!(out, "Rolled back {}{to}.", clean(&i.device_name));
         } else {
             let _ = writeln!(

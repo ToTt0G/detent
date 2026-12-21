@@ -134,7 +134,8 @@ fn seed_journal(s: &FakeScenario) -> Journal {
         date: detent_core::version::DriverDate::new(2024, 3, 15).ok(),
         ..a.clone()
     });
-    let Ok(candidate) = detent_core::CandidateId::new("wu:de7e0000-0000-4000-8000-0000000000ff:200")
+    let Ok(candidate) =
+        detent_core::CandidateId::new("wu:de7e0000-0000-4000-8000-0000000000ff:200")
     else {
         return j;
     };
@@ -418,9 +419,12 @@ fn journal_path() -> Result<std::path::PathBuf, CliError> {
             "Detent keeps its history only on Windows. Add --fake to try it with made-up data",
         ));
     }
-    let base = std::env::var_os("ProgramData")
-        .ok_or_else(|| CliError::error("%ProgramData% is not set, so the history can't be found"))?;
-    Ok(std::path::Path::new(&base).join("Detent").join("journal.json"))
+    let base = std::env::var_os("ProgramData").ok_or_else(|| {
+        CliError::error("%ProgramData% is not set, so the history can't be found")
+    })?;
+    Ok(std::path::Path::new(&base)
+        .join("Detent")
+        .join("journal.json"))
 }
 
 #[cfg(test)]

@@ -1042,7 +1042,11 @@ mod tests {
         fn check<T: Document>() {
             let schema = serde_json::to_value(schemars::schema_for!(Envelope<T>)).unwrap();
             for path in T::UNTRUSTED {
-                assert!(resolve(&schema, path), "{path} not in schema of {:?}", T::KIND);
+                assert!(
+                    resolve(&schema, path),
+                    "{path} not in schema of {:?}",
+                    T::KIND
+                );
             }
         }
         check::<ScanData>();
@@ -1058,7 +1062,10 @@ mod tests {
     /// Walks a schemars schema along `a.b[].c`, following `$ref`s, `anyOf`
     /// and `oneOf`; true if some branch has that property.
     fn resolve(root: &serde_json::Value, path: &str) -> bool {
-        fn deref<'a>(root: &'a serde_json::Value, s: &'a serde_json::Value) -> &'a serde_json::Value {
+        fn deref<'a>(
+            root: &'a serde_json::Value,
+            s: &'a serde_json::Value,
+        ) -> &'a serde_json::Value {
             match s.get("$ref").and_then(|r| r.as_str()) {
                 Some(r) => {
                     let name = r.rsplit('/').next().unwrap_or_default();
@@ -1102,11 +1109,7 @@ mod tests {
     #[test]
     fn device_status() {
         let s = FakeScenario::prototype();
-        let fp = s
-            .devices
-            .iter()
-            .find(|d| d.installed.is_none())
-            .unwrap();
+        let fp = s.devices.iter().find(|d| d.installed.is_none()).unwrap();
         assert_eq!(DeviceJson::from(fp).status, DeviceStatus::NeedsDriver);
         let ok = &s.devices[0];
         assert_eq!(DeviceJson::from(ok).status, DeviceStatus::Ok);

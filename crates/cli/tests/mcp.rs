@@ -63,18 +63,29 @@ async fn read_only_server_lists_four_read_only_tools() {
     let c = connect(false).await;
     let info = c.peer_info().unwrap();
     assert_eq!(info.server_info.as_ref().unwrap().name, "detent");
-    assert!(info.instructions.as_deref().unwrap().contains("third-party text"));
+    assert!(
+        info.instructions
+            .as_deref()
+            .unwrap()
+            .contains("third-party text")
+    );
 
     let t = tools(&c).await;
     let names: Vec<&str> = t.iter().map(|t| t.name.as_ref()).collect();
-    assert_eq!(names, ["scan", "list_updates", "get_device", "list_history"]);
+    assert_eq!(
+        names,
+        ["scan", "list_updates", "get_device", "list_history"]
+    );
     for tool in &t {
         let a = tool.annotations.as_ref().unwrap();
         assert_eq!(a.read_only_hint, Some(true), "{}", tool.name);
         assert_eq!(a.destructive_hint, Some(false), "{}", tool.name);
         assert!(tool.output_schema.is_some(), "{}", tool.name);
         assert!(
-            tool.description.as_deref().unwrap().contains("untrusted_fields"),
+            tool.description
+                .as_deref()
+                .unwrap()
+                .contains("untrusted_fields"),
             "{}",
             tool.name
         );
@@ -95,7 +106,10 @@ async fn install_tools_are_refused_without_the_flag() {
     }
     // And nothing happened: the history still has only the seeded entry.
     let h = call(&c, names::LIST_HISTORY, json!({})).await.unwrap();
-    assert_eq!(structured(&h)["data"]["entries"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        structured(&h)["data"]["entries"].as_array().unwrap().len(),
+        1
+    );
     c.cancel().await.unwrap();
 }
 
@@ -143,14 +157,19 @@ async fn read_only_tools_return_the_cli_documents() {
         .as_str()
         .unwrap()
         .to_owned();
-    let d = call(&c, names::GET_DEVICE, json!({"id": gpu_id})).await.unwrap();
+    let d = call(&c, names::GET_DEVICE, json!({"id": gpu_id}))
+        .await
+        .unwrap();
     assert_valid("device", structured(&d));
     assert_eq!(structured(&d)["data"]["updates_checked"], false);
     assert!(structured(&d)["data"]["update"].is_null());
 
     let u = call(&c, names::LIST_UPDATES, json!({})).await.unwrap();
     assert_valid("updates", structured(&u));
-    assert_eq!(structured(&u)["data"]["updates"].as_array().unwrap().len(), 5);
+    assert_eq!(
+        structured(&u)["data"]["updates"].as_array().unwrap().len(),
+        5
+    );
 
     let d = call(&c, names::GET_DEVICE, json!({"id": gpu_id.to_lowercase()}))
         .await
@@ -166,7 +185,9 @@ async fn read_only_tools_return_the_cli_documents() {
 #[tokio::test]
 async fn tool_failures_are_error_results_with_the_error_document() {
     let c = connect(false).await;
-    let r = call(&c, names::GET_DEVICE, json!({"id": "NOPE\\1"})).await.unwrap();
+    let r = call(&c, names::GET_DEVICE, json!({"id": "NOPE\\1"}))
+        .await
+        .unwrap();
     assert_eq!(r.is_error, Some(true));
     let doc = structured(&r);
     assert_valid("error", doc);

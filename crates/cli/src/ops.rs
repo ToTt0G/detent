@@ -37,9 +37,7 @@ pub async fn devices(backend: &dyn Backend) -> Result<Vec<Device>, CliError> {
         .devices()
         .await
         .map_err(|f| CliError::error(format!("Couldn't list devices: {}", f.message)))?;
-    devices.sort_by(|a, b| {
-        (a.category(), a.name.as_str()).cmp(&(b.category(), b.name.as_str()))
-    });
+    devices.sort_by(|a, b| (a.category(), a.name.as_str()).cmp(&(b.category(), b.name.as_str())));
     Ok(devices)
 }
 
@@ -185,7 +183,11 @@ pub fn plan(offers: &[OfferedUpdate], req: &Request) -> Result<BatchPlan, CliErr
             .filter(|o| req.ids.iter().any(|id| id == o.candidate.id.as_str()))
             .map(|o| o.candidate.id.clone())
             .collect();
-        return Ok(batch::plan(offers, &Selection::Only(ids), &SkipSet::default()));
+        return Ok(batch::plan(
+            offers,
+            &Selection::Only(ids),
+            &SkipSet::default(),
+        ));
     }
     if !req.all && req.categories.is_empty() {
         return Err(CliError::usage(
@@ -255,11 +257,20 @@ pub async fn install(
     mut on_event: impl FnMut(InstallEventJson),
 ) -> Result<Installed, CliError> {
     let runner = backend.runner(opts.client)?;
-    let journal_before = backend.journal().ok().and_then(|j| j.entries.last().map(|e| e.id));
+    let journal_before = backend
+        .journal()
+        .ok()
+        .and_then(|j| j.entries.last().map(|e| e.id));
     on_event(InstallEventJson::plan(plan));
 
     let (driver, mut handle) = runner.run(plan.clone());
     let mut retried: HashSet<CandidateId> = HashSet::new();
+    // Items that really started (downloading or later). A failure of an item
+    // that never started means the batch itself didn't start: the person
+    // chose Cancel in Detent's window, refused UAC, or a preflight check
+    // failed. Retrying that automatically would ask the person again, so the
+    // CLI only retries items that failed while being worked on.
+    let mut started: HashSet<CandidateId> = HashSet::new();
     let mut last_progress: Option<Instant> = None;
     let mut report: Option<BatchReport> = None;
     let consume = async {
@@ -269,7 +280,19 @@ pub async fn install(
                 BatchEvent::RestorePoint(s) => {
                     on_event(InstallEventJson::RestorePoint(RestorePointJson::from(&s)));
                 }
-                BatchEvent::Item(v) => on_event(InstallEventJson::item(&v)),
+                BatchEvent::Item(v) => {
+                    if matches!(
+                        v.state,
+                        ItemState::Downloading { .. }
+                            | ItemState::Verifying
+                            | ItemState::Ready
+                            | ItemState::Installing
+                            | ItemState::Done { .. }
+                    ) {
+                        started.insert(v.id.clone());
+                    }
+                    on_event(InstallEventJson::item(&v));
+                }
                 BatchEvent::Progress {
                     downloaded_bytes,
                     total_bytes,
@@ -313,11 +336,15 @@ pub async fn install(
                                     ..
                                 }
                             ) && it.failure_action == Some(FailureAction::Retry);
-                            if retryable && retried.insert(it.id.clone()) {
+                            if retryable
+                                && started.contains(&it.id)
+                                && retried.insert(it.id.clone())
+                            {
                                 on_event(InstallEventJson::Retrying {
                                     id: it.id.to_string(),
                                 });
-                                let _ = handle.control.unbounded_send(Control::Retry(it.id.clone()));
+                                let _ =
+                                    handle.control.unbounded_send(Control::Retry(it.id.clone()));
                                 sent = true;
                             }
                         }
@@ -332,9 +359,8 @@ pub async fn install(
     };
     futures::join!(driver, consume);
 
-    let report = report.ok_or_else(|| {
-        CliError::error("The install stopped without reporting how it ended")
-    })?;
+    let report = report
+        .ok_or_else(|| CliError::error("The install stopped without reporting how it ended"))?;
     let batch = backend.journal().ok().and_then(|j| {
         j.entries
             .iter()
@@ -346,7 +372,10 @@ pub async fn install(
             .map(|e| e.id.0)
     });
     let data = install_data(plan, &report, batch);
-    let exit = if data.summary.failed > 0 {
+    let never_started = started.is_empty() && data.summary.installed == 0;
+    let exit = if never_started && !data.items.is_empty() {
+        Exit::Declined
+    } else if data.summary.failed > 0 {
         Exit::PartialFailure
     } else if data.summary.installed == 0 && data.summary.cancelled > 0 {
         Exit::Declined
@@ -584,7 +613,10 @@ mod tests {
         .unwrap();
         let names: Vec<&str> = p.items.iter().map(|i| i.device_name.as_str()).collect();
         // Network installs after normal drivers.
-        assert_eq!(names, ["Realtek High Definition Audio", "Intel Wi-Fi 6E AX211"]);
+        assert_eq!(
+            names,
+            ["Realtek High Definition Audio", "Intel Wi-Fi 6E AX211"]
+        );
         let e = plan(
             &o,
             &Request {
@@ -675,7 +707,138 @@ mod tests {
         .unwrap();
         assert_eq!(r.exit, Exit::PartialFailure);
         assert_eq!(r.data.summary.failed, 1);
-        assert!(r.data.items[0].message.as_deref().unwrap().contains("0x800f0247"));
+        assert!(
+            r.data.items[0]
+                .message
+                .as_deref()
+                .unwrap()
+                .contains("0x800f0247")
+        );
+    }
+
+    /// A runner whose batch never starts, like the helper client when the
+    /// person chooses Cancel in Detent's window: every item fails (retryable,
+    /// so the app can offer Retry) without any work, then it waits.
+    struct NeverStarts;
+
+    impl detent_core::source::BatchRunner for NeverStarts {
+        fn run(
+            &self,
+            plan: BatchPlan,
+        ) -> (
+            futures::future::BoxFuture<'static, ()>,
+            detent_core::source::BatchHandle,
+        ) {
+            use detent_core::pipeline::{ItemView, Stage, summarize};
+            use futures::FutureExt;
+            let (tx, events) = futures::channel::mpsc::unbounded();
+            let (control, mut rx) = futures::channel::mpsc::unbounded();
+            let items: Vec<ItemView> = plan
+                .items
+                .iter()
+                .map(|o| ItemView {
+                    id: o.candidate.id.clone(),
+                    tier: o.tier,
+                    size_bytes: o.candidate.size_bytes,
+                    state: ItemState::Failed {
+                        stage: Stage::Install,
+                        retryable: true,
+                        message: "You chose Cancel in Detent's confirmation window.".into(),
+                    },
+                    failures: 1,
+                    failure_action: Some(FailureAction::Retry),
+                })
+                .collect();
+            let fut = async move {
+                let report = BatchReport {
+                    summary: summarize(&items),
+                    items: items.clone(),
+                    installed: vec![],
+                    restore_point: None,
+                };
+                let _ = tx.unbounded_send(BatchEvent::Started {
+                    items: items.clone(),
+                });
+                for i in &items {
+                    let _ = tx.unbounded_send(BatchEvent::Item(i.clone()));
+                }
+                let _ = tx.unbounded_send(BatchEvent::Idle(report.clone()));
+                // Any retry here would mean asking the person again.
+                if let Some(c) = rx.next().await {
+                    assert!(matches!(c, Control::Close), "unexpected {c:?}");
+                }
+                let _ = tx.unbounded_send(BatchEvent::Finished(report));
+            }
+            .boxed();
+            (fut, detent_core::source::BatchHandle { events, control })
+        }
+    }
+
+    struct DeclineBackend(FakeBackend);
+
+    impl Backend for DeclineBackend {
+        fn label(&self) -> String {
+            self.0.label()
+        }
+        fn inventory(
+            &self,
+        ) -> Result<std::sync::Arc<dyn detent_core::source::Inventory>, CliError> {
+            self.0.inventory()
+        }
+        fn sources(
+            &self,
+        ) -> Result<Vec<std::sync::Arc<dyn detent_core::source::Source>>, CliError> {
+            self.0.sources()
+        }
+        fn runner(
+            &self,
+            _: ClientKind,
+        ) -> Result<std::sync::Arc<dyn detent_core::source::BatchRunner>, CliError> {
+            Ok(std::sync::Arc::new(NeverStarts))
+        }
+        fn journal(&self) -> Result<detent_core::journal::Journal, CliError> {
+            self.0.journal()
+        }
+        fn rollback<'a>(
+            &'a self,
+            t: &'a detent_core::journal::UndoTarget,
+            c: ClientKind,
+        ) -> futures::future::BoxFuture<'a, Result<detent_core::source::RollbackOutcome, CliError>>
+        {
+            self.0.rollback(t, c)
+        }
+    }
+
+    #[test]
+    fn a_batch_that_never_started_is_not_retried_and_exits_declined() {
+        let b = DeclineBackend(fake());
+        let o = block_on(search(&b)).unwrap().evaluation.offered;
+        let p = plan(
+            &o,
+            &Request {
+                all: true,
+                ..Request::default()
+            },
+        )
+        .unwrap();
+        let mut events = Vec::new();
+        let r = block_on(install(
+            &b,
+            &p,
+            InstallOptions {
+                retry_once: true,
+                client: ClientKind::Cli,
+            },
+            |e| events.push(e),
+        ))
+        .unwrap();
+        assert_eq!(r.exit, Exit::Declined);
+        assert_eq!(r.data.summary.failed, 5);
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, InstallEventJson::Retrying { .. }))
+        );
     }
 
     #[test]

@@ -102,12 +102,22 @@ fn scan_json() {
 
 #[test]
 fn updates_json() {
-    json_doc("updates.json", "updates", &["updates", "--json", "--fake"], Exit::Ok);
+    json_doc(
+        "updates.json",
+        "updates",
+        &["updates", "--json", "--fake"],
+        Exit::Ok,
+    );
 }
 
 #[test]
 fn history_json() {
-    json_doc("history.json", "history", &["history", "--json", "--fake"], Exit::Ok);
+    json_doc(
+        "history.json",
+        "history",
+        &["history", "--json", "--fake"],
+        Exit::Ok,
+    );
 }
 
 #[test]
@@ -182,7 +192,12 @@ fn install_json_lines() {
 #[test]
 fn install_nothing_left_is_ok() {
     let (exit, out, _) = detent(&[
-        "install", "--fake", "--category", "audio", "--skip", "audio",
+        "install",
+        "--fake",
+        "--category",
+        "audio",
+        "--skip",
+        "audio",
     ]);
     assert_eq!(exit, Exit::Ok);
     assert_eq!(out, "Nothing to install.\n");
@@ -203,7 +218,10 @@ fn install_failure_without_retry_exits_3() {
         .to_owned();
     let (exit, out, err) = detent(&["install", &realtek, "--no-retry", "--fake"]);
     assert_eq!(exit, Exit::PartialFailure);
-    assert!(err.contains("Realtek High Definition Audio failed"), "{err}");
+    assert!(
+        err.contains("Realtek High Definition Audio failed"),
+        "{err}"
+    );
     assert!(out.contains("1 failed"), "{out}");
     assert!(out.contains("still on 6.0.9549.1"), "{out}");
 }
@@ -233,5 +251,8 @@ fn human_history() {
 fn human_install() {
     let (exit, out, err) = detent(&["install", "--all", "--fake"]);
     assert_eq!(exit, Exit::Ok);
-    golden(&dir("tests/golden/install-all.txt"), &format!("{err}---\n{out}"));
+    golden(
+        &dir("tests/golden/install-all.txt"),
+        &format!("{err}---\n{out}"),
+    );
 }

@@ -38,7 +38,9 @@ use crate::{
     backend::{Backend, FakeBackend, SystemBackend},
     error::{CliError, Exit},
     ops::{InstallOptions, Request},
-    views::{DeviceJson, Document, Envelope, ErrorData, InstallEventData, InstallEventJson, ScanData},
+    views::{
+        DeviceJson, Document, Envelope, ErrorData, InstallEventData, InstallEventJson, ScanData,
+    },
 };
 
 /// Where output goes. Progress and errors for people go to `err`; results
@@ -174,7 +176,12 @@ async fn command(cli: &Cli, backend: &dyn Backend, io: &mut Io<'_>) -> Result<Ex
             if plan.items.is_empty() {
                 // Not an error: everything asked for was skipped or excluded.
                 if cli.json {
-                    print_doc(io.out, &label, InstallEventData(InstallEventJson::plan(&plan)), false)?;
+                    print_doc(
+                        io.out,
+                        &label,
+                        InstallEventData(InstallEventJson::plan(&plan)),
+                        false,
+                    )?;
                     print_doc(io.out, &label, views::InstallData::empty(), false)?;
                 } else {
                     write(io.out, "Nothing to install.\n")?;

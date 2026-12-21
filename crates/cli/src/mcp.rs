@@ -20,9 +20,8 @@ use detent_ipc::ClientKind;
 use rmcp::{
     ErrorData as McpError, RoleServer, ServerHandler, ServiceExt,
     model::{
-        CallToolRequestParams, CallToolResponse, CallToolResult, Implementation,
-        ListToolsResult, PaginatedRequestParams, ServerCapabilities, ServerConfig, Tool,
-        ToolAnnotations,
+        CallToolRequestParams, CallToolResponse, CallToolResult, Implementation, ListToolsResult,
+        PaginatedRequestParams, ServerCapabilities, ServerConfig, Tool, ToolAnnotations,
     },
     service::RequestContext,
 };
@@ -35,8 +34,8 @@ use crate::{
     error::CliError,
     ops::{self, InstallOptions, Request, Search},
     views::{
-        DeviceData, DeviceJson, Document, Envelope, ErrorData, HistoryData, InstallData,
-        ScanData, UndoData, UpdateJson, UpdatesData,
+        DeviceData, DeviceJson, Document, Envelope, ErrorData, HistoryData, InstallData, ScanData,
+        UndoData, UpdateJson, UpdatesData,
     },
 };
 
@@ -402,11 +401,15 @@ impl ServerHandler for DetentMcp {
         request: CallToolRequestParams,
         _context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, McpError> {
-        self.call(&request.name, request.arguments).await.map(Into::into)
+        self.call(&request.name, request.arguments)
+            .await
+            .map(Into::into)
     }
 
     fn get_tool(&self, name: &str) -> Option<Tool> {
-        self.tools().into_iter().find(|t| t.name == Cow::Borrowed(name))
+        self.tools()
+            .into_iter()
+            .find(|t| t.name == Cow::Borrowed(name))
     }
 }
 

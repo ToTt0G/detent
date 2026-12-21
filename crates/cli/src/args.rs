@@ -159,8 +159,14 @@ mod tests {
 
     #[test]
     fn fake_flag_forms() {
-        assert_eq!(parse(&["--fake", "scan"]).unwrap().fake, Some(FakeSet::Prototype));
-        assert_eq!(parse(&["scan", "--fake"]).unwrap().fake, Some(FakeSet::Prototype));
+        assert_eq!(
+            parse(&["--fake", "scan"]).unwrap().fake,
+            Some(FakeSet::Prototype)
+        );
+        assert_eq!(
+            parse(&["scan", "--fake"]).unwrap().fake,
+            Some(FakeSet::Prototype)
+        );
         assert_eq!(
             parse(&["updates", "--fake=300"]).unwrap().fake,
             Some(FakeSet::Generated(300))
@@ -215,7 +221,10 @@ mod tests {
 
     #[test]
     fn undo_and_mcp() {
-        assert_eq!(parse(&["undo"]).unwrap().command, Command::Undo { batch: None });
+        assert_eq!(
+            parse(&["undo"]).unwrap().command,
+            Command::Undo { batch: None }
+        );
         assert_eq!(
             parse(&["undo", "7"]).unwrap().command,
             Command::Undo { batch: Some(7) }
