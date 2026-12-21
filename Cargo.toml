@@ -15,6 +15,7 @@ members = [
     "crates/sources",
     "crates/depot-proto",
     "crates/depot",
+    "crates/blocklist",
 ]
 default-members = ["crates/core", "crates/ipc", "crates/sdio", "crates/cli"]
 
@@ -35,6 +36,7 @@ detent-winres = { path = "packaging/winres" }
 detent-update = { path = "crates/update" }
 detent-sources = { path = "crates/sources" }
 detent-depot-proto = { path = "crates/depot-proto" }
+detent-blocklist = { path = "crates/blocklist" }
 
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

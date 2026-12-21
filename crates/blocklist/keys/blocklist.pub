@@ -1,0 +1,6 @@
+# Public key(s) for Detent's own driver blocklist, minisign format.
+# The helper accepts detent-blocklist.json only with a .minisig made by the
+# matching secret key (see docs/BLOCKLIST.md).
+#
+# EMPTY: no key has been made yet, so Detent's own list is off. Microsoft's
+# vulnerable driver blocklist is checked either way.

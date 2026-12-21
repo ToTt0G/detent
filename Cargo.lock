@@ -1612,6 +1612,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "detent-blocklist"
+version = "0.2.1"
+dependencies = [
+ "detent-core",
+ "minisign",
+ "minisign-verify",
+ "roxmltree",
+ "serde",
+ "serde_json",
+ "sha1",
+ "sha2",
+ "thiserror 2.0.21",
+ "zip",
+]
+
+[[package]]
 name = "detent-catalog"
 version = "0.2.1"
 dependencies = [
@@ -1724,6 +1740,7 @@ dependencies = [
 name = "detent-helper"
 version = "0.2.1"
 dependencies = [
+ "detent-blocklist",
  "detent-catalog",
  "detent-core",
  "detent-depot-proto",
@@ -1773,6 +1790,7 @@ name = "detent-sources"
 version = "0.2.1"
 dependencies = [
  "aws-lc-rs",
+ "detent-blocklist",
  "detent-catalog",
  "detent-core",
  "detent-depot",
