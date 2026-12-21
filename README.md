@@ -31,7 +31,7 @@ changes nothing until you click. Every change is written to a journal so it
 can be rolled back. No ads, no paid tier, no telemetry.
 
 > **Status: pre-release.** Detent already scans real PCs, and its first real
-> installs are being tested now. [Download the 0.2.0 preview](https://github.com/ToTt0G/detent/releases/latest)
+> installs are being tested now. [Download the 0.2.1 preview](https://github.com/ToTt0G/detent/releases/latest)
 > (`Detent-win.msi`). It is not code-signed yet, so Windows SmartScreen asks
 > first: **More info → Run anyway**. See [Status](#status) for exactly what works.
 
@@ -355,7 +355,7 @@ A detent is the small click that holds a dial in place.
 
 ## Status
 
-Detent is pre-release software. 0.2.0 is a preview for testing.
+Detent is pre-release software. 0.2.1 is a preview for testing.
 
 - **Works today:** scanning a real Windows 11 PC and finding updates (the
   light screenshots on this page are from one), the app, the CLI and MCP
@@ -364,6 +364,8 @@ Detent is pre-release software. 0.2.0 is a preview for testing.
   Microsoft Update Catalog, NVIDIA, AMD, Intel, Dell, HP, Lenovo, ASUS and
   the SDIO driver packs. A self-hosted [driver server](docs/DEPOT.md) is
   optional.
+- **Fixed in 0.2.1:** in 0.1.0 and 0.2.0, installing stopped at an Install /
+  Cancel window that Windows kept hidden.
 - **Being tested now:** the first real installs and rollbacks through the
   elevated helper, one driver at a time, on real hardware.
 - **Not there yet:** code signing, winget, the signed
