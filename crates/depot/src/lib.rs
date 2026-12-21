@@ -8,3 +8,4 @@ pub mod bundle;
 pub mod config;
 pub mod source;
 pub mod sources;
+pub mod store;
