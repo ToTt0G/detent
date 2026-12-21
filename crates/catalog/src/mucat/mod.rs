@@ -666,8 +666,17 @@ fn candidate(
         signer: SignerClass::Whql,
         match_rank: d.match_rank_of(hit),
         // The catalog names a class ("Video"), not a GUID; `verify` reads
-        // the INF's.
-        class_guid: None,
+        // the INF's. The one exception is `Extension` (as in the WU
+        // source): the update adds an extension INF instead of replacing
+        // the function driver. The helper refuses a package whose INF
+        // class disagrees with this claim.
+        class_guid: det
+            .driver_class
+            .as_deref()
+            .filter(|c| c.trim().eq_ignore_ascii_case("Extension"))
+            .and_then(|_| {
+                detent_core::ids::ClassGuid::new(detent_core::device::EXTENSION_CLASS_GUID).ok()
+            }),
         title: UntrustedText::new(if det.title.is_empty() {
             row_title
         } else {
@@ -1039,6 +1048,40 @@ mod tests {
             "stops asking: {}",
             t.requests().len()
         );
+    }
+
+    #[test]
+    fn an_extension_update_is_offered_as_an_extension() {
+        let d = device(&[r"PCI\VEN_8086&DEV_A780"], &[], None);
+        let hit = HardwareId::new(r"PCI\VEN_8086&DEV_A780").unwrap();
+        let u = UpdateId::new("764a9445-cb87-4b73-9d7d-c23b4654d2e9").unwrap();
+        let mut det = Details {
+            driver_class: Some("Extension".into()),
+            hardware_ids: vec![hit.clone()],
+            ..Details::default()
+        };
+        let c = candidate(
+            &d,
+            &u,
+            "Intel - Extension - 31.0.101.5590",
+            None,
+            None,
+            &det,
+            &hit,
+        );
+        assert!(c.is_extension());
+        det.driver_class = Some("Display".into());
+        let c = candidate(
+            &d,
+            &u,
+            "Intel - Display - 31.0.101.5590",
+            None,
+            None,
+            &det,
+            &hit,
+        );
+        assert!(!c.is_extension());
+        assert_eq!(c.class_guid, None);
     }
 
     fn candidate_for(update: &str, hwid: &str) -> Candidate {
