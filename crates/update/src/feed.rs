@@ -6,6 +6,9 @@
 //! must be present (we never fall back to SHA-1), versions only go up.
 
 use minisign_verify::{PublicKey, Signature};
+
+/// The minisign public-key type [`verify_feed`] takes.
+pub use minisign_verify::PublicKey as VerifyKey;
 use semver::Version;
 use serde::Deserialize;
 
