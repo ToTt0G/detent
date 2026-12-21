@@ -1345,6 +1345,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "detent-depot"
+version = "0.1.0"
+dependencies = [
+ "detent-core",
+ "detent-depot-proto",
+ "futures",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
+name = "detent-depot-proto"
+version = "0.1.0"
+dependencies = [
+ "detent-core",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "detent-helper"
 version = "0.1.0"
 dependencies = [
