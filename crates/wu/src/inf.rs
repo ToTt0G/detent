@@ -402,7 +402,10 @@ pub struct PackageMembers {
 /// is missing, a named path is not a regular file, or a name would leave
 /// the package.
 pub fn package_members(inf_path: &std::path::Path) -> Result<PackageMembers, String> {
-    let meta = std::fs::metadata(inf_path).map_err(|e| format!("{}: {e}", inf_path.display()))?;
+    // Not followed: a link would let the files checked differ from the
+    // package's own.
+    let meta =
+        std::fs::symlink_metadata(inf_path).map_err(|e| format!("{}: {e}", inf_path.display()))?;
     if !meta.is_file() || meta.len() > MAX_INF_BYTES as u64 {
         return Err(format!("{} is not a usable INF file", inf_path.display()));
     }
@@ -416,18 +419,14 @@ pub fn package_members(inf_path: &std::path::Path) -> Result<PackageMembers, Str
     })?;
     let catalog_rel = safe_components(&catalog_name)
         .ok_or_else(|| format!("unsafe catalog name {catalog_name:?}"))?;
-    let catalog = catalog_rel.iter().fold(dir.to_path_buf(), |p, c| p.join(c));
-    if !catalog.is_file() {
-        return Err(format!("the catalog {catalog_name} is not in the package"));
-    }
+    let catalog = plain_file(dir, &catalog_rel)?
+        .ok_or_else(|| format!("the catalog {catalog_name} is not in the package"))?;
     let mut members = vec![inf_path.to_path_buf()];
     let mut missing = Vec::new();
     for rel in source_files(&inf).map_err(|n| format!("{n:?} would leave the package"))? {
-        let path = rel.iter().fold(dir.to_path_buf(), |p, c| p.join(c));
-        match std::fs::symlink_metadata(&path) {
-            Err(_) => missing.push(rel.join("\\")),
-            Ok(m) if m.is_file() => members.push(path),
-            Ok(_) => return Err(format!("{} is not a regular file", rel.join("\\"))),
+        match plain_file(dir, &rel)? {
+            None => missing.push(rel.join("\\")),
+            Some(path) => members.push(path),
         }
     }
     Ok(PackageMembers {
@@ -435,6 +434,24 @@ pub fn package_members(inf_path: &std::path::Path) -> Result<PackageMembers, Str
         members,
         missing,
     })
+}
+
+/// `rel` below `dir`, if it is there: a regular file reached through real
+/// folders only. A link or junction anywhere on the way, or a folder where
+/// the file should be, is an error; it would lead outside the package.
+fn plain_file(dir: &std::path::Path, rel: &[String]) -> Result<Option<std::path::PathBuf>, String> {
+    let mut path = dir.to_path_buf();
+    for (i, c) in rel.iter().enumerate() {
+        path.push(c);
+        let Ok(m) = std::fs::symlink_metadata(&path) else {
+            return Ok(None);
+        };
+        let leaf = i + 1 == rel.len();
+        if m.file_type().is_symlink() || (leaf && !m.is_file()) || (!leaf && !m.is_dir()) {
+            return Err(format!("{} is not a regular file", rel.join("\\")));
+        }
+    }
+    Ok((!rel.is_empty()).then_some(path))
 }
 
 /// The INF names (e.g. `oem77.inf`) in `DEVPKEY_Device_ExtendedConfigurationIds`
@@ -645,6 +662,35 @@ DiskName = "SteelSeries ""Disk"""
                 .unwrap_err()
                 .contains("no catalog")
         );
+        // Links are not followed: not for a folder on the way, the catalog
+        // or the INF itself.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            std::fs::remove_dir(dir.join("quoted name.sys")).unwrap();
+            let outside = dir.join("outside");
+            std::fs::create_dir_all(&outside).unwrap();
+            std::fs::write(outside.join("ssext.dll"), b"other").unwrap();
+            std::fs::remove_dir_all(dir.join("x64")).unwrap();
+            symlink(&outside, dir.join("x64")).unwrap();
+            let err = package_members(&dir.join("ext.inf")).unwrap_err();
+            assert!(err.contains("not a regular file"), "{err}");
+            std::fs::remove_file(dir.join("x64")).unwrap();
+            std::fs::create_dir(dir.join("x64")).unwrap();
+            std::fs::write(dir.join("x64").join("ssext.dll"), b"dll").unwrap();
+            assert!(package_members(&dir.join("ext.inf")).is_ok());
+            std::fs::rename(dir.join("ssext64.cat"), outside.join("ssext64.cat")).unwrap();
+            symlink(outside.join("ssext64.cat"), dir.join("ssext64.cat")).unwrap();
+            assert!(package_members(&dir.join("ext.inf")).is_err());
+            std::fs::remove_file(dir.join("ssext64.cat")).unwrap();
+            std::fs::rename(outside.join("ssext64.cat"), dir.join("ssext64.cat")).unwrap();
+            symlink(dir.join("ext.inf"), dir.join("link.inf")).unwrap();
+            assert!(
+                package_members(&dir.join("link.inf"))
+                    .unwrap_err()
+                    .contains("not a usable INF")
+            );
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
