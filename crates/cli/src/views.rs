@@ -1326,8 +1326,32 @@ impl Document for SourcesData {
     fn sanitize(&mut self) {}
 }
 
-/// The JSON Schema of every document, as `(file stem, schema)`. These are
-/// the files in `crates/cli/schema/v1/`; a golden test keeps them current.
+/// `v` with every object's keys in sorted order. `serde_json` keeps
+/// insertion order when another crate in the build turns on its
+/// `preserve_order` feature (the app's UI toolkit does), so the schemas are
+/// sorted explicitly to come out the same either way.
+fn sorted_keys(v: serde_json::Value) -> serde_json::Value {
+    match v {
+        serde_json::Value::Object(o) => {
+            let mut entries: Vec<_> = o.into_iter().collect();
+            entries.sort_by(|a, b| a.0.cmp(&b.0));
+            serde_json::Value::Object(
+                entries
+                    .into_iter()
+                    .map(|(k, v)| (k, sorted_keys(v)))
+                    .collect(),
+            )
+        }
+        serde_json::Value::Array(a) => {
+            serde_json::Value::Array(a.into_iter().map(sorted_keys).collect())
+        }
+        other => other,
+    }
+}
+
+/// The JSON Schema of every document, as `(file stem, schema)`, keys
+/// sorted. These are the files in `crates/cli/schema/v1/`; a golden test
+/// keeps them current.
 #[must_use]
 pub fn schemas() -> Vec<(&'static str, serde_json::Value)> {
     fn one<T: Document>(stem: &'static str) -> (&'static str, serde_json::Value) {
@@ -1339,7 +1363,7 @@ pub fn schemas() -> Vec<(&'static str, serde_json::Value)> {
                 format!("detent --json: {stem} (schema_version {SCHEMA_VERSION})").into(),
             );
         }
-        (stem, v)
+        (stem, sorted_keys(v))
     }
     vec![
         one::<ScanData>("scan"),
@@ -1360,6 +1384,28 @@ pub fn schemas() -> Vec<(&'static str, serde_json::Value)> {
 mod tests {
     use super::*;
     use detent_core::fake::FakeScenario;
+
+    #[test]
+    fn schemas_have_sorted_keys_whatever_serde_json_keeps() {
+        fn sorted(v: &serde_json::Value) -> bool {
+            match v {
+                serde_json::Value::Object(o) => {
+                    o.keys().zip(o.keys().skip(1)).all(|(a, b)| a < b) && o.values().all(sorted)
+                }
+                serde_json::Value::Array(a) => a.iter().all(sorted),
+                _ => true,
+            }
+        }
+        for (stem, s) in schemas() {
+            assert!(sorted(&s), "{stem}");
+        }
+        // Arrays keep their order (an enum's values, `required`).
+        let v = sorted_keys(serde_json::json!({"b": [3, 1, {"z": 1, "a": 2}], "a": 1}));
+        assert_eq!(
+            serde_json::to_string(&v).unwrap(),
+            r#"{"a":1,"b":[3,1,{"a":2,"z":1}]}"#
+        );
+    }
 
     #[test]
     fn untrusted_paths_point_at_strings_in_the_schema() {
