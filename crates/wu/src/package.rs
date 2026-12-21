@@ -15,6 +15,11 @@
 //! the signer certificate Windows returns (its EKUs: WHQL, attestation, or
 //! Windows component), never taken from the candidate.
 //!
+//! Revocation is checked for the whole chain except the root. Offline (or
+//! with the CRL server down) Windows cannot tell, and the check repeats
+//! without revocation, like PnP's own install-time check; a revoked
+//! certificate fails.
+//!
 //! # Install ([`install_on_device`], [`install_extension`])
 //!
 //! - **Function driver for one device** (the device Detent listed):
@@ -54,7 +59,7 @@ use windows::{
             SetupDiGetDeviceInstallParamsW, SetupDiGetSelectedDriverW, SetupDiSelectBestCompatDrv,
             SetupDiSetDeviceInstallParamsW, SetupGetInfDriverStoreLocationW,
         },
-        Foundation::{HANDLE, HWND},
+        Foundation::{HANDLE, HWND, INVALID_HANDLE_VALUE},
         Security::{
             Cryptography::{
                 CERT_CONTEXT, CTL_USAGE,
@@ -66,9 +71,10 @@ use windows::{
             },
             WinTrust::{
                 DRIVER_ACTION_VERIFY, DRIVER_VER_INFO, DRIVER_VER_MAJORMINOR,
-                WINTRUST_CATALOG_INFO, WINTRUST_DATA, WINTRUST_DATA_0, WTD_CHOICE_CATALOG,
-                WTD_REVOKE_NONE, WTD_STATEACTION_CLOSE, WTD_STATEACTION_VERIFY, WTD_UI_NONE,
-                WinVerifyTrust,
+                WINTRUST_CATALOG_INFO, WINTRUST_DATA, WINTRUST_DATA_0,
+                WINTRUST_DATA_PROVIDER_FLAGS, WTD_CHOICE_CATALOG,
+                WTD_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT, WTD_REVOKE_NONE, WTD_REVOKE_WHOLECHAIN,
+                WTD_STATEACTION_CLOSE, WTD_STATEACTION_VERIFY, WTD_UI_NONE, WinVerifyTrust,
             },
         },
     },
@@ -189,25 +195,58 @@ fn ekus(cert: *const CERT_CONTEXT) -> Vec<String> {
     if unsafe { CertGetEnhancedKeyUsage(cert, 0, Some(usage), &raw mut len) }.is_err() {
         return Vec::new();
     }
-    // SAFETY: Windows filled a CTL_USAGE whose pointers point into `buf`.
+    let len = len as usize;
+    if len < size_of::<CTL_USAGE>() || len > words * size_of::<usize>() {
+        return Vec::new();
+    }
+    // SAFETY: Windows filled a CTL_USAGE (the buffer is at least that big)
+    // whose pointers point into `buf`.
     let usage = unsafe { &*usage };
-    (0..usage.cUsageIdentifier as usize)
+    // No more entries than the pointer array after the header could hold.
+    let room = (len - size_of::<CTL_USAGE>()) / size_of::<usize>();
+    let count = (usage.cUsageIdentifier as usize).min(room);
+    if count == 0 || usage.rgpszUsageIdentifier.is_null() {
+        return Vec::new();
+    }
+    (0..count)
         .filter_map(|i| {
-            // SAFETY: `i` < cUsageIdentifier; each entry is a NUL-terminated ANSI OID.
+            // SAFETY: `i` < count, within the array Windows wrote.
             let p = unsafe { *usage.rgpszUsageIdentifier.add(i) };
-            // SAFETY: as above.
+            if p.is_null() {
+                return None;
+            }
+            // SAFETY: a NUL-terminated ANSI OID inside `buf`.
             unsafe { p.to_string() }.ok()
         })
         .collect()
 }
 
+/// `WinVerifyTrust` results that only mean "revocation unknown": no network,
+/// or the CRL server did not answer (`CERT_E_REVOCATION_FAILURE`,
+/// `CRYPT_E_REVOCATION_OFFLINE`, `CRYPT_E_NO_REVOCATION_CHECK`).
+const REVOCATION_UNKNOWN: [u32; 3] = [0x800B_010E, 0x8009_2013, 0x8009_2012];
+/// A certificate on the chain is revoked (`CRYPT_E_REVOKED`, `CERT_E_REVOKED`).
+const REVOKED: [u32; 2] = [0x8009_2010, 0x800B_010C];
+
+fn hresult(status: i32) -> u32 {
+    u32::from_ne_bytes(status.to_ne_bytes())
+}
+
 /// Checks that `member` hashes into `catalog` and that the catalog has a
 /// valid Microsoft driver signature for this OS. Returns the signer class
 /// from the signer certificate.
+///
+/// Revocation: checked for the whole chain except the root while `*online`
+/// (Windows' own CRL cache and URL timeouts apply). When Windows cannot
+/// tell (offline, CRL server down) the check is repeated without it, which
+/// is what PnP's own install-time check does, and `*online` is cleared so
+/// the package's other files do not wait on the network again. A revoked
+/// certificate always fails.
 fn verify_member(
     catalog: &Path,
     member: &Path,
-    (major, minor, build): (u32, u32, u32),
+    os: (u32, u32, u32),
+    online: &mut bool,
 ) -> Result<SignerClass, Failure> {
     let file = std::fs::File::open(member)
         .map_err(|e| verification(format!("{} could not be read: {e}", member.display())))?;
@@ -220,16 +259,71 @@ fn verify_member(
     for alg in ["SHA256", "SHA1"] {
         let admin = CatAdmin::new(alg)?;
         let mut hash = admin.hash(&file)?;
-        let tag = HSTRING::from(hex_upper(&hash));
+        let target = Member {
+            catalog: &cat,
+            path: &path,
+            file: &file,
+            admin: &admin,
+        };
+        let (mut status, mut signer) = target.trust(&mut hash, os, *online);
+        if *online && REVOCATION_UNKNOWN.contains(&hresult(status)) {
+            *online = false;
+            (status, signer) = target.trust(&mut hash, os, false);
+        }
+        if status == 0 {
+            return Ok(signer.unwrap_or(SignerClass::Unknown));
+        }
+        if REVOKED.contains(&hresult(status)) {
+            return Err(verification(format!(
+                "a certificate the package's signature relies on has been revoked (0x{:08X})",
+                hresult(status)
+            )));
+        }
+        last = status;
+    }
+    let code = u32::from_ne_bytes(last.to_ne_bytes());
+    Err(verification(match code {
+        // TRUST_E_NOSIGNATURE, CRYPT_E_NOT_FOUND-like "not a member" results.
+        0x800B_0100 | 0x8009_2004 | 0x800B_0003 => {
+            format!("{name} is not covered by the package's signed catalog (0x{code:08X})")
+        }
+        0x800B_0109 => {
+            format!("the package's catalog is not signed by Microsoft for drivers (0x{code:08X})")
+        }
+        0xE000_0244 | 0x800B_0101 => {
+            format!("the package's signature is not valid for this Windows version (0x{code:08X})")
+        }
+        _ => format!("{name}: the driver signature check failed (0x{code:08X})"),
+    }))
+}
+
+/// One file to check against a catalog ([`verify_member`]).
+struct Member<'a> {
+    catalog: &'a HSTRING,
+    path: &'a HSTRING,
+    file: &'a std::fs::File,
+    admin: &'a CatAdmin,
+}
+
+impl Member<'_> {
+    /// One `WinVerifyTrust` call with the driver policy: the status, and
+    /// the signer class when it succeeded.
+    fn trust(
+        &self,
+        hash: &mut [u8],
+        (major, minor, build): (u32, u32, u32),
+        revocation: bool,
+    ) -> (i32, Option<SignerClass>) {
+        let tag = HSTRING::from(hex_upper(hash));
         let mut cat_info = WINTRUST_CATALOG_INFO {
             cbStruct: u32::try_from(size_of::<WINTRUST_CATALOG_INFO>()).unwrap_or(0),
-            pcwszCatalogFilePath: PCWSTR(cat.as_ptr()),
+            pcwszCatalogFilePath: PCWSTR(self.catalog.as_ptr()),
             pcwszMemberTag: PCWSTR(tag.as_ptr()),
-            pcwszMemberFilePath: PCWSTR(path.as_ptr()),
-            hMemberFile: HANDLE(file.as_raw_handle()),
+            pcwszMemberFilePath: PCWSTR(self.path.as_ptr()),
+            hMemberFile: HANDLE(self.file.as_raw_handle()),
             pbCalculatedFileHash: hash.as_mut_ptr(),
             cbCalculatedFileHash: u32::try_from(hash.len()).unwrap_or(0),
-            hCatAdmin: admin.0,
+            hCatAdmin: self.admin.0,
             ..Default::default()
         };
         let mut ver = DRIVER_VER_INFO {
@@ -253,7 +347,16 @@ fn verify_member(
             cbStruct: u32::try_from(size_of::<WINTRUST_DATA>()).unwrap_or(0),
             pPolicyCallbackData: (&raw mut ver).cast(),
             dwUIChoice: WTD_UI_NONE,
-            fdwRevocationChecks: WTD_REVOKE_NONE,
+            fdwRevocationChecks: if revocation {
+                WTD_REVOKE_WHOLECHAIN
+            } else {
+                WTD_REVOKE_NONE
+            },
+            dwProvFlags: if revocation {
+                WTD_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT
+            } else {
+                WINTRUST_DATA_PROVIDER_FLAGS(0)
+            },
             dwUnionChoice: WTD_CHOICE_CATALOG,
             Anonymous: WINTRUST_DATA_0 {
                 pCatalog: &raw mut cat_info,
@@ -262,10 +365,11 @@ fn verify_member(
             ..Default::default()
         };
         let mut action = DRIVER_ACTION_VERIFY;
+        // No window: there is no interactive user to ask.
+        let no_ui = HWND(INVALID_HANDLE_VALUE.0);
         // SAFETY: every pointer in `data` (catalog info, strings, hash,
         // version info) lives until after the CLOSE call below.
-        let status =
-            unsafe { WinVerifyTrust(HWND::default(), &raw mut action, (&raw mut data).cast()) };
+        let status = unsafe { WinVerifyTrust(no_ui, &raw mut action, (&raw mut data).cast()) };
         let signer = if status == 0 && !ver.pcSignerCertContext.is_null() {
             Some(crate::parse::signer_from_ekus(&ekus(
                 ver.pcSignerCertContext,
@@ -279,26 +383,9 @@ fn verify_member(
         }
         data.dwStateAction = WTD_STATEACTION_CLOSE;
         // SAFETY: closes the state opened by the VERIFY call above.
-        let _ = unsafe { WinVerifyTrust(HWND::default(), &raw mut action, (&raw mut data).cast()) };
-        if status == 0 {
-            return Ok(signer.unwrap_or(SignerClass::Unknown));
-        }
-        last = status;
+        let _ = unsafe { WinVerifyTrust(no_ui, &raw mut action, (&raw mut data).cast()) };
+        (status, signer)
     }
-    let code = u32::from_ne_bytes(last.to_ne_bytes());
-    Err(verification(match code {
-        // TRUST_E_NOSIGNATURE, CRYPT_E_NOT_FOUND-like "not a member" results.
-        0x800B_0100 | 0x8009_2004 | 0x800B_0003 => {
-            format!("{name} is not covered by the package's signed catalog (0x{code:08X})")
-        }
-        0x800B_0109 => {
-            format!("the package's catalog is not signed by Microsoft for drivers (0x{code:08X})")
-        }
-        0xE000_0244 | 0x800B_0101 => {
-            format!("the package's signature is not valid for this Windows version (0x{code:08X})")
-        }
-        _ => format!("{name}: the driver signature check failed (0x{code:08X})"),
-    }))
 }
 
 /// Verifies every member against `catalog` (see the module docs). All
@@ -311,9 +398,10 @@ pub(crate) fn verify_signature(
         return Err(verification("the package names no files to check"));
     }
     let os = os_version();
+    let mut online = true;
     let mut class: Option<SignerClass> = None;
     for m in members {
-        let c = verify_member(catalog, m, os)?;
+        let c = verify_member(catalog, m, os, &mut online)?;
         match class {
             None => class = Some(c),
             Some(prev) if prev == c => {}
