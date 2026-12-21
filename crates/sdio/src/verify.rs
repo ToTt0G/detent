@@ -186,13 +186,26 @@ fn resolve(dir: &Path, rel: &str) -> Result<PathBuf, PackError> {
     let rel_path = safe_relative(rel.trim_end_matches('\\'))
         .ok_or_else(|| PackError::Mismatch(format!("unsafe path {rel:?} in index")))?;
     let mut cur = dir.to_owned();
-    for comp in &rel_path {
+    let last = rel_path.iter().count().saturating_sub(1);
+    for (i, comp) in rel_path.iter().enumerate() {
         let want = comp.to_string_lossy().to_lowercase();
         let found = fs::read_dir(&cur)
             .map_err(|e| PackError::io(&cur, e))?
             .filter_map(Result::ok)
             .find(|e| e.file_name().to_string_lossy().to_lowercase() == want)
             .ok_or_else(|| PackError::Mismatch(format!("{rel} is not in the extracted package")))?;
+        // A folder on the way must be a real one: a link (or junction)
+        // would lead outside the package.
+        if i < last {
+            let kind = found
+                .file_type()
+                .map_err(|e| PackError::io(found.path(), e))?;
+            if !kind.is_dir() || kind.is_symlink() {
+                return Err(PackError::Mismatch(format!(
+                    "{rel} is not inside a plain folder of the package"
+                )));
+            }
+        }
         cur = found.path();
     }
     let meta = fs::symlink_metadata(&cur).map_err(|e| PackError::io(&cur, e))?;
@@ -378,6 +391,21 @@ pub(crate) mod tests {
             provider: Some("Acme".into()),
             class_guid: ClassGuid::new("{4d36e972-e325-11ce-bfc1-08002be10318}").ok(),
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_folder_on_the_way_is_refused() {
+        let d = setup("linkdir", INF, "2:10.0");
+        let outside = temp_dir("linkdir-out");
+        fs::create_dir_all(outside.join("x64")).unwrap();
+        fs::write(outside.join("x64/net.inf"), INF).unwrap();
+        std::os::unix::fs::symlink(&outside, d.join("evil")).unwrap();
+        assert!(resolve(&d, "acme\\x64\\net.inf").is_ok());
+        let err = resolve(&d, "evil\\x64\\net.inf").unwrap_err().to_string();
+        assert!(err.contains("plain folder"), "{err}");
+        let _ = fs::remove_dir_all(d);
+        let _ = fs::remove_dir_all(outside);
     }
 
     fn setup(tag: &str, inf: &str, cat_attr: &str) -> PathBuf {
