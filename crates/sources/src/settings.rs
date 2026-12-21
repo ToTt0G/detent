@@ -84,6 +84,27 @@ impl SourceSettings {
     pub fn packs_on(&self) -> bool {
         self.driver_packs && !self.pack_folders.is_empty()
     }
+
+    /// The picked pack folders that are not on `trusted`, the elevated
+    /// helper's own list (`detent_ipc::files::read_pack_folders`). Scans
+    /// still offer their drivers, but the helper installs only from its
+    /// list: send the whole picked list with
+    /// `HelperClient::set_pack_folders` (the person approves the new
+    /// folders in the helper's window) when one is picked.
+    #[must_use]
+    pub fn untrusted_pack_folders(&self, trusted: &[PathBuf]) -> Vec<PathBuf> {
+        let norm = |p: &PathBuf| {
+            p.to_string_lossy()
+                .replace('/', "\\")
+                .trim_end_matches('\\')
+                .to_lowercase()
+        };
+        self.pack_folders
+            .iter()
+            .filter(|p| !trusted.iter().any(|t| norm(t) == norm(p)))
+            .cloned()
+            .collect()
+    }
 }
 
 /// Which NVIDIA drivers to look for.
@@ -286,5 +307,18 @@ mod tests {
         assert!(s.packs_on());
         s.driver_packs = false;
         assert!(!s.packs_on());
+    }
+
+    #[test]
+    fn untrusted_pack_folders_are_the_picked_ones_off_the_helpers_list() {
+        let s = SourceSettings {
+            pack_folders: vec![PathBuf::from(r"C:\SDIO"), PathBuf::from(r"D:\Packs")],
+            ..SourceSettings::default()
+        };
+        assert_eq!(
+            s.untrusted_pack_folders(&[PathBuf::from(r"c:\sdio\")]),
+            [PathBuf::from(r"D:\Packs")]
+        );
+        assert_eq!(s.untrusted_pack_folders(&[]).len(), 2);
     }
 }

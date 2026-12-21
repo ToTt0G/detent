@@ -45,11 +45,28 @@ pub enum ResolveError {
     #[error("{0}")]
     Source(Failure),
     /// Items no source offers any more.
-    #[error("{} of the requested drivers are no longer offered; scan again", .0.len())]
+    #[error("{}", not_found_text(.0))]
     NotFound(Vec<InstallItem>),
     /// Items policy refuses, with the reason for each.
     #[error("Detent's helper refused: {}", policy_text(.0))]
     Policy(Vec<(String, RejectReason)>),
+}
+
+fn not_found_text(missing: &[InstallItem]) -> String {
+    let mut t = format!(
+        "{} of the requested drivers are no longer offered; scan again",
+        missing.len()
+    );
+    if missing
+        .iter()
+        .any(|i| matches!(i, InstallItem::InstallPackDriver { .. }))
+    {
+        t.push_str(
+            ". Driver packs install only from folders Detent's helper has been allowed \
+             to use (add the folder again in Settings → Driver packs)",
+        );
+    }
+    t
 }
 
 fn policy_text(v: &[(String, RejectReason)]) -> String {
@@ -339,13 +356,13 @@ mod tests {
         let e = run(FakeScenario::prototype(), &items, PolicyOptions::default()).unwrap_err();
         assert!(matches!(e, ResolveError::NotFound(ref v) if v.len() == 1));
         assert_eq!(e.to_ipc().code, ErrorCode::NotFound);
+        assert!(!e.to_string().contains("Driver packs"));
         let items = [InstallItem::InstallPackDriver {
             manifest_id: ManifestId::new("nope").unwrap(),
         }];
-        assert!(matches!(
-            run(FakeScenario::prototype(), &items, PolicyOptions::default()),
-            Err(ResolveError::NotFound(_))
-        ));
+        let e = run(FakeScenario::prototype(), &items, PolicyOptions::default()).unwrap_err();
+        assert!(matches!(e, ResolveError::NotFound(_)));
+        assert!(e.to_string().contains("Settings → Driver packs"), "{e}");
     }
 
     #[test]

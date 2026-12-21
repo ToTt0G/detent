@@ -470,7 +470,10 @@ mod tests {
         assert!(m.skipped[0].starts_with("oem99.inf"), "{:?}", m.skipped);
         let pkg = dir.join("data/backups/20261223-042640/oem147");
         assert!(pkg.join("vendor.inf").is_file() && pkg.join("sub/vendor.sys").is_file());
-        assert_eq!(files::list_backups(&b.data_dir), std::slice::from_ref(&info));
+        assert_eq!(
+            files::list_backups(&b.data_dir),
+            std::slice::from_ref(&info)
+        );
 
         // Within a minute: refused. Later: allowed, and only three are kept.
         let again = futures::executor::block_on(b.make(
