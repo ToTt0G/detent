@@ -256,6 +256,28 @@ fn hresult(status: i32) -> u32 {
 /// only these warrant trying the fallback hash algorithm (`SHA1`).
 const NOT_A_MEMBER: [u32; 3] = [0x800B_0100, 0x8009_2004, 0x800B_0003];
 
+/// `TRUST_E_NO_SIGNER_CERT`: what the SHA256 lookup answers for an older
+/// SHA1-only catalog (STLink, Arduino packages). The SHA1 check then gives
+/// the real verdict (e.g. 0x800B0109, not signed by Microsoft for drivers).
+const NO_SIGNER_CERT: u32 = 0x8009_6002;
+
+/// Whether a failed check with one hash algorithm is worth repeating with
+/// the next: the hash was not in the catalog, or the catalog may be signed
+/// for the other algorithm only.
+fn try_next_hash(code: u32) -> bool {
+    NOT_A_MEMBER.contains(&code) || code == NO_SIGNER_CERT
+}
+
+/// The error to report after trying `next` following `last` (0: none yet):
+/// a later "not a member" never hides an earlier, more telling failure.
+fn telling_error(last: u32, next: u32) -> u32 {
+    if last != 0 && NOT_A_MEMBER.contains(&next) {
+        last
+    } else {
+        next
+    }
+}
+
 /// Checks that `member` hashes into `catalog` and that the catalog has a
 /// valid Microsoft driver signature for this OS. Returns the signer class
 /// from the signer certificate.
@@ -280,7 +302,7 @@ fn verify_member(
         .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
     let cat = HSTRING::from(catalog.as_os_str());
     let path = HSTRING::from(member.as_os_str());
-    let mut last = 0i32;
+    let mut last = 0u32;
     for admin in admins {
         let mut hash = admin.hash(&mut file)?;
         let target = Member {
@@ -303,16 +325,15 @@ fn verify_member(
                 "a certificate the package's signature relies on has been revoked (0x{code:08X})"
             )));
         }
-        last = status;
+        last = telling_error(last, code);
         // If the hash matched the catalog and the catalog signature itself
         // failed (e.g. untrusted root 0x800B0109 or wrong OS 0x47F), stop
-        // now so the fallback hash algorithm cannot overwrite the real error
-        // with "not a member".
-        if !NOT_A_MEMBER.contains(&code) {
+        // now: the fallback hash algorithm can't change that verdict.
+        if !try_next_hash(code) {
             break;
         }
     }
-    let code = hresult(last);
+    let code = last;
     Err(verification(match code {
         0x800B_0100 | 0x8009_2004 | 0x800B_0003 => {
             format!("{name} is not covered by the package's signed catalog (0x{code:08X})")
@@ -759,4 +780,24 @@ pub(crate) fn driver_store_inf(published: &str) -> Result<std::path::PathBuf, Fa
     Ok(std::path::PathBuf::from(String::from_utf16_lossy(
         &buf[..n],
     )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{NO_SIGNER_CERT, telling_error, try_next_hash};
+
+    #[test]
+    fn an_older_sha1_catalog_gets_its_sha1_verdict() {
+        // SHA256 lookup: no signer cert; SHA1 check: untrusted root.
+        assert!(try_next_hash(NO_SIGNER_CERT));
+        let last = telling_error(0, NO_SIGNER_CERT);
+        assert_eq!(telling_error(last, 0x800B_0109), 0x800B_0109);
+        // SHA1 says only "not a member": the first failure stands.
+        assert_eq!(telling_error(last, 0x800B_0100), NO_SIGNER_CERT);
+        // A real catalog verdict ends the search.
+        assert!(!try_next_hash(0x800B_0109));
+        assert!(!try_next_hash(0x0000_047F));
+        assert!(try_next_hash(0x800B_0100));
+        assert_eq!(telling_error(0, 0x800B_0100), 0x800B_0100);
+    }
 }
