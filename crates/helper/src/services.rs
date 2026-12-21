@@ -17,8 +17,8 @@ use std::sync::{
 };
 
 use detent_core::{
-    device::{Candidate, CandidateSource, Device},
-    fake::{FakeConfig, FakeScenario},
+    device::{Candidate, CandidateSource, Device, InstalledDriver},
+    fake::{FakeConfig, FakeInstaller, FakeScenario},
     ids::DeviceInstanceId,
     journal::{RestorePointStatus, RollbackMethod},
     policy::{Blocklist, PolicyOptions},
@@ -184,7 +184,10 @@ impl Services {
         let (inventory, sources, installer) = FakeScenario::prototype().into_fakes(cfg);
         let inventory: Arc<dyn Inventory> = inventory;
         Self {
-            devices: Arc::new(InventoryReader(inventory.clone())),
+            devices: Arc::new(FakeDeviceReader {
+                inventory: InventoryReader(inventory.clone()),
+                installer: installer.clone(),
+            }),
             inventory,
             sources,
             lookups: Vec::new(),
@@ -199,6 +202,28 @@ impl Services {
             pack_folders: Arc::new(MemoryPackFolders::default()),
             backups: None,
         }
+    }
+}
+
+/// The fake PC's devices with the driver the fake installer has bound now,
+/// so read-backs after installs and rollbacks see what changed, as on
+/// Windows.
+struct FakeDeviceReader {
+    inventory: InventoryReader,
+    installer: Arc<FakeInstaller>,
+}
+
+impl DeviceReader for FakeDeviceReader {
+    fn read(&self, id: &DeviceInstanceId) -> BoxFuture<'_, Result<Option<Device>, Failure>> {
+        let id = id.clone();
+        async move {
+            let mut d = self.inventory.read(&id).await?;
+            if let Some(d) = &mut d {
+                d.installed = self.installer.bound(&id);
+            }
+            Ok(d)
+        }
+        .boxed()
     }
 }
 
@@ -268,27 +293,54 @@ impl Installer for SystemInstaller {
     fn remove_extension<'a>(
         &'a self,
         device: &'a DeviceInstanceId,
-        published_inf: &'a str,
+        expected: &'a InstalledDriver,
     ) -> BoxFuture<'a, Result<RollbackOutcome, Failure>> {
-        let (device, inf) = (device.clone(), published_inf.to_owned());
+        let (device, expected) = (device.clone(), expected.clone());
         async move {
+            // Right before removing the package: the device's extension of
+            // that published name must still be the package the journal
+            // names. Windows reuses oemNN.inf numbers once a package is
+            // gone, and DiUninstallDriverW removes the package from every
+            // device that uses it (REVIEW L18).
             let before = detent_wu::helper::read_device(device.clone()).await?;
-            let provider = before.as_ref().and_then(|d| {
+            let now = before.as_ref().and_then(|d| {
                 d.extensions
                     .iter()
-                    .find(|e| e.inf_name.eq_ignore_ascii_case(&inf))
-                    .map(|e| e.provider.clone())
+                    .find(|e| e.inf_name.eq_ignore_ascii_case(&expected.inf_name))
             });
-            let reboot_required = detent_wu::helper::uninstall_package(inf).await?;
+            match now {
+                Some(e) if crate::checked::same_driver(e, &expected) => {}
+                Some(e) => {
+                    return Err(Failure::new(
+                        FailureKind::Policy,
+                        format!(
+                            "Windows now uses {} for a different package ({} {}) than the one \
+                             Detent installed, so Detent won't remove it.",
+                            expected.inf_name,
+                            e.provider,
+                            e.version.map_or_else(String::new, |v| v.to_string())
+                        ),
+                        false,
+                    ));
+                }
+                None => {
+                    return Err(Failure::new(
+                        FailureKind::Policy,
+                        "The extension driver Detent installed is no longer on this device.",
+                        false,
+                    ));
+                }
+            }
+            let provider = expected.provider.clone();
+            let reboot_required =
+                detent_wu::helper::uninstall_package(expected.inf_name.clone()).await?;
             let after = detent_wu::helper::read_device(device).await?;
             Ok(RollbackOutcome {
                 method: RollbackMethod::RemoveAndRescan,
                 bound_after: after.and_then(|d| {
-                    d.extensions.into_iter().find(|e| {
-                        provider
-                            .as_deref()
-                            .is_some_and(|p| e.provider.eq_ignore_ascii_case(p))
-                    })
+                    d.extensions
+                        .into_iter()
+                        .find(|e| e.provider.eq_ignore_ascii_case(&provider))
                 }),
                 reboot_required,
             })

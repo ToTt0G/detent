@@ -60,7 +60,7 @@ use detent_core::{
     pipeline::{ItemState, ItemView},
     policy::{OfferedUpdate, Tier},
     runner::{BatchEvent, Control, LocalRunner, RunnerOptions},
-    source::{BatchRunner, Failure, RollbackOutcome},
+    source::{BatchRunner, Failure, FailureKind, RollbackOutcome},
 };
 use detent_ipc::{
     ClientKind, ClientMessage, DeviceRollback, ErrorCode, HelperEvent, HelperMessage, HelperStatus,
@@ -884,10 +884,36 @@ impl Helper {
     fn run_undo(&self, step: UndoStep) -> Result<RollbackOutcome, Failure> {
         let UndoStep {
             target,
-            current,
+            current: _,
             undo,
         } = step;
         let device = &target.device;
+        // The confirmation window may have been open for minutes: read the
+        // device again and undo only if the plan still holds (REVIEW M16).
+        let current = futures::executor::block_on(self.svc.devices.read(device))?
+            .ok_or_else(|| {
+                Failure::new(
+                    FailureKind::Policy,
+                    format!("{} is no longer present.", target.device_name),
+                    false,
+                )
+            })?;
+        match self
+            .svc
+            .journal
+            .read(|j| undo_kind(j, target.entry, device, &current))
+        {
+            Ok(u) if u == undo => {}
+            Ok(_) => {
+                return Err(Failure::new(
+                    FailureKind::Policy,
+                    "This device's drivers changed while the confirmation window was open; \
+                     nothing was rolled back. Try again.",
+                    false,
+                ));
+            }
+            Err(why) => return Err(Failure::new(FailureKind::Policy, why, false)),
+        }
         let (result, before) = match &undo {
             Undo::Rollback => (
                 futures::executor::block_on(self.svc.installer.rollback(device)),
@@ -895,7 +921,7 @@ impl Helper {
             ),
             Undo::RemoveExtension(e) => (
                 futures::executor::block_on(
-                    self.svc.installer.remove_extension(device, &e.inf_name),
+                    self.svc.installer.remove_extension(device, e),
                 ),
                 Some(e.clone()),
             ),
@@ -1081,49 +1107,88 @@ enum Undo {
 /// was an extension install. A rollback that removed an extension cannot
 /// itself be undone by Detent (it would have to reinstall the package):
 /// refused with a reason.
+///
+/// The device must still use what the entry left behind (REVIEW M16, L18):
+/// `DiRollbackDriver` goes back from whatever is bound *now*, and
+/// `DiUninstallDriverW` removes whatever package has that `oemNN.inf` name
+/// *now*. If Windows (or the user) changed the driver since, Detent refuses
+/// instead of undoing a change it didn't make.
 fn undo_kind(
     j: &Journal,
     entry: EntryId,
     device: &DeviceInstanceId,
     current: &Device,
 ) -> Result<Undo, String> {
-    match j.get(entry).map(|e| &e.kind) {
+    use crate::checked::same_driver;
+    let (after, before) = match j.get(entry).map(|e| &e.kind) {
         Some(EntryKind::Batch(b)) => {
             let item = b.items.iter().rev().find(|i| {
                 &i.device == device && matches!(i.outcome, ItemOutcome::Installed { .. })
             });
-            let after = item.and_then(|i| i.after.as_ref());
-            let before = item.and_then(|i| i.before.as_ref());
-            if let Some(ext) = after.and_then(|a| {
-                current
-                    .extensions
-                    .iter()
-                    .find(|e| e.inf_name.eq_ignore_ascii_case(&a.inf_name))
-            }) {
-                return Ok(Undo::RemoveExtension(ext.clone()));
-            }
-            if let (Some(a), Some(b)) = (after, before) {
-                let matches_installed = current.installed.as_ref().is_some_and(|cur| {
-                    cur.inf_name.eq_ignore_ascii_case(&a.inf_name)
-                        || cur.inf_name.eq_ignore_ascii_case(&b.inf_name)
-                });
-                if !matches_installed {
-                    return Err(
-                        "This device is no longer using the driver Detent installed \
-                         (it may have already been removed or updated), so Detent won't \
-                         roll back a different driver."
-                            .to_owned(),
-                    );
-                }
-            }
-            Ok(Undo::Rollback)
+            (
+                item.and_then(|i| i.after.as_ref()),
+                item.and_then(|i| i.before.as_ref()),
+            )
         }
-        Some(EntryKind::Rollback(r)) if r.method == RollbackMethod::RemoveAndRescan => Err(
-            "Detent removed this extension driver and can't put it back itself. \
-             Windows Update or the vendor will offer it again."
+        Some(EntryKind::Rollback(r)) if r.method == RollbackMethod::RemoveAndRescan => {
+            return Err(
+                "Detent removed this extension driver and can't put it back itself. \
+                 Windows Update or the vendor will offer it again."
+                    .to_owned(),
+            );
+        }
+        Some(EntryKind::Rollback(r)) => (r.after.as_ref(), r.before.as_ref()),
+        None => return Err("Detent's history has no such entry.".to_owned()),
+    };
+    // An extension: the entry left an extension INF of that name.
+    if let Some(a) = after
+        && let Some(ext) = current
+            .extensions
+            .iter()
+            .find(|e| e.inf_name.eq_ignore_ascii_case(&a.inf_name))
+    {
+        if !same_driver(ext, a) {
+            return Err(format!(
+                "Windows now uses {} for a different package than the one Detent installed, \
+                 so Detent won't remove it.",
+                a.inf_name
+            ));
+        }
+        return Ok(Undo::RemoveExtension(ext.clone()));
+    }
+    let now = current.installed.as_ref();
+    let describe = |d: &InstalledDriver| {
+        format!(
+            "{} {}",
+            d.provider,
+            d.version.map_or_else(|| "(version unknown)".to_owned(), |v| v.to_string())
+        )
+    };
+    match (after, now) {
+        (Some(a), Some(n)) if same_driver(n, a) => Ok(Undo::Rollback),
+        (Some(_), Some(n)) if before.is_some_and(|b| same_driver(n, b)) => Err(format!(
+            "This device already uses the driver it had before ({}), so there is nothing \
+             to roll back.",
+            describe(n)
+        )),
+        (Some(_), Some(n)) => Err(format!(
+            "Windows has changed this device's driver since (it now uses {}), so Detent \
+             won't roll back a driver it didn't install.",
+            describe(n)
+        )),
+        (Some(_), None) => Err(
+            "This device no longer has the driver Detent installed, so there is nothing \
+             to roll back."
                 .to_owned(),
         ),
-        _ => Ok(Undo::Rollback),
+        // Not read back (the change waited for a restart): refuse only when
+        // the device plainly still uses what it had before.
+        (None, Some(n)) if before.is_some_and(|b| same_driver(n, b)) => Err(format!(
+            "This device still uses the driver it had before ({}): Windows did not switch \
+             to the new one, so there is nothing to roll back.",
+            describe(n)
+        )),
+        (None, _) => Ok(Undo::Rollback),
     }
 }
 
@@ -1233,5 +1298,73 @@ mod undo_tests {
             reboot_required: false,
         });
         assert!(undo_kind(&j, r, &d.instance_id, &d).is_err());
+    }
+
+    #[test]
+    fn a_driver_windows_changed_since_is_not_rolled_back() {
+        let f = drv("oem7.inf", "Contoso", "2.0.0.0");
+        let (j, id) = journal(f);
+        // Windows Update has since put Contoso 3.0 on the device.
+        let d = dev(drv("oem9.inf", "Contoso", "3.0.0.0"), vec![]);
+        let e = undo_kind(&j, id, &d.instance_id, &d).unwrap_err();
+        assert!(e.contains("Contoso 3.0.0.0"), "{e}");
+        // Same published name, other version: still not Detent's driver.
+        let d = dev(drv("oem7.inf", "Contoso", "2.5.0.0"), vec![]);
+        assert!(undo_kind(&j, id, &d.instance_id, &d).is_err());
+    }
+
+    #[test]
+    fn a_device_already_back_on_its_old_driver_is_not_rolled_back_again() {
+        let (j, id) = journal(drv("oem7.inf", "Contoso", "2.0.0.0"));
+        // `before` of the journal's item.
+        let d = dev(drv("oem124.inf", "SteelSeries ApS", "1.0.18.0"), vec![]);
+        let e = undo_kind(&j, id, &d.instance_id, &d).unwrap_err();
+        assert!(e.contains("already uses the driver it had before"), "{e}");
+    }
+
+    #[test]
+    fn a_change_never_read_back_is_rolled_back_only_if_the_driver_moved() {
+        let (mut j, id) = journal(drv("oem7.inf", "Contoso", "2.0.0.0"));
+        if let Some(b) = j.batch_mut(id) {
+            b.items[0].after = None; // waited for a restart
+        }
+        let old = dev(drv("oem124.inf", "SteelSeries ApS", "1.0.18.0"), vec![]);
+        assert!(undo_kind(&j, id, &old.instance_id, &old).is_err());
+        let new = dev(drv("oem7.inf", "Contoso", "2.0.0.0"), vec![]);
+        assert_eq!(undo_kind(&j, id, &new.instance_id, &new), Ok(Undo::Rollback));
+    }
+
+    #[test]
+    fn a_reused_published_name_is_not_removed() {
+        let ext = drv("oem200.inf", "SteelSeries ApS", "1.0.19.0");
+        let (j, id) = journal(ext);
+        // Detent's package is gone; Windows gave oem200.inf to another package.
+        let other = drv("oem200.inf", "Realtek", "6.0.1.0");
+        let d = dev(drv("usb.inf", "Microsoft", "10.0.1.0"), vec![other]);
+        let e = undo_kind(&j, id, &d.instance_id, &d).unwrap_err();
+        assert!(e.contains("different package"), "{e}");
+    }
+
+    #[test]
+    fn undoing_a_rollback_needs_the_driver_the_rollback_left() {
+        let f = drv("oem7.inf", "Contoso", "2.0.0.0");
+        let old = drv("oem124.inf", "SteelSeries ApS", "1.0.18.0");
+        let (mut j, _) = journal(f.clone());
+        let d = dev(old.clone(), vec![]);
+        let r = j.record_rollback(RollbackRecord {
+            at: Timestamp(3),
+            undoes: EntryId(1),
+            device: d.instance_id.clone(),
+            device_name: d.name.clone(),
+            method: RollbackMethod::DiRollbackDriver,
+            before: Some(f.clone()),
+            after: Some(old),
+            succeeded: true,
+            message: None,
+            reboot_required: false,
+        });
+        assert_eq!(undo_kind(&j, r, &d.instance_id, &d), Ok(Undo::Rollback));
+        let moved = dev(drv("oem9.inf", "Contoso", "3.0.0.0"), vec![]);
+        assert!(undo_kind(&j, r, &moved.instance_id, &moved).is_err());
     }
 }

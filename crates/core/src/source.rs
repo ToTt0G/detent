@@ -165,13 +165,18 @@ pub trait Installer: Send + Sync {
     /// never go through [`Installer::rollback`]. `bound_after` is the
     /// device's extension from the same provider afterwards, if any.
     ///
+    /// `expected` is the extension as the journal recorded it: the
+    /// installer removes `expected.inf_name` only while the device's
+    /// extension of that name is still that package (same provider, version
+    /// and date). Windows reuses `oemNN.inf` numbers.
+    ///
     /// The default refuses (installers that cannot install extensions).
     fn remove_extension<'a>(
         &'a self,
         device: &'a DeviceInstanceId,
-        published_inf: &'a str,
+        expected: &'a InstalledDriver,
     ) -> BoxFuture<'a, Result<RollbackOutcome, Failure>> {
-        let _ = (device, published_inf);
+        let _ = (device, expected);
         Box::pin(futures::future::ready(Err(Failure::new(
             FailureKind::Other,
             "This installer cannot remove extension drivers.",

@@ -137,7 +137,19 @@ impl CheckedInstaller {
                 }
             }
         };
-        if extension && let Ok(o) = &mut result {
+        let mut after = after;
+        if !extension && let Ok(o) = &result {
+            match kept_driver(before.as_ref(), after.as_ref(), c, o.reboot_required) {
+                Kept::No => {}
+                // Nothing is bound until the restart: say so instead of
+                // journaling the old driver as what Detent left behind.
+                Kept::UntilRestart => after = None,
+                Kept::Yes(message) => {
+                    result = Err(Failure::new(FailureKind::Install, message, false));
+                }
+            }
+        }
+        if let Ok(o) = &mut result {
             o.bound_after.clone_from(&after);
         }
         let outcome = match &result {
@@ -167,6 +179,60 @@ impl CheckedInstaller {
             b.reboot_pending |= reboot;
         });
         result
+    }
+}
+
+/// Whether two read-backs name the same driver package: same published
+/// INF, provider, version and date. A published name (`oemNN.inf`) alone is
+/// not enough: Windows reuses the number once a package is removed.
+pub(crate) fn same_driver(a: &InstalledDriver, b: &InstalledDriver) -> bool {
+    a.inf_name.eq_ignore_ascii_case(&b.inf_name)
+        && a.provider.eq_ignore_ascii_case(&b.provider)
+        && a.version == b.version
+        && a.date == b.date
+}
+
+/// What Windows did with a function driver it reported installing.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Kept {
+    /// The device changed driver (to the candidate, or as Windows chose).
+    No,
+    /// The device still uses its old driver, and a restart is pending:
+    /// the new one is bound at the restart.
+    UntilRestart,
+    /// The device still uses its old driver: Windows added the package
+    /// but ranks the old one higher. The message says so.
+    Yes(String),
+}
+
+/// Compares the read-back after an install that Windows reported as a
+/// success with the driver before it (REVIEW M15). Windows Update's
+/// "succeeded" means the package is installed, not that the device uses it.
+pub(crate) fn kept_driver(
+    before: Option<&InstalledDriver>,
+    after: Option<&InstalledDriver>,
+    c: &Candidate,
+    reboot_required: bool,
+) -> Kept {
+    let unchanged = match (before, after) {
+        (Some(b), Some(a)) => same_driver(a, b) && (c.version.is_none() || a.version != c.version),
+        (None, None) => true,
+        _ => false,
+    };
+    if !unchanged {
+        Kept::No
+    } else if reboot_required {
+        Kept::UntilRestart
+    } else {
+        Kept::Yes(match before {
+            Some(b) => format!(
+                "Windows added the driver but kept {} {} on this device (Windows ranks it \
+                 higher). Nothing on this device changed.",
+                b.provider,
+                b.version.map_or_else(|| "(version unknown)".to_owned(), |v| v.to_string())
+            ),
+            None => "Windows added the driver but the device still has no driver.".to_owned(),
+        })
     }
 }
 
@@ -237,9 +303,9 @@ impl Installer for CheckedInstaller {
     fn remove_extension<'a>(
         &'a self,
         device: &'a DeviceInstanceId,
-        published_inf: &'a str,
+        expected: &'a InstalledDriver,
     ) -> BoxFuture<'a, Result<RollbackOutcome, Failure>> {
-        self.inner.remove_extension(device, published_inf)
+        self.inner.remove_extension(device, expected)
     }
 }
 
@@ -379,5 +445,41 @@ mod tests {
         assert!(e.message.contains("blocklist"));
         assert!(ci.journal.read(|j| j.undo_targets(ci.entry).is_empty()));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn windows_keeping_the_old_driver_is_not_a_success() {
+        use detent_core::device::SignerClass;
+        let d = |inf: &str, v: &str| InstalledDriver {
+            inf_name: inf.into(),
+            provider: "Contoso".into(),
+            version: Some(v.parse().unwrap()),
+            date: None,
+            signer: SignerClass::Whql,
+            match_rank: None,
+        };
+        let mut c = detent_core::fake::FakeScenario::prototype()
+            .candidates
+            .into_iter()
+            .next()
+            .unwrap();
+        c.version = Some("2.0.0.0".parse().unwrap());
+        let old = d("oem3.inf", "1.0.0.0");
+        let new = d("oem9.inf", "2.0.0.0");
+        assert_eq!(kept_driver(Some(&old), Some(&new), &c, false), Kept::No);
+        assert!(matches!(
+            kept_driver(Some(&old), Some(&old), &c, false),
+            Kept::Yes(m) if m.contains("kept Contoso 1.0.0.0")
+        ));
+        assert_eq!(
+            kept_driver(Some(&old), Some(&old), &c, true),
+            Kept::UntilRestart
+        );
+        // Same package reinstalled: a change Windows made, not a refusal.
+        let same = d("oem3.inf", "2.0.0.0");
+        assert_eq!(kept_driver(Some(&same), Some(&same), &c, false), Kept::No);
+        assert!(matches!(kept_driver(None, None, &c, false), Kept::Yes(_)));
+        // Nothing read back: not claimed either way.
+        assert_eq!(kept_driver(Some(&old), None, &c, false), Kept::No);
     }
 }
