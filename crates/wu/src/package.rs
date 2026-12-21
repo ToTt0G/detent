@@ -290,7 +290,9 @@ fn verify_member(
         0x800B_0109 => {
             format!("the package's catalog is not signed by Microsoft for drivers (0x{code:08X})")
         }
-        0xE000_0244 | 0x800B_0101 => {
+        // 0x47F (ERROR_APP_WRONG_OS): the catalog's OS attributes do not
+        // cover this Windows build (e.g. a Windows 7/8-only package).
+        0xE000_0244 | 0x800B_0101 | 0x0000_047F => {
             format!("the package's signature is not valid for this Windows version (0x{code:08X})")
         }
         _ => format!("{name}: the driver signature check failed (0x{code:08X})"),
