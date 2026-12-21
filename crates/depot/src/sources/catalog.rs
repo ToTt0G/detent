@@ -161,10 +161,14 @@ fn offer(
         version: det.version.or(row_version),
         date: det.version_date,
         provider: det.provider.clone(),
-        class_guid: class
-            .eq_ignore_ascii_case("Extension")
-            .then(|| shared::class(shared::EXTENSION_CLASS))
-            .flatten(),
+        // The catalog names the class; policy reads its GUID (a storage
+        // class keeps the driver off a depot: Windows Update only).
+        class_guid: if class.eq_ignore_ascii_case("Extension") {
+            shared::class(shared::EXTENSION_CLASS)
+        } else {
+            detent_core::category::class_info(None, Some(class))
+                .and_then(|row| shared::class(row.guid))
+        },
         title: if det.title.is_empty() {
             row_title.to_owned()
         } else {
@@ -436,7 +440,8 @@ pub(crate) mod tests {
         assert_eq!(o.os[0].min_build, 18362);
         assert_eq!(o.version.unwrap().to_string(), "6.0.9126.1");
         assert_eq!(o.title, det.title);
-        assert!(o.class_guid.is_none() && !o.firmware);
+        // MEDIA, from the details' driver class.
+        assert!(o.class_guid.is_some() && !o.firmware);
         assert_eq!(o.payload.upstream_bytes, Some(1234));
         assert!(o.payload.storable);
         assert_eq!(update_of(&o).unwrap(), uid());
@@ -456,6 +461,19 @@ pub(crate) mod tests {
             detent_core::device::EXTENSION_CLASS_GUID
         );
         assert_eq!(o.os[0].min_build, 10240);
+        // A storage driver carries its class, so policy sees its tier.
+        det.driver_class = Some("SCSIAdapter".into());
+        let o = offer(&uid(), "", None, None, &det).unwrap();
+        assert_eq!(
+            detent_core::category::tier_for(o.class_guid.as_ref(), None),
+            detent_core::policy::Tier::BootCriticalStorage
+        );
+        det.driver_class = Some("MEDIA".into());
+        let o = offer(&uid(), "", None, None, &det).unwrap();
+        assert_eq!(
+            o.class_guid.unwrap().as_str(),
+            "{4d36e96c-e325-11ce-bfc1-08002be10318}"
+        );
         det.driver_class = Some("Firmware".into());
         assert!(offer(&uid(), "", None, None, &det).unwrap().firmware);
         // Not a driver, no client product, no known architecture.
