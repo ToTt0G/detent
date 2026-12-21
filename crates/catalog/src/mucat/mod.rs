@@ -243,6 +243,43 @@ impl CatalogSource {
             .scan_device(device, &ScanState::default(), &AtomicBool::new(false))
     }
 
+    /// The candidates `update` is for among `devices`, from its details
+    /// page alone (blocking; one request, or none when cached). How the
+    /// elevated helper re-resolves an install request by id instead of
+    /// searching again for every device: the details must still be a
+    /// driver for this architecture and a Windows product that covers this
+    /// build, and list one of the device's ids.
+    pub fn resolve_update(
+        &self,
+        update: &UpdateId,
+        devices: &[Device],
+    ) -> Result<Vec<Candidate>, SourceError> {
+        let target = &self.inner.config.target;
+        let det = self.inner.details(update, None)?;
+        let arch = catalog_arch(target.arch);
+        let build = u32::try_from(target.build).unwrap_or(0);
+        if !det.classification.starts_with("Drivers")
+            || !det
+                .architectures
+                .iter()
+                .any(|a| a.eq_ignore_ascii_case(arch))
+            || products::best_for_build(&det.products, build).is_none()
+        {
+            return Ok(Vec::new());
+        }
+        Ok(devices
+            .iter()
+            .filter_map(|d| {
+                d.hardware_ids
+                    .iter()
+                    .chain(&d.compatible_ids)
+                    .filter(|id| det.hardware_ids.contains(id))
+                    .min_by_key(|id| d.match_rank_of(id))
+                    .map(|hit| candidate(d, update, &det.title, None, None, &det, hit))
+            })
+            .collect())
+    }
+
     fn staging(&self) -> Result<&Path, SourceError> {
         self.inner
             .config
@@ -513,7 +550,15 @@ impl Inner {
                     .filter(|id| det.hardware_ids.contains(id))
                     .min_by_key(|id| d.match_rank_of(id));
                 if let Some(hit) = hit {
-                    return Ok(Some(candidate(d, row, &det, hit)));
+                    return Ok(Some(candidate(
+                        d,
+                        &row.update_id,
+                        &row.title,
+                        row.version,
+                        row.size_bytes,
+                        &det,
+                        hit,
+                    )));
                 }
             }
         }
@@ -522,12 +567,20 @@ impl Inner {
 }
 
 /// The candidate for a matching update.
-fn candidate(d: &Device, row: &SearchRow, det: &Details, hit: &HardwareId) -> Candidate {
+fn candidate(
+    d: &Device,
+    update: &UpdateId,
+    row_title: &str,
+    row_version: Option<DriverVersion>,
+    size: Option<u64>,
+    det: &Details,
+    hit: &HardwareId,
+) -> Candidate {
     let source = CandidateSource::Catalog {
-        update_id: row.update_id.clone(),
+        update_id: update.clone(),
         hardware_id: hit.clone(),
     };
-    let version: Option<DriverVersion> = det.version.or(row.version);
+    let version: Option<DriverVersion> = det.version.or(row_version);
     let restart = det.restart.as_deref().unwrap_or("").to_ascii_lowercase();
     Candidate {
         id: source.candidate_id(),
@@ -536,7 +589,9 @@ fn candidate(d: &Device, row: &SearchRow, det: &Details, hit: &HardwareId) -> Ca
         version,
         date: det.version_date,
         provider: det.provider.clone(),
-        size_bytes: row.size_bytes.unwrap_or(0),
+        // Unknown (0) when resolved from the details page alone: the
+        // download learns it.
+        size_bytes: size.unwrap_or(0),
         // The catalog serves Windows Update's packages: Microsoft-signed
         // through the Hardware Dev Center. Claimed as WHQL like the WU
         // source does; `verify` requires the catalog file's certificate to
@@ -547,7 +602,7 @@ fn candidate(d: &Device, row: &SearchRow, det: &Details, hit: &HardwareId) -> Ca
         // the INF's.
         class_guid: None,
         title: UntrustedText::new(if det.title.is_empty() {
-            &row.title
+            row_title
         } else {
             &det.title
         }),
@@ -773,6 +828,40 @@ mod tests {
         assert!(c.id.as_str().starts_with("catalog:"));
         // One search, one details page: the first row's details matched.
         assert_eq!(t.requests().len(), 2);
+    }
+
+    #[test]
+    fn resolve_update_uses_the_details_page_alone() {
+        let t = Arc::new(MapTransport::default());
+        route_details(
+            &t,
+            "mucat/search-realtek-alc1220-gigabyte.html",
+            "mucat/details-realtek.html",
+        );
+        let update = parse::parse_search(&fixture("mucat/search-realtek-alc1220-gigabyte.html"))
+            .unwrap()
+            .rows[0]
+            .update_id
+            .clone();
+        let src = source(&t, None);
+        let id = r"HDAUDIO\FUNC_01&VEN_10EC&DEV_0900&SUBSYS_1458A0B4";
+        let mut other = device(&[r"PCI\VEN_8086&DEV_0001"], &[], None);
+        other.instance_id = DeviceInstanceId::new(r"PCI\VEN_8086&DEV_0001\9").unwrap();
+        let d = device(&[id], &[], None);
+        let found = src.resolve_update(&update, &[other, d.clone()]).unwrap();
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].device, d.instance_id);
+        assert_eq!(found[0].version.unwrap().to_string(), "6.0.9126.1");
+        assert_eq!(found[0].size_bytes, 0, "unknown until downloaded");
+        assert_eq!(t.requests().len(), 1);
+        // A normal scan finds the same update under the same id.
+        t.route(
+            "GET",
+            &search_url(id),
+            200,
+            fixture("mucat/search-realtek-alc1220-gigabyte.html"),
+        );
+        assert_eq!(src.scan_device(&d).unwrap().unwrap().id, found[0].id);
     }
 
     #[test]
