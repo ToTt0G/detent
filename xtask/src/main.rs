@@ -1,6 +1,19 @@
-//! `cargo xtask <task>`: build-windows, dist, icons.
+//! `cargo xtask <task>`:
+//!
+//! | Task | What |
+//! |---|---|
+//! | `build-windows` | `scripts/build-windows.sh`: the three .exe files into `dist/windows/` |
+//! | `dist [--no-build] [--bin-dir D] [--out D] [--channel C] [--release-notes F] [--sign-template T]` | Velopack package + feed (Linux), plus the per-machine MSI (Windows) |
+//! | `zip` | `dist/detent-<ver>-windows-x64.zip` of the bare binaries |
+//! | `icons [--check]` | PNGs + `detent.ico` from `assets/icon/*.svg` |
+//! | `keygen --dev` / `keygen --out DIR` | minisign feed key (dev / release ceremony) |
+//! | `sign-feed FEED [--key FILE] [--channel C]` | `FEED.minisig` with the trusted comment the updater requires |
 
 #![allow(clippy::print_stdout, reason = "a build tool prints")]
+
+mod dist;
+mod icons;
+mod keys;
 
 use std::{
     path::{Path, PathBuf},
@@ -14,29 +27,20 @@ fn repo() -> PathBuf {
         .unwrap_or_default()
 }
 
-fn run(cmd: &mut Command) -> ExitCode {
+fn run(cmd: &mut Command) -> Result<(), String> {
     match cmd.status() {
-        Ok(s) if s.success() => ExitCode::SUCCESS,
-        Ok(s) => {
-            eprintln!("xtask: {cmd:?} failed: {s}");
-            ExitCode::FAILURE
-        }
-        Err(e) => {
-            eprintln!("xtask: cannot run {cmd:?}: {e}");
-            ExitCode::FAILURE
-        }
+        Ok(s) if s.success() => Ok(()),
+        Ok(s) => Err(format!("{cmd:?} failed: {s}")),
+        Err(e) => Err(format!("cannot run {cmd:?}: {e}")),
     }
 }
 
-fn build_windows() -> ExitCode {
+fn build_windows() -> Result<(), String> {
     run(Command::new(repo().join("scripts/build-windows.sh")).current_dir(repo()))
 }
 
-fn dist() -> ExitCode {
-    let code = build_windows();
-    if code != ExitCode::SUCCESS {
-        return code;
-    }
+fn zip() -> Result<(), String> {
+    build_windows()?;
     let dir = repo().join("dist/windows");
     let zip = repo().join(format!(
         "dist/detent-{}-windows-x64.zip",
@@ -54,34 +58,85 @@ fn dist() -> ExitCode {
         .current_dir(dir))
 }
 
-fn icons() -> ExitCode {
-    let ico = repo().join("assets/icon/detent.ico");
-    match std::fs::read(&ico) {
-        Ok(b) if b.len() >= 6 && b[..4] == [0, 0, 1, 0] => {
-            let count = u16::from_le_bytes([b[4], b[5]]);
-            println!(
-                "{}: {count} images; embedded in detent-app.exe and detent.exe via build.rs",
-                ico.display()
-            );
-            println!(
-                "Regenerating PNG/ICO from detent.svg is not automated yet (see assets/icon)."
-            );
-            ExitCode::SUCCESS
+/// Minimal flag parsing: `--flag value` pairs and bare switches.
+struct Args(Vec<String>);
+
+impl Args {
+    fn flag(&mut self, name: &str) -> bool {
+        let before = self.0.len();
+        self.0.retain(|a| a != name);
+        self.0.len() != before
+    }
+    fn value(&mut self, name: &str) -> Result<Option<String>, String> {
+        let Some(i) = self.0.iter().position(|a| a == name) else {
+            return Ok(None);
+        };
+        if i + 1 >= self.0.len() {
+            return Err(format!("{name} needs a value"));
         }
-        _ => {
-            eprintln!("xtask: {} is missing or not an .ico", ico.display());
-            ExitCode::FAILURE
+        let v = self.0.remove(i + 1);
+        self.0.remove(i);
+        Ok(Some(v))
+    }
+    fn positional(&mut self) -> Option<String> {
+        let i = self.0.iter().position(|a| !a.starts_with("--"))?;
+        Some(self.0.remove(i))
+    }
+    fn done(&self) -> Result<(), String> {
+        match self.0.first() {
+            Some(a) => Err(format!("unexpected argument {a:?}")),
+            None => Ok(()),
         }
     }
 }
 
+const USAGE: &str = "usage: cargo xtask <build-windows | dist | zip | icons [--check] | keygen (--dev | --out DIR) | sign-feed FEED [--key FILE] [--channel C]>";
+
 fn main() -> ExitCode {
-    match std::env::args().nth(1).as_deref() {
+    let mut all = std::env::args().skip(1);
+    let task = all.next();
+    let mut a = Args(all.collect());
+    let result = (|| match task.as_deref() {
         Some("build-windows") => build_windows(),
-        Some("dist") => dist(),
-        Some("icons") => icons(),
-        _ => {
-            eprintln!("usage: cargo xtask <build-windows | dist | icons>");
+        Some("zip") => zip(),
+        Some("dist") => {
+            let opt = dist::Options {
+                no_build: a.flag("--no-build"),
+                bin_dir: a.value("--bin-dir")?.map(PathBuf::from),
+                out: a.value("--out")?.map(PathBuf::from),
+                sign_template: a.value("--sign-template")?,
+                channel: a.value("--channel")?,
+                release_notes: a.value("--release-notes")?.map(PathBuf::from),
+            };
+            a.done()?;
+            dist::run_dist(&repo(), &opt)
+        }
+        Some("icons") => {
+            let check = a.flag("--check");
+            a.done()?;
+            icons::run(&repo(), check)
+        }
+        Some("keygen") => {
+            let dev = a.flag("--dev");
+            let out = a.value("--out")?.map(PathBuf::from);
+            a.done()?;
+            keys::keygen(&repo(), dev, out)
+        }
+        Some("sign-feed") => {
+            let key = a.value("--key")?.map(PathBuf::from);
+            let channel = a
+                .value("--channel")?
+                .unwrap_or_else(|| detent_update::CHANNEL.to_owned());
+            let feed = a.positional().ok_or("sign-feed needs the feed file")?;
+            a.done()?;
+            keys::sign_feed(Path::new(&feed), key.as_deref(), &channel)
+        }
+        _ => Err(USAGE.to_owned()),
+    })();
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("xtask: {e}");
             ExitCode::FAILURE
         }
     }
