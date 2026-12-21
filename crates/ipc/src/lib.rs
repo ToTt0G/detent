@@ -162,8 +162,9 @@ pub enum Request {
     SetDepot { depot: Option<DepotLogin> },
 }
 
-/// A depot and this PC's token for it ([`Request::SetDepot`]).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// A depot and this PC's token for it ([`Request::SetDepot`]). Its
+/// `Debug` leaves the token out.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DepotLogin {
     /// `http://host:port` or `https://host[:port]`, nothing after the
@@ -171,6 +172,14 @@ pub struct DepotLogin {
     pub url: String,
     /// Bearer token from pairing.
     pub token: String,
+}
+
+impl std::fmt::Debug for DepotLogin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DepotLogin")
+            .field("url", &self.url)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Client → helper.
@@ -748,6 +757,17 @@ mod tests {
             }
             assert_eq!(back, msgs);
         });
+    }
+
+    #[test]
+    fn depot_login_debug_leaves_the_token_out() {
+        let l = DepotLogin {
+            url: "http://depot:8740".into(),
+            token: "secret-token".into(),
+        };
+        let d = format!("{:?}", Request::SetDepot { depot: Some(l) });
+        assert!(d.contains("http://depot:8740"), "{d}");
+        assert!(!d.contains("secret-token"), "{d}");
     }
 
     #[test]
