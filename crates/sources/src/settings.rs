@@ -42,6 +42,8 @@ pub struct Settings {
     pub sources: SourceSettings,
     /// Device names never offered again (Settings › Ignored).
     pub ignored: Vec<String>,
+    /// The paired driver server (`docs/DEPOT.md`), if any.
+    pub depot: Option<DepotSettings>,
 }
 
 impl Default for Settings {
@@ -52,8 +54,40 @@ impl Default for Settings {
             auto_update: true,
             sources: SourceSettings::default(),
             ignored: Vec::new(),
+            depot: None,
         }
     }
+}
+
+/// A paired depot. The token lets anything running as this person ask the
+/// depot what it offers; the helper keeps its own copy
+/// (`%ProgramData%\Detent\depot.json`) and never reads this one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DepotSettings {
+    /// `http://host:port` (see [`crate::depot::Endpoint`]).
+    pub url: String,
+    /// Bearer token from pairing.
+    pub token: String,
+    /// This PC's id at the depot.
+    pub device_id: String,
+    /// The depot's display name, as it said at pairing. Untrusted text.
+    #[serde(default)]
+    pub name: String,
+    /// Tell the person about new drivers (the scheduled `detent notify`).
+    #[serde(default)]
+    pub notify: bool,
+    /// The source switches as they were before pairing, put back when the
+    /// depot is unpaired.
+    #[serde(default)]
+    pub sources_before: Option<SourceSwitches>,
+}
+
+/// The source switches pairing turns off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceSwitches {
+    pub catalog: bool,
+    pub nvidia: NvidiaChannel,
+    pub driver_packs: bool,
 }
 
 /// Which driver sources a scan asks. Windows Update is always asked.
@@ -275,6 +309,35 @@ impl Settings {
         self.save(&p)
     }
 
+    /// Pairs `depot`: the local catalog, NVIDIA and driver-pack sources go
+    /// off (the depot covers them; Settings can turn them back on) and are
+    /// remembered for [`Settings::unpair_depot`]. Windows Update stays on.
+    pub fn pair_depot(&mut self, mut depot: DepotSettings) {
+        let before = match &self.depot {
+            Some(old) => old.sources_before,
+            None => Some(SourceSwitches {
+                catalog: self.sources.catalog,
+                nvidia: self.sources.nvidia,
+                driver_packs: self.sources.driver_packs,
+            }),
+        };
+        depot.sources_before = before;
+        self.sources.catalog = false;
+        self.sources.nvidia = NvidiaChannel::Off;
+        self.sources.driver_packs = false;
+        self.depot = Some(depot);
+    }
+
+    /// Forgets the depot and puts the source switches back as they were
+    /// before pairing.
+    pub fn unpair_depot(&mut self) {
+        if let Some(b) = self.depot.take().and_then(|d| d.sources_before) {
+            self.sources.catalog = b.catalog;
+            self.sources.nvidia = b.nvidia;
+            self.sources.driver_packs = b.driver_packs;
+        }
+    }
+
     /// Whether a device is on the ignored list (by its name, as shown).
     #[must_use]
     pub fn is_ignored(&self, device_name: &str) -> bool {
@@ -342,6 +405,44 @@ mod tests {
         let path = std::env::temp_dir().join("detent-never-written.json");
         assert!(s.save(&path).is_err());
         assert!(!path.exists());
+    }
+
+    fn depot() -> DepotSettings {
+        DepotSettings {
+            url: "http://depot:8740".into(),
+            token: "tok".into(),
+            device_id: "pc-1".into(),
+            name: "Home".into(),
+            notify: true,
+            sources_before: None,
+        }
+    }
+
+    #[test]
+    fn pairing_turns_local_sources_off_and_unpairing_puts_them_back() {
+        let mut s = Settings::default();
+        s.sources.nvidia = NvidiaChannel::Studio;
+        s.pair_depot(depot());
+        assert!(!s.sources.catalog && !s.sources.driver_packs);
+        assert_eq!(s.sources.nvidia, NvidiaChannel::Off);
+        // The person turns the catalog back on, then pairs again: the
+        // switches from before the first pairing are still the ones kept.
+        s.sources.catalog = true;
+        s.pair_depot(depot());
+        let path = std::env::temp_dir().join(format!("detent-depot-{}.json", std::process::id()));
+        s.save(&path).unwrap();
+        let (mut back, problem) = Settings::load(&path);
+        let _ = std::fs::remove_file(&path);
+        assert!(problem.is_none());
+        assert_eq!(back, s);
+        assert_eq!(back.depot.as_ref().unwrap().token, "tok");
+        back.unpair_depot();
+        assert!(back.depot.is_none());
+        assert!(back.sources.catalog && back.sources.driver_packs);
+        assert_eq!(back.sources.nvidia, NvidiaChannel::Studio);
+        // Files from before depots load with none.
+        let old = Settings::from_json(r#"{"version":1,"restore_point":true}"#).unwrap();
+        assert!(old.depot.is_none());
     }
 
     #[test]

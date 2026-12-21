@@ -16,6 +16,34 @@ detent-catalog = { path = "../catalog" }
 futures.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+thiserror.workspace = true
+# The depot (self-hosted driver server): wire types, HTTP, bundles.
+detent-depot-proto.workspace = true
+# Same HTTP stack as detent-catalog: rustls with ring, the OS certificate verifier.
+ureq = { version = "3.4", default-features = false, features = ["rustls-no-provider", "platform-verifier"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+sha2 = "0.11"
+zip = { version = "9.10", default-features = false, features = ["deflate"] }
+
+[target.'cfg(windows)'.dependencies]
+# The depot's toast (WinRT), the detent:// handler and the AppUserModelID (registry).
+windows = { version = "0.101", features = [
+    "Foundation",
+    "Data_Xml_Dom",
+    "UI_Notifications",
+    "Win32_Foundation",
+    "Win32_System_Registry",
+    "Win32_System_WinRT",
+] }
+
+[features]
+# A local depot over HTTP (`depot::mock`), for tests of the CLI and the
+# helper and the `mock-depot` example.
+mock-depot = []
+
+[[example]]
+name = "mock-depot"
+required-features = ["mock-depot"]
 
 [lints]
 workspace = true

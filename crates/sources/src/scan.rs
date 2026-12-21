@@ -1,9 +1,9 @@
 //! Every driver source a scan asks, built from the settings, scanned
 //! together, and merged into offers the same way in the app and the CLI.
 //!
-//! 1. [`build`]: Windows Update always; the Microsoft Update Catalog and
-//!    NVIDIA's lookup when switched on; SDIO packs when switched on and
-//!    folders are picked.
+//! 1. [`build`]: Windows Update always; the person's depot when one is
+//!    paired; the Microsoft Update Catalog and NVIDIA's lookup when
+//!    switched on; SDIO packs when switched on and folders are picked.
 //! 2. [`scan_all`]: each source scans on a thread of its own (some do
 //!    blocking work while polled) and their results stream in as one
 //!    [`ScanEvent`] stream, with a [`ScanEvent::SourceDone`] as each source
@@ -11,7 +11,8 @@
 //!    the others. Dropping the stream stops every source.
 //! 3. [`evaluate`]: candidates of switched-off sources are dropped, the same
 //!    driver from several sources is kept once (Windows Update over the
-//!    catalog over NVIDIA: [`detent_catalog::dedupe::prefer_trusted`]),
+//!    depot over the catalog over NVIDIA over packs:
+//!    [`detent_catalog::dedupe::prefer_trusted`]),
 //!    policy picks at most one offer per device, and ignored devices are set
 //!    aside.
 
@@ -35,13 +36,41 @@ use futures::{
     future::{Either, select},
 };
 
-use crate::settings::{NvidiaChannel, Settings, SourceSettings};
+use crate::{
+    depot::{DepotSource, Endpoint, client::Client, source::SharedDepot},
+    settings::{NvidiaChannel, Settings},
+};
 
-/// The sources `s` asks for on a PC like `target`, in the order they are
-/// trusted (Windows Update first).
+/// Where the app and the CLI keep depot downloads (they rarely download:
+/// installs go through the helper, which downloads into its own staging).
 #[must_use]
-pub fn build(s: &SourceSettings, target: &Target) -> Vec<Arc<dyn Source>> {
+pub fn depot_staging() -> std::path::PathBuf {
+    crate::settings::default_path()
+        .and_then(|p| p.parent().map(|d| d.join("depot")))
+        .unwrap_or_else(|| std::env::temp_dir().join("detent-depot"))
+}
+
+/// The depot source for `settings`, if a usable depot is paired.
+#[must_use]
+pub fn depot_source(settings: &Settings, target: &Target) -> Option<Arc<DepotSource>> {
+    let d = settings.depot.as_ref()?;
+    let endpoint = Endpoint::parse(&d.url).ok()?;
+    Some(Arc::new(DepotSource::new(
+        Client::new(endpoint, Some(d.token.clone())),
+        target.clone(),
+        depot_staging(),
+    )))
+}
+
+/// The sources `settings` asks for on a PC like `target`, in the order they
+/// are trusted (Windows Update first).
+#[must_use]
+pub fn build(settings: &Settings, target: &Target) -> Vec<Arc<dyn Source>> {
+    let s = &settings.sources;
     let mut out: Vec<Arc<dyn Source>> = vec![Arc::new(detent_wu::WindowsUpdateSource::default())];
+    if let Some(depot) = depot_source(settings, target) {
+        out.push(Arc::new(SharedDepot(depot)));
+    }
     if s.catalog {
         out.push(Arc::new(CatalogSource::new(CatalogConfig::new(
             target.clone(),
@@ -61,12 +90,15 @@ pub fn build(s: &SourceSettings, target: &Target) -> Vec<Arc<dyn Source>> {
     out
 }
 
-/// Whether candidates from `kind` count under `s` (a source switched off
-/// since the scan started, or packs without folders, are left out).
+/// Whether candidates from `kind` count under `settings` (a source
+/// switched off since the scan started, packs without folders, or a depot
+/// unpaired since, are left out).
 #[must_use]
-pub fn enabled(s: &SourceSettings, kind: SourceKind) -> bool {
+pub fn enabled(settings: &Settings, kind: SourceKind) -> bool {
+    let s = &settings.sources;
     match kind {
         SourceKind::WindowsUpdate => true,
+        SourceKind::Depot => settings.depot.is_some(),
         SourceKind::Catalog => s.catalog,
         SourceKind::Nvidia => s.nvidia != NvidiaChannel::Off,
         SourceKind::Pack => s.packs_on(),
@@ -82,6 +114,7 @@ pub fn source_name(kind: SourceKind) -> &'static str {
         SourceKind::Catalog => "Update Catalog",
         SourceKind::Nvidia => "NVIDIA",
         SourceKind::Pack => "Driver packs",
+        SourceKind::Depot => "Driver server",
     }
 }
 
@@ -195,7 +228,7 @@ pub struct Offers {
 pub fn evaluate(devices: &[Device], found: &[Candidate], settings: &Settings) -> Offers {
     let wanted: Vec<Candidate> = found
         .iter()
-        .filter(|c| enabled(&settings.sources, c.source.kind()))
+        .filter(|c| enabled(settings, c.source.kind()))
         .cloned()
         .collect();
     let (kept, duplicates) = detent_catalog::dedupe::prefer_trusted(wanted);
@@ -227,8 +260,8 @@ mod tests {
     #[test]
     fn build_follows_the_switches() {
         let t = Target::windows_x64(26100);
-        let kinds = |s: &SourceSettings| build(s, &t).iter().map(|x| x.kind()).collect::<Vec<_>>();
-        let mut s = SourceSettings::default();
+        let kinds = |s: &Settings| build(s, &t).iter().map(|x| x.kind()).collect::<Vec<_>>();
+        let mut s = Settings::default();
         assert_eq!(
             kinds(&s),
             [
@@ -237,10 +270,33 @@ mod tests {
                 SourceKind::Nvidia
             ]
         );
-        s.pack_folders.push("D:\\SDIO".into());
-        s.catalog = false;
-        s.nvidia = NvidiaChannel::Off;
+        s.sources.pack_folders.push("D:\\SDIO".into());
+        s.sources.catalog = false;
+        s.sources.nvidia = NvidiaChannel::Off;
         assert_eq!(kinds(&s), [SourceKind::WindowsUpdate, SourceKind::Pack]);
+        // Pairing a depot adds it and switches the local sources off.
+        s.sources.driver_packs = true;
+        s.sources.catalog = true;
+        s.pair_depot(crate::settings::DepotSettings {
+            url: "http://depot:8740".into(),
+            token: "t".into(),
+            device_id: "pc".into(),
+            name: String::new(),
+            notify: true,
+            sources_before: None,
+        });
+        assert_eq!(kinds(&s), [SourceKind::WindowsUpdate, SourceKind::Depot]);
+        assert!(enabled(&s, SourceKind::Depot));
+        s.unpair_depot();
+        assert!(!enabled(&s, SourceKind::Depot));
+        assert_eq!(
+            kinds(&s),
+            [
+                SourceKind::WindowsUpdate,
+                SourceKind::Catalog,
+                SourceKind::Pack
+            ]
+        );
     }
 
     #[test]
