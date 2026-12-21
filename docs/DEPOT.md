@@ -172,10 +172,10 @@ changes **and** the new bundles are ready.
 - **Container:** `deploy/depot/` holds the Dockerfile and `compose.yaml`, with
   one volume (`/data`). The container listens on port 8740 and holds the
   SQLite file, the shelf, torrent state and `depot.toml`.
-- **On basement-server:** deploy with Dokploy (Compose), with
-  `/mnt/data/detent-depot` as the data folder and the port bound to the
-  Tailscale address only. The status page is at
-  `http://basement-server:8740/`.
+- **On a home server:** run the Compose file (or deploy it with a tool such
+  as Dokploy), with a data folder on a big disk and the port bound to the
+  server's Tailscale address only. The status page is at
+  `http://<server>:8740/`.
 - **Torrent:** `librqbit` (Apache-2.0) with selective files.
   - Upload is capped at 1 MB/s.
   - Each file seeds until it reaches a 1.0 ratio or 24 h, whichever comes

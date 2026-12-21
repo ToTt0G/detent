@@ -7,7 +7,7 @@ Read [S3-sdio-packs.md](../spikes/S3-sdio-packs.md) first. It covers the
 pack's 7z layout, the index format and the matcher port.
 
 Research date: **2026-12-21**. Facts marked **(verified)** were checked on
-that date from basement-server. The checks were HTTP HEAD, GET and range
+that date from a Linux server. The checks were HTTP HEAD, GET and range
 requests, plus `.torrent` files downloaded and parsed with a small bencode
 script, and nothing else. No pack data was downloaded and no BitTorrent
 client was run. Facts marked **(unverified)** come from documentation,

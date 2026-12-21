@@ -7,7 +7,7 @@ INF packages are ever installed. Vendor EXEs may be indexed if they contain
 such a package.
 
 Research date: **2026-12-21**. Facts marked **(verified)** were checked against
-the live endpoint from basement-server on that date: HEAD/GET requests,
+the live endpoint from a Linux server on that date: HEAD/GET requests,
 catalogs downloaded and parsed, and installer headers inspected. Facts marked
 **(unverified)** come from documentation, third-party code or memory and were
 not reproduced here. Sizes are the compressed download, with the unpacked size
