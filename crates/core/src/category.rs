@@ -273,10 +273,13 @@ pub const CLASS_TABLE: &[ClassInfo] = &[
         C::Printers,
         T::Normal,
     ),
+    // Still-image devices: UVC webcams (a Logitech C922 is in this class,
+    // not in Camera) and scanners. Webcams are by far the common case, so
+    // they group with Camera; a scanner shows there too.
     row(
         "{6bdd1fc6-810f-11d0-bec7-08002be2092f}",
         "Image",
-        C::Printers,
+        C::Sensors,
         T::Normal,
     ),
     row(
@@ -363,5 +366,14 @@ mod tests {
         assert_eq!(category_for(None, Some("Biometric")), Category::Sensors);
         assert_eq!(category_for(None, Some("SomethingNew")), Category::Other);
         assert_eq!(tier_for(None, None), Tier::Normal);
+    }
+
+    #[test]
+    fn webcams_are_not_printers() {
+        let image = g("{6bdd1fc6-810f-11d0-bec7-08002be2092f}");
+        assert_eq!(category_for(Some(&image), None), Category::Sensors);
+        assert_eq!(category_for(None, Some("Image")), Category::Sensors);
+        assert_eq!(category_for(None, Some("Camera")), Category::Sensors);
+        assert_eq!(category_for(None, Some("Printer")), Category::Printers);
     }
 }
