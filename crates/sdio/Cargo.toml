@@ -1,6 +1,6 @@
 [package]
 name = "detent-sdio"
-description = "Detent SDIO driver-pack index reader and matcher for locally present packs"
+description = "Detent SDIO driver-pack index reader and matcher for packs the user already has locally"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -10,6 +10,7 @@ publish.workspace = true
 
 [dependencies]
 detent-core.workspace = true
+futures.workspace = true
 
 [lints]
 workspace = true

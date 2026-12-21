@@ -13,7 +13,15 @@ name = "detent"
 path = "src/main.rs"
 
 [dependencies]
-detent-core.workspace = true
+detent-core = { workspace = true, features = ["fake"] }
+detent-ipc.workspace = true
+clap.workspace = true
+futures.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[build-dependencies]
+embed-resource = "3"
 
 [lints]
 workspace = true

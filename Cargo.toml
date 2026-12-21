@@ -32,10 +32,8 @@ thiserror = "2"
 futures = { version = "0.3", default-features = false, features = ["std", "async-await", "executor"] }
 futures-timer = "3"
 clap = { version = "4", features = ["derive"] }
-anyhow = "1"
 gpui = "0.3.0"
 gpui_platform = "0.3.0"
-windows = "0.101"
 
 [workspace.lints.rust]
 unsafe_code = "deny"           # wu, helper and app opt out at crate root, with a reason
