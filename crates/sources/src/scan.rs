@@ -20,6 +20,7 @@
 //!    aside.
 
 use std::{
+    path::{Path, PathBuf},
     pin::Pin,
     sync::Arc,
     task::{Context, Poll},
@@ -54,6 +55,36 @@ pub fn depot_staging() -> std::path::PathBuf {
         .unwrap_or_else(|| std::env::temp_dir().join("detent-depot"))
 }
 
+/// Where the app and the CLI cache the catalog's and NVIDIA's pages:
+/// `cache\<name>` next to the settings file
+/// (`%LOCALAPPDATA%\Detent\cache\catalog`), so it follows
+/// `DETENT_SETTINGS` like the rest of the per-user state. `None`: no cache.
+#[must_use]
+pub fn page_cache(name: &str) -> Option<PathBuf> {
+    page_cache_beside(crate::settings::default_path().as_deref(), name)
+}
+
+fn page_cache_beside(settings: Option<&Path>, name: &str) -> Option<PathBuf> {
+    Some(settings?.parent()?.join("cache").join(name))
+}
+
+/// The catalog's settings for a scan on `target` ([`page_cache`]).
+#[must_use]
+pub fn catalog_config(target: &Target) -> CatalogConfig {
+    let mut cfg = CatalogConfig::new(target.clone());
+    cfg.cache = page_cache("catalog");
+    cfg
+}
+
+/// NVIDIA's settings for a scan on `target` ([`page_cache`]).
+#[must_use]
+pub fn nvidia_config(target: &Target, studio: bool) -> NvidiaConfig {
+    let mut cfg = NvidiaConfig::new(target.clone());
+    cfg.cache = page_cache("nvidia");
+    cfg.studio = studio;
+    cfg
+}
+
 /// The depot source for `settings`, if a usable depot is paired.
 #[must_use]
 pub fn depot_source(settings: &Settings, target: &Target) -> Option<Arc<DepotSource>> {
@@ -76,14 +107,13 @@ pub fn build(settings: &Settings, target: &Target) -> Vec<Arc<dyn Source>> {
         out.push(Arc::new(SharedDepot(depot)));
     }
     if s.catalog {
-        out.push(Arc::new(CatalogSource::new(CatalogConfig::new(
-            target.clone(),
-        ))));
+        out.push(Arc::new(CatalogSource::new(catalog_config(target))));
     }
     if s.nvidia != NvidiaChannel::Off {
-        let mut cfg = NvidiaConfig::new(target.clone());
-        cfg.studio = s.nvidia == NvidiaChannel::Studio;
-        out.push(Arc::new(NvidiaSource::new(cfg)));
+        out.push(Arc::new(NvidiaSource::new(nvidia_config(
+            target,
+            s.nvidia == NvidiaChannel::Studio,
+        ))));
     }
     if let Some(u) = upstreams(settings, target) {
         out.push(Arc::new(SharedUpstreams(u)));
@@ -285,6 +315,29 @@ mod tests {
     use futures::executor::block_on;
 
     use super::*;
+
+    #[test]
+    fn page_caches_sit_beside_the_settings_file() {
+        // Like the upstreams' cache: `DETENT_SETTINGS=<dir>\settings.json`
+        // keeps the catalog's pages in `<dir>\cache\catalog`.
+        let settings = Path::new("portable").join("settings.json");
+        assert_eq!(
+            page_cache_beside(Some(&settings), "catalog"),
+            Some(Path::new("portable").join("cache").join("catalog"))
+        );
+        assert_eq!(page_cache_beside(None, "catalog"), None);
+        // The configs use it.
+        let t = Target::windows_x64(26100);
+        assert_eq!(catalog_config(&t).cache, page_cache("catalog"));
+        let n = nvidia_config(&t, true);
+        assert_eq!(n.cache, page_cache("nvidia"));
+        assert!(n.studio);
+        assert_eq!(
+            page_cache("nvidia"),
+            crate::settings::default_path()
+                .and_then(|p| Some(p.parent()?.join("cache").join("nvidia")))
+        );
+    }
 
     #[test]
     fn build_follows_the_switches() {

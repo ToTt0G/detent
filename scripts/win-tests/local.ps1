@@ -5,8 +5,8 @@
 # Read-only for the system: no installs, no helper, no admin rights, and the
 # person's own settings are not touched (DETENT_SETTINGS points at a fresh
 # file in .\out, so no driver server is paired and every source is on; the
-# vendor and SDIO caches go to .\out\upstreams, and LOCALAPPDATA points at
-# .\out\localappdata so the catalog's cache does too). Run in Windows
+# vendor and SDIO caches go to .\out\upstreams and the catalog's and
+# NVIDIA's to .\out\cache, next to that file). Run in Windows
 # PowerShell (5.1) started on its own, not from PowerShell 7:
 #
 #   mkdir C:\detent-test\local -Force; cd C:\detent-test\local
@@ -73,10 +73,7 @@ function TimingSummary($errFile) {
 New-Item -ItemType Directory -Force out | Out-Null
 $settings = Join-Path $PSScriptRoot 'out\settings.json'
 Remove-Item $settings -ErrorAction SilentlyContinue
-Remove-Item out\upstreams, out\localappdata -Recurse -Force -ErrorAction SilentlyContinue
-$realLocalAppData = $env:LOCALAPPDATA
-$env:LOCALAPPDATA = Join-Path $PSScriptRoot 'out\localappdata'
-New-Item -ItemType Directory -Force $env:LOCALAPPDATA | Out-Null
+Remove-Item out\upstreams, out\cache -Recurse -Force -ErrorAction SilentlyContinue
 $env:DETENT_SETTINGS = $settings
 $env:DETENT_TIMINGS = '1'
 
@@ -116,10 +113,10 @@ foreach ($run in 'cold', 'warm') {
     $r = Timed @('--json', 'updates') "out\updates-$run.json" "out\timings-$run.txt"
     $runs[$run] = $r
     Check "updates ($run): exit 0" ($r.code -eq 0) "($($r.code))"
-    Write-Host ("      {0}: {1:N1} s, peak working set {2:N0} MB, cache {3:N1} MB" -f $run, ($r.ms / 1000), ($r.peak / 1MB), ((DirBytes out\upstreams) / 1MB))
+    Write-Host ("      {0}: {1:N1} s, peak working set {2:N0} MB, cache {3:N1} MB" -f $run, ($r.ms / 1000), ($r.peak / 1MB), (((DirBytes out\upstreams) + (DirBytes out\cache)) / 1MB))
 }
-$cacheBytes = DirBytes out\upstreams
-$cacheParts = Get-ChildItem out\upstreams -Directory -ErrorAction SilentlyContinue |
+$cacheBytes = (DirBytes out\upstreams) + (DirBytes out\cache)
+$cacheParts = Get-ChildItem out\upstreams, out\cache -Directory -ErrorAction SilentlyContinue |
     ForEach-Object { '{0}={1:N1}MB' -f $_.Name, ((DirBytes $_.FullName) / 1MB) }
 
 # 4. Per device: every offer and where it came from; anything suspicious
@@ -212,8 +209,7 @@ public static class Win {
     Stop-Process -Id $app.Id -ErrorAction SilentlyContinue
 }
 
-if (-not $KeepCache) { Remove-Item out\upstreams, out\localappdata -Recurse -Force -ErrorAction SilentlyContinue }
+if (-not $KeepCache) { Remove-Item out\upstreams, out\cache -Recurse -Force -ErrorAction SilentlyContinue }
 Remove-Item Env:\DETENT_SETTINGS, Env:\DETENT_TIMINGS -ErrorAction SilentlyContinue
-$env:LOCALAPPDATA = $realLocalAppData
 Write-Host ''
 if ($failures -eq 0) { Write-Host 'ALL PASS' } else { Write-Host "$failures FAILED" }
