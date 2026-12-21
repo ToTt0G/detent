@@ -1,0 +1,2020 @@
+//! The window's root view: state the screen needs beyond the [`Model`]
+//! (animation, hover, focus, panels, timers), the flows that talk to the
+//! [`Backend`] (scan, batches, undo, restart, app update), and input.
+//!
+//! Rendering lives in [`crate::dial`], [`crate::chrome`] and
+//! [`crate::panels`]; they are `impl DetentApp` blocks over this state.
+//!
+//! The frame loop asks GPUI for another frame only while something moves;
+//! otherwise it sleeps until the next timer (idle CPU ≈ 0).
+
+use std::{
+    collections::{BTreeSet, HashMap},
+    rc::Rc,
+    time::{Duration, Instant},
+};
+
+use detent_core::{
+    Category, InstalledDriver,
+    batch::BatchPlan,
+    device::{Candidate, Device},
+    ids::{CandidateId, EntryId},
+    journal::{BatchItem, ItemOutcome, Timestamp, UndoTarget},
+    pipeline::ItemState,
+    runner::{BatchEvent, Control},
+};
+use futures::{StreamExt, channel::mpsc};
+use gpui::{
+    App, Context, FocusHandle, Focusable, KeyDownEvent, ScrollHandle, Task, Window,
+};
+
+use crate::{
+    anim::{ArcAnim, LabelAnim, Seeker, Settle},
+    backend::{Backend, RunSettings},
+    geom::{self, Columns, Dims, Key, LabelPos, Layout, LayoutParams, Level, Side},
+    model::{Activate, Effect, KnobAction, Mode, Model, St},
+    states::DevState,
+    theme::{Scheme, Theme},
+};
+
+/// Startup options (from the command line).
+#[derive(Debug, Clone)]
+pub(crate) struct Options {
+    /// Show a still of this state instead of scanning (screenshots).
+    pub state: Option<DevState>,
+    /// Behave as if Windows asked for reduced motion.
+    pub reduced_motion: bool,
+    /// Use this scheme instead of following the OS (screenshots).
+    pub scheme: Option<Scheme>,
+}
+
+/// The panels the plate morphs into.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Panel {
+    Settings,
+    History,
+    List,
+}
+
+/// A row of the list view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum ListKey {
+    Cat(Category),
+    Drv(usize),
+}
+
+/// What a history entry stands for.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) enum HistKey {
+    /// A batch entry.
+    Batch(EntryId),
+    /// Consecutive rollback entries of one entry (one "Back to" line).
+    Roll(Vec<EntryId>),
+    /// A full backup (taken at this time).
+    Backup(u64),
+}
+
+/// Something to do at a time (seconds on the app clock).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum Timer {
+    /// Launch: scan after a short beat.
+    AutoScan,
+    /// Knob hovered for 300 ms: reveal every name.
+    RevealOn,
+    /// Pointer left the names' band 300 ms ago.
+    RevealOff,
+    /// A hovered arc's label lingers 450 ms so the pointer can reach Skip.
+    HoverGrace(Key),
+    /// The done / up-to-date echo starts.
+    Echo,
+    /// The fake backend's app update becomes ready.
+    AppUpdate,
+    /// A history "Roll back n drivers?" ask times out.
+    AskExpire,
+    /// Next device name in the slot while scanning.
+    ScanName,
+    /// Only repaint (a delayed tooltip, the end of a flash).
+    Redraw,
+}
+
+/// The app-update state (SPEC §8.11).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AppUpdate {
+    None,
+    Ready(&'static str),
+    Applied(&'static str),
+}
+
+/// Settings (in memory for now; see the report's follow-ups).
+#[derive(Debug, Clone)]
+pub(crate) struct Settings {
+    pub restore_point: bool,
+    pub driver_packs: bool,
+    pub auto_update: bool,
+    /// Device names never offered again.
+    pub ignored: Vec<String>,
+}
+
+/// Focus handles of the fixed controls.
+pub(crate) struct Focus {
+    pub root: FocusHandle,
+    pub knob: FocusHandle,
+    pub ring: FocusHandle,
+    pub bead: FocusHandle,
+    pub toolbar: [FocusHandle; 3],
+    pub min: FocusHandle,
+    pub close: FocusHandle,
+    pub list_all: FocusHandle,
+    pub list_tree: FocusHandle,
+    /// Panel controls, by a stable name.
+    pub panel: HashMap<String, FocusHandle>,
+}
+
+/// The root view.
+pub(crate) struct DetentApp {
+    pub backend: Rc<Backend>,
+    pub m: Model,
+    pub settings: Settings,
+    pub theme: Theme,
+    pub reduce: bool,
+    reduce_flag: bool,
+    /// `--theme=` override; the OS appearance is ignored while set.
+    scheme_flag: Option<Scheme>,
+    /// The next frame snaps every animated value (a `--state` still).
+    pub snap_next: bool,
+
+    // ---- clock ----
+    t0: Instant,
+    pub now: f64,
+    last_frame: f64,
+    /// Time-based animations run until this time.
+    busy_until: f64,
+    timers: Vec<(f64, Timer)>,
+    wake_at: Option<f64>,
+    wake_task: Option<Task<()>>,
+
+    // ---- dial animation ----
+    pub dims: Dims,
+    pub arcs: Vec<ArcAnim>,
+    pub seal: f32,
+    pub seek_v: f32,
+    pub seeker: Option<Seeker>,
+    pub scan_p: f32,
+    pub scan_t: f32,
+    pub scan_a: f32,
+    /// Nothing measurable for 10 s: the scan ring spins instead.
+    pub scan_indet: bool,
+    scan_last: f64,
+    pub ring_full: f32,
+    pub ring_full_t: f32,
+    pub ring_alpha: f32,
+    pub echo_at: Option<f64>,
+    pub restart_at: f64,
+    pub rest: Layout,
+    pub level: Level,
+
+    // ---- labels ----
+    pub cols: Columns,
+    pub lab_pos: Vec<LabelPos>,
+    pub lab_band: (f32, f32),
+    pub labels: HashMap<Key, LabelAnim>,
+    /// The label that also shows versions (and Skip).
+    pub xk: Option<Key>,
+    show_all_was: bool,
+    reveal_t0: f64,
+    pub reveal: bool,
+    reveal_dismissed: bool,
+    /// Label rectangles from the last frame (stage coordinates), for hit-testing.
+    pub lab_rects: Vec<(Key, (f32, f32, f32, f32))>,
+
+    // ---- pointer and focus ----
+    pub hover: Option<Key>,
+    grace: Option<Key>,
+    lens_until: f64,
+    pub focus_key: Option<Key>,
+    pub rove: Option<Key>,
+    pub knob_hot: bool,
+    pub knob_focus_visible: bool,
+    knob_focused: bool,
+    /// A key has been pressed in this window. GPUI reports "last input was
+    /// keyboard" before any input at all, which would light focus rings and
+    /// the reveal at startup.
+    pub key_seen: bool,
+    ring_focused: bool,
+    bead_focused: bool,
+    pub knob_down: bool,
+    pub bead_hot: bool,
+    type_buf: (String, f64),
+    pub focus: Focus,
+
+    // ---- knob, slot, bead ----
+    pub knob_key: String,
+    pub knob_swap_at: f64,
+    pub knob_fill: f32,
+    pub knob_alt: f32,
+    pub knob_scale: f32,
+    pub slot_text: String,
+    pub slot_at: f64,
+    pub bead_since: Option<f64>,
+    /// A scan that failed outright, said in the slot.
+    pub scan_error: Option<String>,
+
+    // ---- work ----
+    work_t0: f64,
+    pub eta_shown: String,
+    eta_cand: String,
+    eta_since: f64,
+    control: Option<mpsc::UnboundedSender<Control>>,
+    batch_task: Option<Task<()>>,
+    batch_entry: Option<EntryId>,
+    /// Journal entry each installed driver was recorded in.
+    entry_of: HashMap<usize, EntryId>,
+    /// The driver bound before each driver was sent.
+    before: HashMap<CandidateId, Option<InstalledDriver>>,
+    /// Batch entries written by this app run (History undoes them in one click).
+    pub session_entries: Vec<EntryId>,
+    scan_task: Option<Task<()>>,
+    scan_names: Vec<String>,
+    scan_name_k: usize,
+    scan_wu_at: f64,
+    scan_devices: Vec<Device>,
+    scan_found: Vec<Candidate>,
+    scan_failures: Vec<String>,
+    scan_done: bool,
+    pub found: usize,
+    last_mode: Mode,
+    app_update_armed: bool,
+
+    // ---- panels ----
+    pub panel: Option<Panel>,
+    pub panel_was: Option<Panel>,
+    pub morph_at: f64,
+    pub list_open: BTreeSet<Category>,
+    list_cats_was: Option<bool>,
+    pub list_focus: Option<ListKey>,
+    pub list_scroll: ScrollHandle,
+    pub panel_scroll: ScrollHandle,
+    pub hist_open: Option<HistKey>,
+    pub hist_ask: Option<HistKey>,
+    pub hist_busy: bool,
+    pub backup_flash: Option<f64>,
+    pub backup_busy: bool,
+    pub app_update: AppUpdate,
+    pub update_dot_at: f64,
+    pub version: String,
+    pub tip: Option<(usize, f64)>,
+    /// Veil: (since, covering).
+    pub veil: Option<(f64, bool)>,
+    pub announce: String,
+    announce_n: u64,
+}
+
+impl DetentApp {
+    /// Builds the view; scans after 250 ms unless `opts.state` asks for a still.
+    pub(crate) fn new(
+        backend: Backend,
+        opts: &Options,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) -> Self {
+        let size = window.viewport_size();
+        let dims = Dims::new(f32::from(size.width), f32::from(size.height));
+        let reduce = opts.reduced_motion || crate::os::reduced_motion();
+        let scale = backend.install_scale();
+        let ignored = backend.ignored();
+        let focus = Focus {
+            root: cx.focus_handle(),
+            knob: cx.focus_handle().tab_index(10).tab_stop(true),
+            ring: cx.focus_handle().tab_index(11).tab_stop(true),
+            bead: cx.focus_handle().tab_index(12).tab_stop(true),
+            toolbar: [
+                cx.focus_handle().tab_index(1).tab_stop(true),
+                cx.focus_handle().tab_index(2).tab_stop(true),
+                cx.focus_handle().tab_index(3).tab_stop(true),
+            ],
+            min: cx.focus_handle().tab_index(4).tab_stop(true),
+            close: cx.focus_handle().tab_index(5).tab_stop(true),
+            list_all: cx.focus_handle().tab_index(20).tab_stop(true),
+            list_tree: cx.focus_handle().tab_index(21).tab_stop(true),
+            panel: HashMap::new(),
+        };
+        cx.observe_window_appearance(window, |this: &mut Self, window, cx| {
+            if this.scheme_flag.is_none() {
+                this.theme = Theme::new(Scheme::from_appearance(window.appearance()));
+                cx.notify();
+            }
+        })
+        .detach();
+        cx.observe_window_activation(window, |this: &mut Self, window, cx| {
+            if window.is_window_active() {
+                this.reduce = this.reduce_flag || crate::os::reduced_motion();
+                cx.notify();
+            }
+        })
+        .detach();
+        let mut app = Self {
+            backend: Rc::new(backend),
+            m: Model::new(scale),
+            settings: Settings {
+                restore_point: true,
+                driver_packs: true,
+                auto_update: true,
+                ignored,
+            },
+            theme: Theme::new(
+                opts.scheme
+                    .unwrap_or_else(|| Scheme::from_appearance(window.appearance())),
+            ),
+            scheme_flag: opts.scheme,
+            reduce,
+            reduce_flag: opts.reduced_motion,
+            snap_next: false,
+            t0: Instant::now(),
+            now: 0.0,
+            last_frame: 0.0,
+            busy_until: 0.0,
+            timers: Vec::new(),
+            wake_at: None,
+            wake_task: None,
+            dims,
+            arcs: Vec::new(),
+            seal: 0.0,
+            seek_v: 0.0,
+            seeker: None,
+            scan_p: 0.0,
+            scan_t: 0.0,
+            scan_a: 0.0,
+            scan_indet: false,
+            scan_last: 0.0,
+            ring_full: 0.0,
+            ring_full_t: 0.0,
+            ring_alpha: 1.0,
+            echo_at: None,
+            restart_at: -10.0,
+            rest: Layout::default(),
+            level: Level::Drivers,
+            cols: Columns::default(),
+            lab_pos: Vec::new(),
+            lab_band: (0.0, 0.0),
+            labels: HashMap::new(),
+            xk: None,
+            show_all_was: false,
+            reveal_t0: 0.0,
+            reveal: false,
+            reveal_dismissed: false,
+            lab_rects: Vec::new(),
+            hover: None,
+            grace: None,
+            lens_until: 0.0,
+            focus_key: None,
+            rove: None,
+            knob_hot: false,
+            knob_focus_visible: false,
+            knob_focused: false,
+            key_seen: false,
+            ring_focused: false,
+            bead_focused: false,
+            knob_down: false,
+            bead_hot: false,
+            type_buf: (String::new(), -10.0),
+            focus,
+            knob_key: String::new(),
+            knob_swap_at: -10.0,
+            knob_fill: 0.0,
+            knob_alt: 0.0,
+            knob_scale: 1.0,
+            slot_text: String::new(),
+            slot_at: -10.0,
+            bead_since: None,
+            scan_error: None,
+            work_t0: 0.0,
+            eta_shown: String::new(),
+            eta_cand: String::new(),
+            eta_since: 0.0,
+            control: None,
+            batch_task: None,
+            batch_entry: None,
+            entry_of: HashMap::new(),
+            before: HashMap::new(),
+            session_entries: Vec::new(),
+            scan_task: None,
+            scan_names: Vec::new(),
+            scan_name_k: 0,
+            scan_wu_at: 0.0,
+            scan_devices: Vec::new(),
+            scan_found: Vec::new(),
+            scan_failures: Vec::new(),
+            scan_done: false,
+            found: 0,
+            last_mode: Mode::Idle,
+            app_update_armed: false,
+            panel: None,
+            panel_was: None,
+            morph_at: -10.0,
+            list_open: BTreeSet::new(),
+            list_cats_was: None,
+            list_focus: None,
+            list_scroll: ScrollHandle::new(),
+            panel_scroll: ScrollHandle::new(),
+            hist_open: None,
+            hist_ask: None,
+            hist_busy: false,
+            backup_flash: None,
+            backup_busy: false,
+            app_update: AppUpdate::None,
+            update_dot_at: -10.0,
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+            tip: None,
+            veil: None,
+            announce: String::new(),
+            announce_n: 0,
+        };
+        match opts.state {
+            Some(s) => app.apply_state(s),
+            None => app.at(0.25, Timer::AutoScan),
+        }
+        app.focus.knob.focus(window, cx);
+        app
+    }
+
+    // ---------- clock and timers ----------
+
+    fn clock(&self) -> f64 {
+        self.t0.elapsed().as_secs_f64()
+    }
+
+    /// Syncs `now` with the wall clock (call at the top of every handler).
+    pub(crate) fn sync(&mut self) {
+        self.now = self.clock();
+    }
+
+    /// Shortens a delay under reduced motion (the prototype's `ms`).
+    pub(crate) fn ms(&self, secs: f64) -> f64 {
+        if self.reduce { secs.min(0.06) } else { secs }
+    }
+
+    /// Schedules `t` in `secs` (replacing an earlier one of the same kind).
+    pub(crate) fn at(&mut self, secs: f64, t: Timer) {
+        self.timers.retain(|(_, x)| *x != t);
+        self.timers.push((self.now + secs, t));
+    }
+
+    fn cancel(&mut self, t: Timer) {
+        self.timers.retain(|(_, x)| *x != t);
+    }
+
+    fn cancel_where(&mut self, f: impl Fn(&Timer) -> bool) {
+        self.timers.retain(|(_, x)| !f(x));
+    }
+
+    /// Keeps frames coming for `secs` (a time-based animation started).
+    pub(crate) fn hold(&mut self, secs: f64) {
+        self.busy_until = self.busy_until.max(self.now + secs);
+    }
+
+    fn fire_due(&mut self, cx: &mut Context<'_, Self>) {
+        while let Some(pos) = self.timers.iter().position(|(t, _)| *t <= self.now) {
+            let (_, t) = self.timers.remove(pos);
+            self.fire(t, cx);
+        }
+    }
+
+    fn fire(&mut self, t: Timer, cx: &mut Context<'_, Self>) {
+        match t {
+            Timer::AutoScan => self.start_scan(cx),
+            Timer::RevealOn => {
+                if self.knob_hot && self.panel.is_none() {
+                    self.set_reveal(true);
+                }
+            }
+            Timer::RevealOff => self.set_reveal(false),
+            Timer::HoverGrace(k) => {
+                self.grace = None;
+                if self.hover == Some(k) {
+                    self.hover = None;
+                }
+            }
+            Timer::Echo => {
+                if !self.reduce {
+                    self.echo_at = Some(self.now);
+                    self.hold(0.9);
+                }
+            }
+            Timer::AppUpdate => {
+                if self.app_update == AppUpdate::None
+                    && let Some((_, v)) = self.backend.app_update_after()
+                {
+                    self.app_update = AppUpdate::Ready(v);
+                    self.update_dot_at = self.now;
+                    self.hold(0.3);
+                }
+            }
+            Timer::AskExpire => self.hist_ask = None,
+            Timer::ScanName => self.next_scan_name(),
+            Timer::Redraw => {}
+        }
+    }
+
+    /// Asks for the next frame, or sleeps until the next timer.
+    fn schedule(&mut self, moving: bool, window: &mut Window, cx: &mut Context<'_, Self>) {
+        if moving || self.now < self.busy_until {
+            window.request_animation_frame();
+            return;
+        }
+        let next = self
+            .timers
+            .iter()
+            .map(|(t, _)| *t)
+            .fold(f64::INFINITY, f64::min);
+        if !next.is_finite() {
+            self.wake_at = None;
+            self.wake_task = None;
+            return;
+        }
+        if self.wake_at == Some(next) && self.wake_task.is_some() {
+            return;
+        }
+        self.wake_at = Some(next);
+        let wait = Duration::from_secs_f64((next - self.now).max(0.0) + 0.001);
+        self.wake_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(wait).await;
+            let _ = this.update(cx, |this, cx| {
+                this.wake_task = None;
+                this.wake_at = None;
+                cx.notify();
+            });
+        }));
+    }
+
+    /// Follows keyboard focus (GPUI has no focus events on plain elements):
+    /// what is focused, and whether it got there by keyboard.
+    /// Focus came from the keyboard (focus rings and keyboard-only reveals).
+    pub(crate) fn keyboard(&self, window: &Window) -> bool {
+        self.key_seen && window.last_input_was_keyboard()
+    }
+
+    fn sync_focus(&mut self, window: &Window) {
+        let kb = self.keyboard(window);
+        // Keyboard-visible focus: a key pressed while the knob already holds
+        // focus lights it too.
+        let knob = self.focus.knob.is_focused(window) && kb;
+        if knob != self.knob_focused {
+            self.knob_focused = knob;
+            self.knob_focus(knob);
+        }
+        let ring = self.focus.ring.is_focused(window);
+        if ring != self.ring_focused {
+            self.ring_focused = ring;
+            self.ring_focus(ring, window);
+        }
+        let bead = self.focus.bead.is_focused(window) && kb;
+        if bead != self.bead_focused {
+            self.bead_focused = bead;
+            self.bead_hot = bead;
+        }
+    }
+
+    /// Runs one frame: due timers, mode changes, animation. Called from render.
+    pub(crate) fn frame(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        self.sync();
+        self.sync_focus(window);
+        let size = window.viewport_size();
+        self.dims = Dims::new(f32::from(size.width), f32::from(size.height));
+        self.fire_due(cx);
+        self.on_mode_change();
+        #[allow(clippy::cast_possible_truncation, reason = "a frame's dt")]
+        let dt = (self.now - self.last_frame).clamp(0.0, 0.05) as f32;
+        self.last_frame = self.now;
+        let moving = self.step(dt);
+        self.schedule(moving, window, cx);
+    }
+
+    // ---------- mode changes ----------
+
+    /// Shows the model's estimate at once (stills).
+    pub(crate) fn eta_from_model(&mut self) {
+        self.eta_shown = self.m.eta.text().to_string();
+        self.eta_cand.clone_from(&self.eta_shown);
+        self.last_mode = self.m.mode;
+    }
+
+    fn on_mode_change(&mut self) {
+        let mode = self.m.mode;
+        if mode == self.last_mode {
+            return;
+        }
+        let was = self.last_mode;
+        self.last_mode = mode;
+        self.set_reveal(false);
+        self.reveal_dismissed = self.knob_hot && !self.knob_focus_visible;
+        self.restart_at = self.now;
+        if self.m.needs_restart {
+            // The amber arcs pulse for 2.1 s in any mode (restart, error).
+            self.hold(2.2);
+        }
+        match mode {
+            Mode::Working => {
+                self.work_t0 = self.now;
+                self.eta_shown.clear();
+                self.eta_cand.clear();
+            }
+            Mode::Done | Mode::UpToDate => {
+                if mode == Mode::UpToDate {
+                    self.ring_full_t = 1.0;
+                }
+                let d = self.ms(0.52);
+                self.at(d, Timer::Echo);
+            }
+            Mode::Results if was == Mode::Scanning => self.arm_app_update(),
+            Mode::Restart => self.hold(2.2),
+            _ => {}
+        }
+    }
+
+    fn arm_app_update(&mut self) {
+        if self.app_update_armed {
+            return;
+        }
+        self.app_update_armed = true;
+        if let Some((after, _)) = self.backend.app_update_after() {
+            self.at(after.as_secs_f64(), Timer::AppUpdate);
+        }
+    }
+
+    // ---------- the frame step (SPEC §5, §10) ----------
+
+    /// The keys pointed at now: hover, else keyboard focus.
+    pub(crate) fn hot(&self) -> Option<Key> {
+        if self.panel.is_some() {
+            return None;
+        }
+        self.hover.or(self.focus_key)
+    }
+
+    pub(crate) fn params(&self) -> LayoutParams {
+        let n = self.m.n();
+        LayoutParams {
+            level: self.level,
+            zoom: self.m.zoom,
+            single: n == 1 && self.m.mode != Mode::Scanning,
+            single_done: n == 1 && self.m.drivers[0].st == St::Done,
+            seek: self.seek_v,
+            seal: self.seal,
+        }
+    }
+
+    pub(crate) fn ring_keys(&self) -> Vec<Key> {
+        geom::ring_keys(&self.m.ring, self.level, self.m.zoom)
+    }
+
+    /// The animated midpoint of `k` (leader lines, marks, stand-ins).
+    pub(crate) fn shown_mid(&self, k: Key) -> Option<f32> {
+        match k {
+            Key::Driver(i) => self.arcs.get(i).map(|a| (a.s + a.e) / 2.0),
+            Key::Group(g) => {
+                let ids = self.m.ring.groups.get(g)?;
+                let s = self.arcs.get(*ids.first()?)?.s;
+                let e = self.arcs.get(*ids.last()?)?.e;
+                Some((s + e) / 2.0)
+            }
+            Key::Back => self.rest.mid(Key::Back),
+            Key::More(side) => {
+                let f = self.cols.more(side);
+                Some((self.shown_mid(*f.first()?)? + self.shown_mid(*f.last()?)?) / 2.0)
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_lines, reason = "one pass over everything that moves, as in the spec")]
+    fn step(&mut self, dt: f32) -> bool {
+        let snap = self.reduce || std::mem::take(&mut self.snap_next);
+        let mut st = Settle::default();
+        let now = self.now;
+        let n = self.m.n();
+        self.level = geom::level(n, &self.dims);
+        if self.m.zoom.is_some_and(|z| self.level != Level::Groups || z >= self.m.ring.groups.len()) {
+            self.m.zoom = None;
+        }
+        self.m.tick_install(now);
+
+        let seal_t = if self.m.mode == Mode::Done && self.m.sealable() {
+            1.0
+        } else {
+            0.0
+        };
+        st.go(&mut self.seal, seal_t, dt, 6.0, snap);
+        let seek_t = if self.m.mode == Mode::Scanning && self.seeker.is_some_and(|s| s.on) {
+            #[allow(clippy::cast_precision_loss, reason = "small counts")]
+            let v = (360.0 / (self.found as f32 + 1.0)).clamp(16.0, 360.0);
+            v
+        } else {
+            0.0
+        };
+        st.go_eps(&mut self.seek_v, seek_t, dt, 9.0, snap, 0.05);
+
+        // Layout at rest, and with the lens.
+        if self.arcs.len() < self.m.drivers.len() {
+            let a = self.seeker.map_or(-90.0, |s| s.a);
+            self.arcs.resize(self.m.drivers.len(), ArcAnim::at(a));
+        }
+        self.arcs.truncate(self.m.drivers.len());
+        let params = self.params();
+        self.rest = geom::layout(&self.m.ring, &self.dims, &params, None);
+        let keys = self.ring_keys();
+        self.sync_keys(&keys);
+        let hot = self.hot();
+        let lens = hot.and_then(|h| {
+            geom::lens_for(h, &self.rest, &self.m.ring, self.level, self.m.zoom, &self.dims)
+        });
+        let tgt = match &lens {
+            Some(l) => geom::layout(&self.m.ring, &self.dims, &params, Some(l)),
+            None => self.rest.clone(),
+        };
+        let rate = if now < self.lens_until { 20.0 } else { 9.0 };
+        for i in 0..self.arcs.len() {
+            let Some((ts, te)) = tgt.slot.get(i).copied().flatten() else {
+                continue;
+            };
+            let d = &mut self.m.drivers[i];
+            if let Some(t) = d.pop_at
+                && now >= t
+            {
+                d.pop_at = None;
+                self.arcs[i].pop = 1.0;
+            }
+            let (dl, fill) = (d.dl, d.fill);
+            let is_hot = hot == Some(Key::Driver(i)) && self.m.actionable(i);
+            let active = self.m.active == Some(i);
+            let a = &mut self.arcs[i];
+            st.go_eps(&mut a.s, ts, dt, rate, snap, 0.01);
+            st.go_eps(&mut a.e, te, dt, rate, snap, 0.01);
+            st.go(&mut a.dlv, dl, dt, 7.0, snap);
+            st.go(&mut a.fv, fill, dt, if fill >= 1.0 { 14.0 } else { 7.0 }, snap);
+            st.go(&mut a.hv, if is_hot { 1.0 } else { 0.0 }, dt, 20.0, snap);
+            st.go(&mut a.act, if active { 1.0 } else { 0.0 }, dt, rate, snap);
+            st.go(&mut a.pop, 0.0, dt, 7.0, snap);
+        }
+
+        // Seeker, scan progress, rings.
+        if let Some(mut s) = self.seeker {
+            let last = self.m.ring.order().last();
+            let end = last.and_then(|i| tgt.slot.get(i).copied().flatten()).map_or(-90.0, |x| x.1);
+            let ta = end + (self.seek_v / 2.0).min(12.0 / self.dims.px_deg + 2.0);
+            st.go_eps(&mut s.a, ta, dt, 8.0, snap, 0.02);
+            let on = if s.on { 1.0 } else { 0.0 };
+            st.go(&mut s.size, on, dt, if s.on { 5.0 } else { 9.0 }, snap);
+            self.seeker = if !s.on && s.size < 0.01 { None } else { Some(s) };
+            if self.seeker.is_some() && !self.reduce {
+                st.moving = true; // it pulses
+            }
+        }
+        if self.m.mode == Mode::Scanning {
+            self.scan_indet = now - self.scan_last > 10.0;
+            if self.scan_indet && !self.reduce {
+                st.moving = true;
+            }
+        }
+        st.go(&mut self.scan_p, self.scan_t, dt, 5.0, snap);
+        let sa = if self.m.mode == Mode::Scanning { 1.0 } else { 0.0 };
+        st.go(&mut self.scan_a, sa, dt, 10.0, snap);
+        st.go(&mut self.ring_full, self.ring_full_t, dt, 4.5, snap);
+        let ra = if self.panel.is_some() { 0.0 } else { 1.0 };
+        st.go(&mut self.ring_alpha, ra, dt, 14.0, snap);
+        if let Some(e) = self.echo_at
+            && now - e >= 0.9
+        {
+            self.echo_at = None;
+        }
+        if self.m.mode == Mode::Restart && now - self.restart_at < 2.1 && !self.reduce {
+            st.moving = true;
+        }
+
+        // Knob.
+        let knob = self.knob();
+        if knob.key != self.knob_key {
+            self.knob_key.clone_from(&knob.key);
+            self.knob_swap_at = now;
+            self.hold(0.22);
+        }
+        let engaged = self.knob_hot || self.knob_focus_visible;
+        let fill = if knob.go || (knob.add && engaged) { 1.0 } else { 0.0 };
+        st.go(&mut self.knob_fill, fill, dt, 16.0, snap);
+        let alt = if knob.alt.is_some() && engaged { 1.0 } else { 0.0 };
+        st.go(&mut self.knob_alt, alt, dt, 22.0, snap);
+        let scale = if self.knob_down && !knob.disabled {
+            0.97
+        } else if self.knob_hot && knob.go {
+            1.035
+        } else {
+            1.0
+        };
+        st.go(&mut self.knob_scale, scale, dt, 24.0, snap);
+
+        // Slot and bead.
+        let slot = self.slot_words();
+        if slot != self.slot_text {
+            self.slot_text = slot;
+            self.slot_at = now;
+            self.hold(0.12);
+        }
+        let bead = self.bead_on();
+        match (bead, self.bead_since) {
+            (true, None) => {
+                self.bead_since = Some(now);
+                self.hold(0.6);
+            }
+            (false, Some(_)) => {
+                self.bead_since = None;
+                self.bead_hot = false;
+            }
+            _ => {}
+        }
+
+        // ETA (SPEC §8.5).
+        if self.m.mode == Mode::Working && now - self.work_t0 >= if self.reduce { 0.0 } else { 0.65 } {
+            let s = self.m.eta.text().to_string();
+            if s != self.eta_cand {
+                self.eta_cand.clone_from(&s);
+                self.eta_since = now;
+            }
+            if s != self.eta_shown {
+                if now - self.eta_since > 0.35 || self.eta_shown.is_empty() {
+                    self.eta_shown = s;
+                } else {
+                    self.at(0.36, Timer::Redraw);
+                }
+            }
+        }
+
+        self.step_labels(dt, &mut st, &keys);
+        st.moving
+    }
+
+    /// Keeps hover, focus and roving keys valid when the keys change.
+    fn sync_keys(&mut self, keys: &[Key]) {
+        let valid = |k: Option<Key>| k.filter(|k| keys.contains(k));
+        self.hover = valid(self.hover);
+        self.focus_key = valid(self.focus_key);
+        if self.rove.is_none_or(|r| !keys.contains(&r)) {
+            self.rove = keys.first().copied();
+        }
+    }
+
+    /// Label columns, placement and visibility (SPEC §5.4).
+    fn step_labels(&mut self, dt: f32, st: &mut Settle, keys: &[Key]) {
+        let now = self.now;
+        self.cols = geom::columns(keys, &self.rest, self.dims.cap);
+        let rest = &self.rest;
+        let cols = &self.cols;
+        let mid = |k: Key| match k {
+            Key::More(_) => None,
+            _ => rest.mid(k),
+        };
+        let (mut pos, band) = geom::place_labels(&self.dims, cols, mid);
+        self.lab_band = band;
+        let h = self.hot();
+        if let Some(h) = h
+            && self.cols.folded(h)
+            && let Some(m) = self.rest.mid(h)
+        {
+            pos.push(geom::lone_label(&self.dims, h, m));
+        }
+        self.lab_pos = pos;
+        let mode = self.m.mode;
+        let quiet = self.panel.is_some() || matches!(mode, Mode::Scanning | Mode::Undoing);
+        let single = self.m.n() == 1 && matches!(mode, Mode::Results | Mode::Working | Mode::Error);
+        let show_all = !quiet && (self.reveal || single);
+        let laid: Vec<Key> = self.cols.keys.clone();
+        if show_all && !self.show_all_was {
+            self.reveal_t0 = now;
+            let n = laid.len();
+            for (j, k) in laid.iter().enumerate() {
+                let delay = if self.reduce { 0 } else { geom::reveal_delay_ms(j, n) };
+                self.labels.entry(*k).or_default().delay_ms = delay;
+            }
+            self.hold(0.45);
+        }
+        self.show_all_was = show_all;
+        let xk = if quiet {
+            None
+        } else if let Some(h) = h.filter(|h| matches!(h, Key::Driver(_) | Key::Group(_))) {
+            Some(h)
+        } else if single {
+            laid.first().copied()
+        } else {
+            None
+        };
+        self.xk = xk;
+        let xpos = xk.and_then(|x| self.lab_pos.iter().find(|p| p.key == x).copied());
+        let xh = 46.0;
+        let mut want_keys: Vec<Key> = self.lab_pos.iter().map(|p| p.key).collect();
+        want_keys.extend(h);
+        self.labels.retain(|k, _| want_keys.contains(k) || laid.contains(k));
+        for p in self.lab_pos.clone() {
+            let k = p.key;
+            let l = self.labels.entry(k).or_default();
+            #[allow(clippy::cast_precision_loss, reason = "ms")]
+            let after = (now - self.reveal_t0) * 1000.0 >= l.delay_ms as f64;
+            let mut want = !quiet && ((laid.contains(&k) && show_all && after) || Some(k) == h);
+            if want
+                && let Some(x) = xpos
+                && k != x.key
+                && p.side == x.side
+                && p.y > x.y - (geom::LABEL_PITCH - 3.0)
+                && p.y < x.y + xh
+            {
+                want = false;
+            }
+            let target = if want { 1.0 } else { 0.0 };
+            let rate = if want { 16.0 } else { 22.0 };
+            let before = l.vis;
+            geom::approach(&mut l.vis, target, dt, rate, self.reduce);
+            if l.vis < 0.004 {
+                l.vis = 0.0;
+            } else if l.vis > 0.996 {
+                l.vis = 1.0;
+            }
+            if (l.vis - before).abs() > 1e-4 || (l.vis - target).abs() > 1e-4 {
+                st.moving = true;
+            }
+            if want && !after {
+                st.moving = true;
+            }
+        }
+    }
+
+    // ---------- words ----------
+
+    pub(crate) fn knob(&self) -> crate::model::Knob {
+        self.m.knob(&self.eta_shown, self.found)
+    }
+
+    /// The slot under the dial (SPEC §5.6).
+    pub(crate) fn slot_words(&self) -> String {
+        if self.panel.is_some() {
+            return String::new();
+        }
+        if self.bead_hot {
+            return "Undo".into();
+        }
+        if self.knob_hot || self.knob_focus_visible {
+            let c = self.m.caption();
+            if !c.is_empty() {
+                return c;
+            }
+        }
+        let m = &self.m;
+        let n = m.n();
+        match m.mode {
+            Mode::Idle => self.scan_error.clone().unwrap_or_default(),
+            Mode::Scanning => m.scan_name.clone(),
+            Mode::Working if n > 1 => m.active.map(|i| m.drivers[i].name.clone()).unwrap_or_default(),
+            Mode::Error if n > 1 => {
+                let f = m.failed();
+                f.first()
+                    .map(|&i| {
+                        let more = if f.len() > 1 { format!("\u{1}+{}", f.len() - 1) } else { String::new() };
+                        format!(
+                            "{}{more}\n{}",
+                            m.drivers[i].name,
+                            m.drivers[i].from.clone().unwrap_or_else(|| "\u{2013}".into())
+                        )
+                    })
+                    .unwrap_or_default()
+            }
+            Mode::Restart => {
+                let r: Vec<usize> = (0..n).filter(|&i| m.drivers[i].reboot_required).collect();
+                if r.len() == 1 && !(n == 1 && self.hot().is_some()) {
+                    m.drivers[r[0]].name.clone()
+                } else {
+                    String::new()
+                }
+            }
+            Mode::Results => m.zoom.map(|z| m.group_name(z).to_owned()).unwrap_or_default(),
+            _ => String::new(),
+        }
+    }
+
+    pub(crate) fn bead_on(&self) -> bool {
+        matches!(
+            self.m.mode,
+            Mode::Results | Mode::Done | Mode::Restart | Mode::Error
+        ) && !self.m.session.is_empty()
+            && self.panel.is_none()
+            && !self.m.undo_restart
+    }
+
+    pub(crate) fn run_settings(&self) -> RunSettings {
+        RunSettings {
+            restore_point: self.settings.restore_point,
+            driver_packs: self.settings.driver_packs,
+        }
+    }
+
+    fn say(&mut self, text: String) {
+        self.announce_n += 1;
+        self.announce = text;
+    }
+
+    /// The live-region id changes with every announcement so repeats are read.
+    pub(crate) fn announce_id(&self) -> u64 {
+        self.announce_n
+    }
+
+    // ---------- effects ----------
+
+    pub(crate) fn run(&mut self, fx: Vec<Effect>, cx: &mut Context<'_, Self>) {
+        for f in fx {
+            match f {
+                Effect::Announce(s) => self.say(s),
+                Effect::Start(plan) => self.start_batch(plan, cx),
+                Effect::Control(c) => {
+                    if let Control::Enqueue(o) = &c {
+                        self.note_before(&o.candidate.id, &o.candidate.device);
+                    }
+                    if let Some(tx) = &self.control {
+                        let _ = tx.unbounded_send(c);
+                    }
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn note_before(&mut self, id: &CandidateId, device: &detent_core::ids::DeviceInstanceId) {
+        if !self.before.contains_key(id) {
+            self.before.insert(id.clone(), self.backend.bound(device));
+        }
+    }
+
+    fn start_batch(&mut self, plan: BatchPlan, cx: &mut Context<'_, Self>) {
+        for o in &plan.items {
+            self.note_before(&o.candidate.id, &o.candidate.device);
+        }
+        let (fut, handle) = self.backend.run(plan, self.run_settings());
+        cx.background_executor().spawn(fut).detach();
+        self.control = Some(handle.control);
+        self.batch_entry = self.backend.begin_batch();
+        if let Some(e) = self.batch_entry {
+            self.session_entries.push(e);
+        }
+        let mut events = handle.events;
+        self.batch_task = Some(cx.spawn(async move |this, cx| {
+            while let Some(ev) = events.next().await {
+                if this.update(cx, |app, cx| app.on_batch(&ev, cx)).is_err() {
+                    break;
+                }
+            }
+        }));
+    }
+
+    fn on_batch(&mut self, ev: &BatchEvent, cx: &mut Context<'_, Self>) {
+        self.sync();
+        self.journal_event(ev);
+        if matches!(ev, BatchEvent::Finished(_)) {
+            self.control = None;
+            self.batch_entry = None;
+        }
+        let fx = self.m.on_batch(ev, self.now);
+        self.run(fx, cx);
+    }
+
+    /// Writes the journal as the batch runs (the helper does this in the
+    /// real app).
+    fn journal_event(&mut self, ev: &BatchEvent) {
+        let Some(entry) = self.batch_entry else {
+            return;
+        };
+        let items: Vec<&detent_core::pipeline::ItemView> = match ev {
+            BatchEvent::Item(it) => vec![it],
+            BatchEvent::Idle(r) | BatchEvent::Finished(r) => r.items.iter().collect(),
+            _ => Vec::new(),
+        };
+        for it in items {
+            let ItemState::Done { reboot_required } = it.state else {
+                continue;
+            };
+            let Some(i) = self.m.drivers.iter().position(|d| d.id() == &it.id) else {
+                continue;
+            };
+            if self.entry_of.get(&i) == Some(&entry) {
+                continue;
+            }
+            self.entry_of.insert(i, entry);
+            let d = &self.m.drivers[i];
+            let item = BatchItem {
+                device: d.offer.candidate.device.clone(),
+                device_name: d.offer.device_name.clone(),
+                candidate: it.id.clone(),
+                before: self.before.get(&it.id).cloned().flatten(),
+                after: self.backend.bound(&d.offer.candidate.device),
+                outcome: ItemOutcome::Installed { reboot_required },
+            };
+            self.backend.update_batch(entry, |b| {
+                b.items.push(item);
+                b.reboot_pending |= reboot_required;
+            });
+        }
+        if let BatchEvent::RestorePoint(s) = ev {
+            let s = s.clone();
+            self.backend.update_batch(entry, |b| b.restore_point = s);
+        }
+        if matches!(ev, BatchEvent::Finished(_)) {
+            self.backend
+                .update_batch(entry, |b| b.finished_at = Some(Timestamp::now()));
+        }
+    }
+
+    // ---------- scan (SPEC §8.2) ----------
+
+    pub(crate) fn start_scan(&mut self, cx: &mut Context<'_, Self>) {
+        self.sync();
+        if let Some(tx) = self.control.take() {
+            let _ = tx.unbounded_send(Control::Close);
+        }
+        self.batch_task = None;
+        self.batch_entry = None;
+        self.entry_of.clear();
+        self.before.clear();
+        self.m.scan_start();
+        self.arcs.clear();
+        self.labels.clear();
+        self.hover = None;
+        self.focus_key = None;
+        self.grace = None;
+        self.set_reveal(false);
+        self.seal = 0.0;
+        self.ring_full = 0.0;
+        self.ring_full_t = 0.0;
+        self.seek_v = 360.0;
+        self.seeker = Some(Seeker {
+            a: -86.0,
+            size: 0.0,
+            on: true,
+        });
+        self.found = 0;
+        self.scan_p = 0.0;
+        self.scan_t = 0.0;
+        self.scan_indet = false;
+        self.scan_last = self.now;
+        self.scan_error = None;
+        self.scan_found.clear();
+        self.scan_failures.clear();
+        self.scan_devices.clear();
+        self.scan_names.clear();
+        self.scan_done = false;
+        self.list_cats_was = None;
+        self.list_focus = None;
+        self.list_open.clear();
+        self.say("Scanning".into());
+
+        let devices = self.backend.devices();
+        let sources = self.backend.sources(self.run_settings());
+        let (tx, mut rx) = mpsc::unbounded::<ScanMsg>();
+        cx.background_executor()
+            .spawn(async move {
+                let devs = match devices.await {
+                    Ok(d) => d,
+                    Err(e) => {
+                        let _ = tx.unbounded_send(ScanMsg::Failed(e.message.clone()));
+                        let _ = tx.unbounded_send(ScanMsg::Done);
+                        return;
+                    }
+                };
+                let _ = tx.unbounded_send(ScanMsg::Devices(devs.clone()));
+                let mut all = futures::stream::select_all(sources.iter().map(|s| s.scan(&devs)));
+                while let Some(r) = all.next().await {
+                    let msg = match r {
+                        Ok(c) => ScanMsg::Found(Box::new(c)),
+                        Err(e) => ScanMsg::Failed(e.message.clone()),
+                    };
+                    if tx.unbounded_send(msg).is_err() {
+                        return;
+                    }
+                }
+                let _ = tx.unbounded_send(ScanMsg::Done);
+            })
+            .detach();
+        self.scan_task = Some(cx.spawn(async move |this, cx| {
+            while let Some(msg) = rx.next().await {
+                if this.update(cx, |app, cx| app.on_scan(msg, cx)).is_err() {
+                    break;
+                }
+            }
+        }));
+        cx.notify();
+    }
+
+    fn on_scan(&mut self, msg: ScanMsg, cx: &mut Context<'_, Self>) {
+        self.sync();
+        if self.m.mode != Mode::Scanning {
+            return;
+        }
+        self.scan_last = self.now;
+        match msg {
+            ScanMsg::Devices(devs) => {
+                self.scan_names = devs.iter().map(|d| d.name.as_str().to_owned()).collect();
+                // Stage 1: every device is named while it is checked
+                // against the offers (0 → 0.7).
+                #[allow(clippy::cast_precision_loss, reason = "small counts")]
+                let stage = (devs.len() as f64 * 0.06).clamp(0.6, 1.5);
+                self.scan_wu_at = self.now + self.ms(stage);
+                self.scan_devices = devs;
+                self.next_scan_name();
+            }
+            ScanMsg::Found(c) => {
+                self.scan_found.push(*c);
+                self.evaluate();
+                if self.now >= self.scan_wu_at {
+                    self.scan_t += (0.97 - self.scan_t) * 0.12;
+                }
+            }
+            ScanMsg::Failed(e) => self.scan_failures.push(e),
+            ScanMsg::Done => {
+                self.scan_done = true;
+                if self.now >= self.scan_wu_at {
+                    self.finish_scan(cx);
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn evaluate(&mut self) {
+        let offers = self
+            .backend
+            .evaluate(&self.scan_devices, &self.scan_found, self.settings.driver_packs)
+            .into_iter()
+            .filter(|o| !self.settings.ignored.iter().any(|n| n == o.device_name.as_str()))
+            .collect::<Vec<_>>();
+        self.m.scan_offers(&offers);
+        self.found = self.m.n();
+    }
+
+    fn next_scan_name(&mut self) {
+        if self.m.mode != Mode::Scanning {
+            return;
+        }
+        if self.now < self.scan_wu_at && !self.scan_names.is_empty() {
+            let k = self.scan_name_k % self.scan_names.len();
+            self.m.scan_name.clone_from(&self.scan_names[k]);
+            self.scan_name_k += 1;
+            let left = (self.scan_wu_at - self.now).max(0.0);
+            #[allow(clippy::cast_possible_truncation, reason = "progress")]
+            let p = (1.0 - left / (self.scan_wu_at - self.scan_last + 1e-6).max(1e-3)).clamp(0.0, 1.0) as f32;
+            // Steps of eighths, as in the prototype.
+            self.scan_t = self.scan_t.max((p * 8.0).floor() / 8.0 * 0.7);
+            let step = if self.reduce { 0.4 } else { 0.105 };
+            self.at(step, Timer::ScanName);
+        } else {
+            // Stage 2: Windows Update answers in its own time (0.7 → 1).
+            self.m.scan_name = "Windows Update".into();
+            self.scan_t = self.scan_t.max(0.7);
+            if self.scan_done {
+                self.finish_scan_now();
+            }
+        }
+    }
+
+    fn finish_scan(&mut self, cx: &mut Context<'_, Self>) {
+        self.finish_scan_now();
+        cx.notify();
+    }
+
+    fn finish_scan_now(&mut self) {
+        if self.m.mode != Mode::Scanning {
+            return;
+        }
+        self.cancel(Timer::ScanName);
+        self.scan_t = 1.0;
+        if let Some(s) = &mut self.seeker {
+            s.on = false;
+        }
+        if self.m.n() == 0 && !self.scan_failures.is_empty() {
+            // Nothing found and a source failed: not "up to date".
+            self.m.mode = Mode::Idle;
+            self.m.scan_name.clear();
+            let e = format!("Couldn\u{2019}t check for updates: {}", self.scan_failures[0]);
+            self.say(e.clone());
+            self.scan_error = Some(e);
+            return;
+        }
+        let fx = self.m.scan_end();
+        for f in fx {
+            if let Effect::Announce(s) = f {
+                self.say(s);
+            }
+        }
+    }
+
+    // ---------- reveal and hover (SPEC §5.4) ----------
+
+    pub(crate) fn set_reveal(&mut self, on: bool) {
+        self.cancel(Timer::RevealOn);
+        self.cancel(Timer::RevealOff);
+        self.reveal = on;
+    }
+
+    pub(crate) fn knob_hover(&mut self, on: bool) {
+        self.sync();
+        self.knob_hot = on;
+        if on {
+            self.hover = None;
+            if !self.reveal && !self.reveal_dismissed {
+                self.at(0.3, Timer::RevealOn);
+            }
+        } else {
+            self.reveal_dismissed = false;
+            self.knob_down = false;
+            self.cancel(Timer::RevealOn);
+        }
+    }
+
+    pub(crate) fn knob_focus(&mut self, visible: bool) {
+        self.knob_focus_visible = visible;
+        if visible {
+            self.set_reveal(true);
+        } else if !self.knob_hot {
+            self.set_reveal(false);
+        }
+    }
+
+    /// Pointer moved over the stage (stage coordinates).
+    pub(crate) fn stage_move(&mut self, x: f32, y: f32) {
+        self.sync();
+        if self.panel.is_some() {
+            return;
+        }
+        let d = self.dims;
+        if self.reveal && !self.knob_hot {
+            let inside = y >= self.lab_band.0 - 12.0 && y <= self.lab_band.1 + 12.0;
+            if inside {
+                self.cancel(Timer::RevealOff);
+            } else if !self.timers.iter().any(|(_, t)| *t == Timer::RevealOff) {
+                self.at(0.3, Timer::RevealOff);
+            }
+        }
+        let rk = (x - d.cx).hypot(y - d.cy);
+        if rk < d.d / 4.0 || self.over_bead(x, y) {
+            if self.hover.is_some() {
+                self.hover = None;
+            }
+            return;
+        }
+        if let Some(k) = self.label_at(x, y) {
+            if matches!(k, Key::More(_)) {
+                return;
+            }
+            self.end_grace();
+            if self.hover != Some(k) {
+                self.hover = Some(k);
+                self.lens_until = self.now + 0.26;
+            }
+            return;
+        }
+        let k = if matches!(self.m.mode, Mode::Scanning | Mode::Undoing) {
+            None
+        } else {
+            self.hit(x, y)
+        };
+        if k.is_none()
+            && let Some(h) = self.hover
+            && h != Key::Back
+            && self.labels.get(&h).is_some_and(|l| l.vis > 0.5)
+        {
+            self.start_grace(h);
+            return;
+        }
+        if k != self.hover {
+            self.end_grace();
+            self.hover = k;
+            self.lens_until = self.now + 0.26;
+        } else if k.is_some() {
+            self.end_grace();
+        }
+    }
+
+    pub(crate) fn stage_leave(&mut self) {
+        self.sync();
+        self.end_grace();
+        self.hover = None;
+        if self.reveal && !self.knob_focus_visible {
+            self.at(0.3, Timer::RevealOff);
+        }
+    }
+
+    fn start_grace(&mut self, k: Key) {
+        if self.grace.is_some() {
+            return;
+        }
+        self.grace = Some(k);
+        self.at(0.45, Timer::HoverGrace(k));
+    }
+
+    fn end_grace(&mut self) {
+        self.grace = None;
+        self.cancel_where(|t| matches!(t, Timer::HoverGrace(_)));
+    }
+
+    /// Whether the pointer is lingering on a label after leaving its arc.
+    pub(crate) fn in_grace(&self) -> bool {
+        self.grace.is_some()
+    }
+
+    pub(crate) fn hit(&self, x: f32, y: f32) -> Option<Key> {
+        if self.panel.is_some() || self.m.n() == 0 {
+            return None;
+        }
+        geom::hit(&self.dims, x, y, &self.ring_keys(), &self.rest, self.hover)
+    }
+
+    pub(crate) fn label_at(&self, x: f32, y: f32) -> Option<Key> {
+        self.lab_rects
+            .iter()
+            .find(|(_, (lx, ly, w, h))| x >= *lx && x <= lx + w && y >= *ly && y <= ly + h)
+            .map(|(k, _)| *k)
+    }
+
+    pub(crate) fn bead_center(&self) -> (f32, f32) {
+        let d = &self.dims;
+        // Below-left, as the prototype's CSS places it (SPEC §2 says
+        // below-right; the prototype wins).
+        let r = (d.d / 2.0 + 18.0) * std::f32::consts::FRAC_1_SQRT_2;
+        (d.cx - r, d.cy + r)
+    }
+
+    fn over_bead(&self, x: f32, y: f32) -> bool {
+        let (bx, by) = self.bead_center();
+        self.bead_since.is_some() && (x - bx).hypot(y - by) < 23.0
+    }
+
+    // ---------- actions ----------
+
+    /// A click on the stage (not on a control).
+    pub(crate) fn stage_click(&mut self, x: f32, y: f32, cx: &mut Context<'_, Self>) {
+        self.sync();
+        if self.panel.is_some() {
+            return;
+        }
+        let d = self.dims;
+        if (x - d.cx).hypot(y - d.cy) < d.d / 4.0 || self.label_at(x, y).is_some() {
+            return;
+        }
+        if let Some(k) = self.hit(x, y) {
+            self.activate(k, false, cx);
+        } else if self.m.zoom.is_some() && (x - d.cx).hypot(y - d.cy) > d.d / 2.0 + 6.0 {
+            self.set_zoom(None, false);
+        }
+        cx.notify();
+    }
+
+    /// Right-click on the stage: skip or include what is under the pointer.
+    pub(crate) fn stage_context(&mut self, x: f32, y: f32, cx: &mut Context<'_, Self>) {
+        self.sync();
+        if self.panel.is_some() || matches!(self.m.mode, Mode::Scanning | Mode::Undoing) {
+            return;
+        }
+        let k = self.label_at(x, y).or_else(|| self.hit(x, y));
+        if let Some(k) = k {
+            self.toggle_skip(k, cx);
+        }
+    }
+
+    pub(crate) fn toggle_skip(&mut self, k: Key, cx: &mut Context<'_, Self>) {
+        if matches!(k, Key::Back | Key::More(_)) {
+            return;
+        }
+        let ids = self.m.ids_of(k);
+        let fx = self.m.toggle_skip(&ids);
+        self.run(fx, cx);
+    }
+
+    /// Click or Enter on a ring key.
+    pub(crate) fn activate(&mut self, k: Key, via_key: bool, cx: &mut Context<'_, Self>) {
+        if self.panel.is_some() {
+            return;
+        }
+        let (a, fx) = self.m.activate(k, self.dims.max_zoom, self.now);
+        match a {
+            Activate::Nothing => {}
+            Activate::Zoom(g) => self.set_zoom(Some(g), via_key),
+            Activate::Unzoom => self.set_zoom(None, via_key),
+            Activate::OpenList(cat) => self.open_panel(Some(Panel::List), Some(cat)),
+        }
+        self.run(fx, cx);
+    }
+
+    pub(crate) fn set_zoom(&mut self, z: Option<usize>, refocus: bool) {
+        self.m.zoom = z;
+        self.hover = None;
+        self.set_reveal(false);
+        self.lens_until = 0.0;
+        if refocus {
+            let keys = geom::ring_keys(&self.m.ring, self.level, z);
+            self.rove = keys.first().copied();
+            self.focus_key = self.rove;
+        }
+    }
+
+    pub(crate) fn knob_click(&mut self, cx: &mut Context<'_, Self>) {
+        self.sync();
+        let (a, fx) = self.m.knob_click(self.now);
+        match a {
+            KnobAction::None => {}
+            KnobAction::Scan => self.start_scan(cx),
+            KnobAction::Restart => self.restart(cx),
+        }
+        self.run(fx, cx);
+    }
+
+    fn restart(&mut self, cx: &mut Context<'_, Self>) {
+        self.veil = Some((self.now, true));
+        self.hold(0.4);
+        self.say("Restarting".into());
+        let f = self.backend.restart();
+        cx.spawn(async move |this, cx| {
+            let ok = f.await.is_ok();
+            let _ = this.update(cx, |app, cx| {
+                app.sync();
+                app.veil = Some((app.now, false));
+                app.hold(0.4);
+                if ok {
+                    app.m.restarted();
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Undo the session's installs (the bead, or Today in History).
+    pub(crate) fn undo(&mut self, cx: &mut Context<'_, Self>) {
+        self.sync();
+        if self.m.session.is_empty() || self.m.mode == Mode::Undoing {
+            return;
+        }
+        if let Some(tx) = self.control.take() {
+            let _ = tx.unbounded_send(Control::Close);
+        }
+        let items = self.m.undo_start();
+        self.bead_hot = false;
+        self.hover = None;
+        self.say("Undoing".into());
+        let targets: Vec<(usize, Option<UndoTarget>)> = items
+            .iter()
+            .map(|&i| {
+                let d = &self.m.drivers[i];
+                let t = self.entry_of.get(&i).map(|&entry| UndoTarget {
+                    entry,
+                    device: d.offer.candidate.device.clone(),
+                    device_name: d.offer.device_name.clone(),
+                    restores: self.before.get(d.id()).cloned().flatten(),
+                });
+                (i, t)
+            })
+            .collect();
+        let backend = self.backend.clone();
+        #[allow(clippy::cast_precision_loss, reason = "small counts")]
+        let step = (0.16_f64).min(0.7 / items.len().max(1) as f64);
+        let step = self.ms(step);
+        let lead = self.ms(0.3);
+        let tail = self.ms(0.42);
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_secs_f64(lead)).await;
+            let mut restart = false;
+            for (i, t) in targets {
+                let t0 = Instant::now();
+                let ok = match t {
+                    Some(t) => {
+                        let f = backend.roll_back(t);
+                        match f.await {
+                            Ok(o) => {
+                                restart |= o.reboot_required;
+                                true
+                            }
+                            Err(_) => false,
+                        }
+                    }
+                    None => false,
+                };
+                let spent = t0.elapsed().as_secs_f64();
+                if spent < step {
+                    cx.background_executor()
+                        .timer(Duration::from_secs_f64(step - spent))
+                        .await;
+                }
+                if this
+                    .update(cx, |app, cx| {
+                        app.m.undo_one(i, ok);
+                        cx.notify();
+                    })
+                    .is_err()
+                {
+                    return;
+                }
+            }
+            cx.background_executor().timer(Duration::from_secs_f64(tail)).await;
+            let _ = this.update(cx, |app, cx| {
+                app.sync();
+                let fx = app.m.undo_end(restart);
+                app.run(fx, cx);
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    // ---------- panels ----------
+
+    pub(crate) fn open_panel(&mut self, p: Option<Panel>, at: Option<Category>) {
+        self.sync();
+        if self.panel == p {
+            return;
+        }
+        self.panel_was = self.panel.or(p);
+        self.panel = p;
+        self.morph_at = self.now;
+        self.hold(if self.reduce { 0.05 } else { 0.5 });
+        self.hover = None;
+        self.set_reveal(false);
+        self.knob_hot = false;
+        self.bead_hot = false;
+        self.tip = None;
+        self.hist_ask = None;
+        self.panel_scroll = ScrollHandle::new();
+        match p {
+            Some(Panel::List) => {
+                self.list_scroll = ScrollHandle::new();
+                self.sync_list_cats();
+                if let Some(c) = at {
+                    self.list_open.insert(c);
+                    self.list_focus = Some(ListKey::Cat(c));
+                }
+            }
+            Some(Panel::History) => self.hist_open = None,
+            _ => {}
+        }
+    }
+
+    /// Whether the list shows categories (SPEC §7).
+    pub(crate) fn list_cats(&self) -> bool {
+        self.m.ring.groups.len() > 1 && self.m.n() > 8
+    }
+
+    pub(crate) fn sync_list_cats(&mut self) {
+        let cats = self.list_cats();
+        if self.list_cats_was != Some(cats) {
+            self.list_cats_was = Some(cats);
+            self.list_open.clear();
+            if cats && self.m.n() <= 12 {
+                self.list_open.extend(self.m.group_cats.iter().copied());
+            }
+        }
+    }
+
+    pub(crate) fn toolbar_click(&mut self, p: Panel, window: &mut Window, cx: &mut Context<'_, Self>) {
+        let next = if self.panel == Some(p) { None } else { Some(p) };
+        self.open_panel(next, None);
+        if next.is_none() {
+            self.focus.knob.focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn panel_focus(&mut self, name: &str, cx: &mut App) -> FocusHandle {
+        self.focus
+            .panel
+            .entry(name.to_owned())
+            .or_insert_with(|| cx.focus_handle().tab_index(30).tab_stop(true))
+            .clone()
+    }
+
+    pub(crate) fn apply_update(&mut self, cx: &mut Context<'_, Self>) {
+        let AppUpdate::Ready(v) = self.app_update else {
+            return;
+        };
+        self.sync();
+        self.veil = Some((self.now, true));
+        self.hold(0.4);
+        let f = self.backend.apply_app_update();
+        cx.spawn(async move |this, cx| {
+            let ok = f.await.is_ok();
+            let _ = this.update(cx, |app, cx| {
+                app.sync();
+                app.veil = Some((app.now, false));
+                app.hold(0.4);
+                if ok {
+                    app.app_update = AppUpdate::Applied(v);
+                    app.version = v.to_owned();
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn back_up(&mut self, cx: &mut Context<'_, Self>) {
+        if self.backup_busy {
+            return;
+        }
+        self.backup_busy = true;
+        let f = self.backend.back_up();
+        cx.spawn(async move |this, cx| {
+            let ok = f.await.is_ok();
+            let _ = this.update(cx, |app, cx| {
+                app.sync();
+                app.backup_busy = false;
+                if ok {
+                    app.backup_flash = Some(app.now);
+                    app.at(1.8, Timer::Redraw);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Rolls back every target of `key` (History), then announces it.
+    pub(crate) fn roll_back(&mut self, key: &HistKey, said: String, cx: &mut Context<'_, Self>) {
+        let entries: Vec<EntryId> = match key {
+            HistKey::Batch(e) => vec![*e],
+            HistKey::Roll(es) => es.clone(),
+            HistKey::Backup(_) => Vec::new(),
+        };
+        self.hist_ask = None;
+        self.hist_busy = true;
+        let backend = self.backend.clone();
+        let journal = backend.journal();
+        let targets: Vec<UndoTarget> = entries.iter().flat_map(|&e| journal.undo_targets(e)).collect();
+        let backup = match key {
+            HistKey::Backup(at) => Some(*at),
+            _ => None,
+        };
+        cx.spawn(async move |this, cx| {
+            if let Some(at) = backup {
+                let _ = backend.restore_backup(Timestamp(at)).await;
+            }
+            for t in targets {
+                let _ = backend.roll_back(t).await;
+            }
+            let _ = this.update(cx, |app, cx| {
+                app.hist_busy = false;
+                app.hist_open = None;
+                app.say(said);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    // ---------- keyboard ----------
+
+    /// Keys anywhere: Tab moves focus; Esc backs out (SPEC §9).
+    pub(crate) fn key_root(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<'_, Self>) {
+        self.sync();
+        match ev.keystroke.key.as_str() {
+            "tab" => {
+                if ev.keystroke.modifiers.shift {
+                    window.focus_prev(cx);
+                } else {
+                    window.focus_next(cx);
+                }
+                cx.stop_propagation();
+            }
+            "escape" => {
+                if self.reveal {
+                    self.set_reveal(false);
+                    self.reveal_dismissed = self.knob_hot;
+                } else if self.panel.is_some() {
+                    self.open_panel(None, None);
+                    self.focus.knob.focus(window, cx);
+                } else if self.m.zoom.is_some() {
+                    let refocus = self.focus_key.is_some();
+                    self.set_zoom(None, refocus);
+                }
+            }
+            _ => return,
+        }
+        cx.notify();
+    }
+
+    /// Keys on the ring (one Tab stop; arrows rove; SPEC §9).
+    pub(crate) fn key_ring(&mut self, ev: &KeyDownEvent, cx: &mut Context<'_, Self>) {
+        self.sync();
+        let keys = self.ring_keys();
+        let Some(k) = self.rove.filter(|r| keys.contains(r)) else {
+            return;
+        };
+        let Some(at) = keys.iter().position(|&q| q == k) else {
+            return;
+        };
+        let len = keys.len();
+        let go = |this: &mut Self, j: usize| {
+            this.rove = Some(keys[j % len]);
+            this.focus_key = this.rove;
+            this.lens_until = this.now + 0.26;
+        };
+        let ks = &ev.keystroke;
+        match ks.key.as_str() {
+            "right" | "down" => go(self, at + 1),
+            "left" | "up" => go(self, at + len - 1),
+            "home" => go(self, 0),
+            "end" => go(self, len - 1),
+            "enter" => self.activate(k, true, cx),
+            "space" => self.toggle_skip(k, cx),
+            "delete" | "backspace" => {
+                if let Key::Driver(i) = k
+                    && self.m.is_waiting(i)
+                {
+                    let fx = self.m.dequeue(i);
+                    self.run(fx, cx);
+                }
+            }
+            _ => {
+                let Some(ch) = ks.key_char.as_deref().filter(|c| {
+                    c.chars().count() == 1 && !c.trim().is_empty()
+                }) else {
+                    return;
+                };
+                if ks.modifiers.control || ks.modifiers.alt || ks.modifiers.platform {
+                    return;
+                }
+                let ch = ch.to_lowercase();
+                if self.now - self.type_buf.1 < 0.6 {
+                    self.type_buf.0.push_str(&ch);
+                } else {
+                    self.type_buf.0 = ch;
+                }
+                self.type_buf.1 = self.now;
+                let buf = self.type_buf.0.clone();
+                let off = usize::from(buf.chars().count() <= 1);
+                for j in 0..len {
+                    let q = keys[(at + off + j) % len];
+                    if self.key_name(q).to_lowercase().starts_with(&buf) {
+                        go(self, (at + off + j) % len);
+                        break;
+                    }
+                }
+            }
+        }
+        cx.stop_propagation();
+        cx.notify();
+    }
+
+    fn key_name(&self, k: Key) -> String {
+        match k {
+            Key::Back => "all".into(),
+            Key::Group(g) => self.m.group_name(g).into(),
+            Key::Driver(i) => self.m.drivers[i].name.clone(),
+            Key::More(_) => String::new(),
+        }
+    }
+
+    pub(crate) fn ring_focus(&mut self, on: bool, window: &Window) {
+        self.focus_key = if on && self.keyboard(window) {
+            self.rove
+        } else {
+            None
+        };
+        self.lens_until = self.now + 0.26;
+    }
+
+    /// The list's visible rows, top to bottom.
+    pub(crate) fn list_rows(&self) -> Vec<ListKey> {
+        let mut out = Vec::new();
+        if self.list_cats() {
+            for &c in &self.m.group_cats {
+                out.push(ListKey::Cat(c));
+                if self.list_open.contains(&c)
+                    && let Some(g) = self.m.group_of_cat(c)
+                {
+                    out.extend(self.m.ring.groups[g].iter().map(|&i| ListKey::Drv(i)));
+                }
+            }
+        } else {
+            out.extend(self.m.ring.order().map(ListKey::Drv));
+        }
+        out
+    }
+
+    pub(crate) fn list_ids(&self, k: ListKey) -> Vec<usize> {
+        match k {
+            ListKey::Drv(i) => vec![i],
+            ListKey::Cat(c) => self
+                .m
+                .group_of_cat(c)
+                .map(|g| self.m.ring.groups[g].clone())
+                .unwrap_or_default(),
+        }
+    }
+
+    /// Install (or add) `ids` from the list.
+    pub(crate) fn list_install(&mut self, ids: &[usize], cx: &mut Context<'_, Self>) {
+        self.sync();
+        if matches!(self.m.mode, Mode::Results | Mode::Working) {
+            let fx = self.m.update_all(ids, self.now);
+            self.run(fx, cx);
+        }
+    }
+
+    /// A row's one action: include, take out, retry or queue.
+    pub(crate) fn row_action(&mut self, i: usize, cx: &mut Context<'_, Self>) {
+        self.sync();
+        let fx = self.m.act_on(i, self.now);
+        self.run(fx, cx);
+    }
+
+    pub(crate) fn list_toggle(&mut self, k: ListKey, cx: &mut Context<'_, Self>) {
+        self.list_focus = Some(k);
+        let ids = self.list_ids(k);
+        let fx = self.m.toggle_skip(&ids);
+        self.run(fx, cx);
+    }
+
+    pub(crate) fn set_open(&mut self, c: Category, on: bool) {
+        if on {
+            self.list_open.insert(c);
+        } else {
+            self.list_open.remove(&c);
+        }
+    }
+
+    /// Keys in the list tree (SPEC §7).
+    pub(crate) fn key_list(&mut self, ev: &KeyDownEvent, cx: &mut Context<'_, Self>) {
+        self.sync();
+        let rows = self.list_rows();
+        if rows.is_empty() {
+            return;
+        }
+        let cur = self.list_focus.filter(|k| rows.contains(k)).unwrap_or(rows[0]);
+        let at = rows.iter().position(|&r| r == cur).unwrap_or(0);
+        let go = |this: &mut Self, j: usize| {
+            let j = j.min(rows.len() - 1);
+            this.list_focus = Some(rows[j]);
+            this.list_scroll.scroll_to_item(j);
+        };
+        match ev.keystroke.key.as_str() {
+            "down" => go(self, at + 1),
+            "up" => go(self, at.saturating_sub(1)),
+            "home" => go(self, 0),
+            "end" => go(self, rows.len() - 1),
+            "right" => {
+                if let ListKey::Cat(c) = cur {
+                    if self.list_open.contains(&c) {
+                        go(self, at + 1);
+                    } else {
+                        self.set_open(c, true);
+                    }
+                }
+            }
+            "left" => match cur {
+                ListKey::Cat(c) => self.set_open(c, false),
+                ListKey::Drv(i) if self.list_cats() => {
+                    if let Some(g) = self.m.ring.group_of(i) {
+                        self.list_focus = Some(ListKey::Cat(self.m.group_cats[g]));
+                    }
+                }
+                ListKey::Drv(_) => {}
+            },
+            "enter" => match cur {
+                ListKey::Cat(_) => {
+                    let ids = self.list_ids(cur);
+                    self.list_install(&ids, cx);
+                }
+                ListKey::Drv(i) => self.row_action(i, cx),
+            },
+            "space" => self.list_toggle(cur, cx),
+            "delete" | "backspace" => {
+                if let ListKey::Drv(i) = cur
+                    && self.m.is_waiting(i)
+                {
+                    let fx = self.m.dequeue(i);
+                    self.run(fx, cx);
+                }
+            }
+            _ => return,
+        }
+        cx.stop_propagation();
+        cx.notify();
+    }
+
+    /// Side of a label as a sign (+1 right, −1 left).
+    pub(crate) fn side_sign(s: Side) -> f32 {
+        s.sign()
+    }
+}
+
+impl Focusable for DetentApp {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.root.clone()
+    }
+}
+
+/// What the scan task reports.
+#[derive(Debug)]
+enum ScanMsg {
+    Devices(Vec<Device>),
+    Found(Box<Candidate>),
+    Failed(String),
+    Done,
+}

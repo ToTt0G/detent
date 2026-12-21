@@ -1,70 +1,179 @@
-//! detent-app.exe: the desktop app ("Detent" in the Start menu; not Detent.exe,
-//! which would collide with the CLI detent.exe on case-insensitive NTFS). Renders only; all state and logic live in
-//! `detent-core` (see docs/WORKPLAN.md, "app").
+//! detent-app.exe: the desktop app ("Detent" in the Start menu; not
+//! Detent.exe, which would collide with the CLI detent.exe on
+//! case-insensitive NTFS). One window, one dial (docs/design/SPEC.md).
 //!
-//! For now this is the GPUI cross-build proof: one window, one ring arc.
+//! The UI is custom-drawn with GPUI primitives. State and logic live in
+//! `detent-core`; [`backend`] picks where data comes from (today, always the
+//! in-process fakes: the real Windows Update source and the elevated helper
+//! are wired in there once they land).
+//!
+//! Dev flags:
+//! - `--fake[=prototype|30|300|N]`: the fake data set (default `prototype`).
+//! - `--state <name>`: open on a still of one screen (the prototype's hash
+//!   states: idle, scanning, results, detail, installing, queue, done,
+//!   restart, error, uptodate, settings, history, appupdate, list, group, skip).
+//! - `--reduced-motion`: behave as if Windows asked for reduced motion.
+//! - `--theme=light|dark`: use that scheme instead of following the OS.
+//! - `--size WxH`: initial window size in logical px (screenshots).
 
 // GUI subsystem on Windows so no console window flashes up in release builds.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
-// The app may call into Win32 for window chrome later; every block needs a SAFETY comment.
 #![allow(
     unsafe_code,
-    reason = "Win32 interop for window chrome; see SAFETY comments"
+    reason = "one Win32 call (reduced motion) in os.rs, with a SAFETY comment"
 )]
 
-mod ring;
+mod anim;
+mod app;
+mod backend;
+mod chrome;
+mod dial;
+mod fonts;
+mod geom;
+mod icons;
+mod model;
+mod os;
+mod paint;
+mod panels;
+mod states;
+mod theme;
 
-use detent_core::fake::FakeScenario;
 use gpui::{
-    App, Bounds, Context, Render, SharedString, Window, WindowBounds, WindowOptions, div,
-    prelude::*, px, rgb, size,
+    App, AppContext, Bounds, Context, InteractiveElement, IntoElement, ParentElement, Render, Styled,
+    TitlebarOptions, Window, WindowBounds, WindowDecorations, WindowOptions, div, px, size,
 };
 use gpui_platform::application;
 
-struct HelloRing {
-    progress: f32,
-    caption: SharedString,
+use crate::{
+    app::{DetentApp, Options},
+    backend::{Backend, BackendKind, FakeSet},
+    states::DevState,
+    theme::Scheme,
+};
+
+/// Command-line options.
+#[derive(Debug, Clone)]
+struct Args {
+    backend: BackendKind,
+    opts: Options,
+    size: (f32, f32),
 }
 
-impl Render for HelloRing {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<'_, Self>) -> impl IntoElement {
+fn parse_args() -> Result<Args, String> {
+    let mut out = Args {
+        backend: BackendKind::Fake(FakeSet::Prototype),
+        opts: Options {
+            state: None,
+            reduced_motion: false,
+            scheme: None,
+        },
+        size: (960.0, 640.0),
+    };
+    let mut it = std::env::args().skip(1);
+    while let Some(a) = it.next() {
+        if a == "--fake" {
+            out.backend = BackendKind::Fake(FakeSet::Prototype);
+        } else if let Some(v) = a.strip_prefix("--fake=") {
+            let set = FakeSet::parse(v).ok_or_else(|| format!("unknown fake data set: {v}"))?;
+            out.backend = BackendKind::Fake(set);
+        } else if a == "--state" || a.starts_with("--state=") {
+            let v = match a.strip_prefix("--state=") {
+                Some(v) => v.to_owned(),
+                None => it.next().ok_or("--state needs a name")?,
+            };
+            out.opts.state = Some(DevState::parse(&v).ok_or_else(|| format!("unknown state: {v}"))?);
+        } else if a == "--reduced-motion" {
+            out.opts.reduced_motion = true;
+        } else if let Some(v) = a.strip_prefix("--theme=") {
+            out.opts.scheme = Some(match v {
+                "light" => Scheme::Light,
+                "dark" => Scheme::Dark,
+                _ => return Err(format!("unknown theme: {v}")),
+            });
+        } else if a == "--size" || a.starts_with("--size=") {
+            let v = match a.strip_prefix("--size=") {
+                Some(v) => v.to_owned(),
+                None => it.next().ok_or("--size needs WxH")?,
+            };
+            let (w, h) = v.split_once('x').ok_or("--size needs WxH")?;
+            let w: f32 = w.parse().map_err(|_| "bad width")?;
+            let h: f32 = h.parse().map_err(|_| "bad height")?;
+            out.size = (w.max(760.0), h.max(520.0));
+        } else {
+            return Err(format!("unknown argument: {a}"));
+        }
+    }
+    Ok(out)
+}
+
+impl Render for DetentApp {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
+        self.frame(window, cx);
+        self.toolbar_focus(window);
+        let t = self.theme;
+        let bar = self.render_titlebar(cx);
+        let stage = self.render_stage(window, cx);
+        let veil = self.render_veil();
         div()
+            .id("root")
+            .track_focus(&self.focus.root)
+            .capture_key_down(cx.listener(|this, _: &gpui::KeyDownEvent, _, _| this.key_seen = true))
+            .on_key_down(cx.listener(app::DetentApp::key_root))
+            .relative()
             .size_full()
             .flex()
             .flex_col()
-            .items_center()
-            .justify_center()
-            .gap_4()
-            .bg(rgb(0x0012_1417))
-            .text_color(rgb(0x00e8_eaed))
-            .child(ring::ring(self.progress, 220.0, 18.0))
-            .child(self.caption.clone())
+            .bg(t.bg)
+            .text_color(t.ink)
+            .font_family(fonts::TEXT)
+            .font_features(fonts::features())
+            // CSS `line-height: normal` for Instrument Sans (hhea and typo
+            // metrics: 970 + 250 over 1000 units); GPUI's default is 1.618.
+            .line_height(gpui::relative(1.22))
+            .child(bar)
+            .child(stage)
+            .children(veil)
     }
 }
 
 fn main() {
-    application().run(|cx: &mut App| {
-        let bounds = Bounds::centered(None, size(px(420.), px(420.)), cx);
-        cx.open_window(
+    let args = match parse_args() {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("detent-app: {e}");
+            std::process::exit(2);
+        }
+    };
+    application().run(move |cx: &mut App| {
+        if let Err(e) = fonts::register(cx) {
+            eprintln!("detent-app: fonts: {e}");
+        }
+        let bounds = Bounds::centered(None, size(px(args.size.0), px(args.size.1)), cx);
+        let backend = Backend::new(args.backend);
+        let opts = args.opts.clone();
+        let opened = cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
+                titlebar: Some(TitlebarOptions {
+                    title: Some("Detent".into()),
+                    appears_transparent: true,
+                    traffic_light_position: None,
+                }),
                 focus: true,
+                window_min_size: Some(size(px(760.0), px(520.0))),
+                window_decorations: Some(WindowDecorations::Client),
+                app_id: Some("detent".into()),
                 ..Default::default()
             },
-            |_, cx| {
-                cx.new(|_| HelloRing {
-                    progress: 0.68,
-                    caption: format!(
-                        "Detent {}  ·  {} updates (fake data)",
-                        env!("CARGO_PKG_VERSION"),
-                        FakeScenario::prototype().candidates.len()
-                    )
-                    .into(),
-                })
-            },
-        )
-        .detach_and_log_err(cx);
+            move |window, cx| cx.new(|cx| DetentApp::new(backend, &opts, window, cx)),
+        );
+        cx.spawn(async move |cx| {
+            if let Err(e) = opened.await {
+                eprintln!("detent-app: window: {e}");
+                cx.update(|cx| cx.quit());
+            }
+        })
+        .detach();
         cx.on_window_closed(|cx, _| cx.quit()).detach();
-        cx.activate(true);
     });
 }
