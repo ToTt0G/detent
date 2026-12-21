@@ -725,8 +725,14 @@ impl Session {
 
     /// Ends an idle batch: `Cancel` on an idle batch only finishes it.
     fn end_when_idle(&mut self, req: &mut Conn) {
-        if let Err(e) = req.request(Request::Cancel { item: None }) {
-            self.reject(Control::Close, ActionError::Refused(e.to_string()));
+        match req.request(Request::Cancel { item: None }) {
+            // Already finished on its own: its Finished event is on the way.
+            Ok(_)
+            | Err(ClientError::Helper(IpcError {
+                code: ErrorCode::NotFound,
+                ..
+            })) => {}
+            Err(e) => self.reject(Control::Close, ActionError::Refused(e.to_string())),
         }
     }
 
