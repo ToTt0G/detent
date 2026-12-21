@@ -245,5 +245,17 @@ async fn install_then_undo_with_allow_install() {
         .unwrap();
     assert_eq!(r.is_error, Some(true));
     assert_eq!(structured(&r)["data"]["error"], "not_found");
+
+    // Mixing explicit ids with skip/all/categories is rejected rather than
+    // silently ignoring skip.
+    let r = call(
+        &c,
+        names::INSTALL_UPDATES,
+        json!({"ids": ["wu:nope:1"], "skip": ["display"]}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r.is_error, Some(true));
+    assert_eq!(structured(&r)["data"]["error"], "usage");
     c.cancel().await.unwrap();
 }

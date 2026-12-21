@@ -33,6 +33,41 @@ use crate::{error::Exit, time::rfc3339};
 /// Version of every `--json` document. Bump on an incompatible change.
 pub const SCHEMA_VERSION: u32 = 1;
 
+/// Maximum length (in Unicode scalar values) of any untrusted string field
+/// in `--json` / MCP documents, matching `UntrustedText` and `docs/CLI.md`.
+const MAX_UNTRUSTED_LEN: usize = 256;
+
+/// Strips control characters, Unicode bidirectional overrides/isolates and
+/// zero-width formatting characters, and caps at [`MAX_UNTRUSTED_LEN`] scalar
+/// values, enforcing the `untrusted_fields` promise in `docs/CLI.md`.
+#[must_use]
+pub(crate) fn sanitize_untrusted(s: &str) -> String {
+    s.chars()
+        .filter(|c| {
+            !c.is_control()
+                && !matches!(
+                    c,
+                    '\u{061C}'
+                        | '\u{200B}'..='\u{200F}'
+                        | '\u{202A}'..='\u{202E}'
+                        | '\u{2066}'..='\u{2069}'
+                        | '\u{FEFF}'
+                )
+        })
+        .take(MAX_UNTRUSTED_LEN)
+        .collect()
+}
+
+fn sanitize_str(s: &mut String) {
+    *s = sanitize_untrusted(s);
+}
+
+fn sanitize_opt(s: &mut Option<String>) {
+    if let Some(v) = s.as_mut() {
+        *v = sanitize_untrusted(v);
+    }
+}
+
 /// What a document is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -54,6 +89,8 @@ pub trait Document: Serialize + JsonSchema {
     /// Paths (from the envelope root) of fields holding third-party text.
     /// `[]` means "every element of this array".
     const UNTRUSTED: &'static [&'static str];
+    /// Sanitizes every field named in [`Self::UNTRUSTED`].
+    fn sanitize(&mut self);
 }
 
 /// Every `--json` document.
@@ -74,8 +111,9 @@ pub struct Envelope<T> {
 }
 
 impl<T: Document> Envelope<T> {
-    /// Wraps `data`.
-    pub fn new(backend: &str, data: T) -> Self {
+    /// Wraps `data`, sanitizing every field declared in `T::UNTRUSTED`.
+    pub fn new(backend: &str, mut data: T) -> Self {
+        data.sanitize();
         Self {
             schema_version: SCHEMA_VERSION,
             kind: T::KIND,
@@ -253,11 +291,17 @@ impl From<&InstalledDriver> for DriverJson {
     fn from(d: &InstalledDriver) -> Self {
         Self {
             inf_name: d.inf_name.clone(),
-            provider: d.provider.clone(),
+            provider: sanitize_untrusted(&d.provider),
             version: version(d.version),
             date: date(d.date),
             signer: d.signer.into(),
         }
+    }
+}
+
+impl DriverJson {
+    fn sanitize(&mut self) {
+        sanitize_str(&mut self.provider);
     }
 }
 
@@ -293,14 +337,27 @@ impl From<&Device> for DeviceJson {
         };
         Self {
             id: d.instance_id.to_string(),
-            name: d.name.to_string(),
-            manufacturer: d.manufacturer.as_ref().map(ToString::to_string),
+            name: sanitize_untrusted(d.name.as_str()),
+            manufacturer: d
+                .manufacturer
+                .as_ref()
+                .map(|m| sanitize_untrusted(m.as_str())),
             category: d.category().into(),
             class_name: d.class_name.clone(),
             hardware_ids: d.hardware_ids.iter().map(ToString::to_string).collect(),
             status,
             problem_code: d.problem_code,
             driver: d.installed.as_ref().map(DriverJson::from),
+        }
+    }
+}
+
+impl DeviceJson {
+    fn sanitize(&mut self) {
+        sanitize_str(&mut self.name);
+        sanitize_opt(&mut self.manufacturer);
+        if let Some(d) = self.driver.as_mut() {
+            d.sanitize();
         }
     }
 }
@@ -318,6 +375,11 @@ impl Document for ScanData {
         "data.devices[].manufacturer",
         "data.devices[].driver.provider",
     ];
+    fn sanitize(&mut self) {
+        for d in &mut self.devices {
+            d.sanitize();
+        }
+    }
 }
 
 // ---------------------------------------------------------------- updates
@@ -359,11 +421,11 @@ impl From<&OfferedUpdate> for UpdateJson {
         Self {
             id: c.id.to_string(),
             device_id: c.device.to_string(),
-            device_name: o.device_name.to_string(),
+            device_name: sanitize_untrusted(o.device_name.as_str()),
             category: o.category.into(),
             tier: o.tier.into(),
-            title: c.title.to_string(),
-            provider: c.provider.clone(),
+            title: sanitize_untrusted(c.title.as_str()),
+            provider: c.provider.as_deref().map(sanitize_untrusted),
             installed_version: version(o.installed_version),
             version: version(c.version),
             date: date(c.date),
@@ -379,6 +441,14 @@ impl From<&OfferedUpdate> for UpdateJson {
             reboot_likely: c.reboot_likely,
             in_install_all: o.tier != Tier::Firmware,
         }
+    }
+}
+
+impl UpdateJson {
+    fn sanitize(&mut self) {
+        sanitize_str(&mut self.device_name);
+        sanitize_str(&mut self.title);
+        sanitize_opt(&mut self.provider);
     }
 }
 
@@ -446,6 +516,14 @@ impl Document for UpdatesData {
         "data.updates[].provider",
         "data.warnings[].message",
     ];
+    fn sanitize(&mut self) {
+        for u in &mut self.updates {
+            u.sanitize();
+        }
+        for w in &mut self.warnings {
+            sanitize_str(&mut w.message);
+        }
+    }
 }
 
 /// `get_device` (MCP): one device and its update, if a search found one.
@@ -469,6 +547,12 @@ impl Document for DeviceData {
         "data.update.title",
         "data.update.provider",
     ];
+    fn sanitize(&mut self) {
+        self.device.sanitize();
+        if let Some(u) = self.update.as_mut() {
+            u.sanitize();
+        }
+    }
 }
 
 // ---------------------------------------------------------------- history
@@ -511,12 +595,16 @@ impl From<&RestorePointStatus> for RestorePointJson {
             RestorePointStatus::Created { sequence } => {
                 (RestorePointState::Created, Some(*sequence), None)
             }
-            RestorePointStatus::Skipped { reason } => {
-                (RestorePointState::Skipped, None, Some(reason.clone()))
-            }
-            RestorePointStatus::Failed { reason } => {
-                (RestorePointState::Failed, None, Some(reason.clone()))
-            }
+            RestorePointStatus::Skipped { reason } => (
+                RestorePointState::Skipped,
+                None,
+                Some(sanitize_untrusted(reason)),
+            ),
+            RestorePointStatus::Failed { reason } => (
+                RestorePointState::Failed,
+                None,
+                Some(sanitize_untrusted(reason)),
+            ),
             RestorePointStatus::NotRequested => (RestorePointState::NotRequested, None, None),
         };
         Self {
@@ -524,6 +612,12 @@ impl From<&RestorePointStatus> for RestorePointJson {
             sequence,
             reason,
         }
+    }
+}
+
+impl RestorePointJson {
+    fn sanitize(&mut self) {
+        sanitize_opt(&mut self.reason);
     }
 }
 
@@ -629,14 +723,16 @@ impl EntryJson {
                             ItemOutcome::Installed { reboot_required } => {
                                 (OutcomeJson::Installed, None, *reboot_required)
                             }
-                            ItemOutcome::Failed { message } => {
-                                (OutcomeJson::Failed, Some(message.clone()), false)
-                            }
+                            ItemOutcome::Failed { message } => (
+                                OutcomeJson::Failed,
+                                Some(sanitize_untrusted(message)),
+                                false,
+                            ),
                             ItemOutcome::Cancelled => (OutcomeJson::Cancelled, None, false),
                         };
                         HistoryItemJson {
                             device_id: i.device.to_string(),
-                            device_name: i.device_name.to_string(),
+                            device_name: sanitize_untrusted(i.device_name.as_str()),
                             update_id: Some(i.candidate.to_string()),
                             before: i.before.as_ref().map(DriverJson::from),
                             after: i.after.as_ref().map(DriverJson::from),
@@ -659,7 +755,7 @@ impl EntryJson {
                 method: Some(r.method.into()),
                 items: vec![HistoryItemJson {
                     device_id: r.device.to_string(),
-                    device_name: r.device_name.to_string(),
+                    device_name: sanitize_untrusted(r.device_name.as_str()),
                     update_id: None,
                     before: r.before.as_ref().map(DriverJson::from),
                     after: r.after.as_ref().map(DriverJson::from),
@@ -668,7 +764,7 @@ impl EntryJson {
                     } else {
                         OutcomeJson::RollbackFailed
                     },
-                    message: r.message.clone(),
+                    message: r.message.as_deref().map(sanitize_untrusted),
                     reboot_required: r.reboot_required,
                 }],
                 reboot_pending: false,
@@ -714,6 +810,23 @@ impl Document for HistoryData {
         "data.entries[].items[].after.provider",
         "data.entries[].items[].message",
     ];
+    fn sanitize(&mut self) {
+        for e in &mut self.entries {
+            if let Some(rp) = e.restore_point.as_mut() {
+                rp.sanitize();
+            }
+            for i in &mut e.items {
+                sanitize_str(&mut i.device_name);
+                if let Some(d) = i.before.as_mut() {
+                    d.sanitize();
+                }
+                if let Some(d) = i.after.as_mut() {
+                    d.sanitize();
+                }
+                sanitize_opt(&mut i.message);
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------- install
@@ -736,8 +849,8 @@ impl From<&OfferedUpdate> for PlanItemJson {
     fn from(o: &OfferedUpdate) -> Self {
         Self {
             id: o.candidate.id.to_string(),
-            device_name: o.device_name.to_string(),
-            title: o.candidate.title.to_string(),
+            device_name: sanitize_untrusted(o.device_name.as_str()),
+            title: sanitize_untrusted(o.candidate.title.as_str()),
             from_version: version(o.installed_version),
             to_version: version(o.candidate.version),
             size_bytes: o.candidate.size_bytes,
@@ -837,6 +950,20 @@ impl Document for InstallEventData {
         "data.message",
         "data.reason",
     ];
+    fn sanitize(&mut self) {
+        match &mut self.0 {
+            InstallEventJson::Plan { items, .. } => {
+                for i in items {
+                    sanitize_str(&mut i.device_name);
+                    sanitize_str(&mut i.title);
+                }
+            }
+            InstallEventJson::RestorePoint(rp) => rp.sanitize(),
+            InstallEventJson::Item { message, .. } => sanitize_opt(message),
+            InstallEventJson::Refused { reason, .. } => sanitize_str(reason),
+            InstallEventJson::Progress { .. } | InstallEventJson::Retrying { .. } => {}
+        }
+    }
 }
 
 impl InstallEventJson {
@@ -877,9 +1004,11 @@ impl InstallEventJson {
             ItemState::Ready => (ItemStateJson::Ready, None, false),
             ItemState::Installing => (ItemStateJson::Installing, None, false),
             ItemState::Done { reboot_required } => (ItemStateJson::Done, None, *reboot_required),
-            ItemState::Failed { message, .. } => {
-                (ItemStateJson::Failed, Some(message.clone()), false)
-            }
+            ItemState::Failed { message, .. } => (
+                ItemStateJson::Failed,
+                Some(sanitize_untrusted(message)),
+                false,
+            ),
             ItemState::Cancelled => (ItemStateJson::Cancelled, None, false),
         };
         Self::Item {
@@ -1010,6 +1139,15 @@ impl Document for InstallData {
         "data.items[].message",
         "data.restore_point.reason",
     ];
+    fn sanitize(&mut self) {
+        for i in &mut self.items {
+            sanitize_str(&mut i.device_name);
+            sanitize_opt(&mut i.message);
+        }
+        if let Some(rp) = self.restore_point.as_mut() {
+            rp.sanitize();
+        }
+    }
 }
 
 // ---------------------------------------------------------------- undo
@@ -1045,6 +1183,15 @@ impl Document for UndoData {
         "data.items[].driver.provider",
         "data.items[].message",
     ];
+    fn sanitize(&mut self) {
+        for i in &mut self.items {
+            sanitize_str(&mut i.device_name);
+            if let Some(d) = i.driver.as_mut() {
+                d.sanitize();
+            }
+            sanitize_opt(&mut i.message);
+        }
+    }
 }
 
 // ---------------------------------------------------------------- error
@@ -1062,6 +1209,9 @@ pub struct ErrorData {
 impl Document for ErrorData {
     const KIND: Kind = Kind::Error;
     const UNTRUSTED: &'static [&'static str] = &["data.message"];
+    fn sanitize(&mut self) {
+        sanitize_str(&mut self.message);
+    }
 }
 
 /// The JSON Schema of every document, as `(file stem, schema)`. These are
@@ -1189,5 +1339,79 @@ mod tests {
         assert!(UpdateJson::from(&o).in_install_all);
         o.tier = Tier::Firmware;
         assert!(!UpdateJson::from(&o).in_install_all);
+    }
+
+    #[test]
+    fn envelope_sanitizes_untrusted_fields() {
+        let dirty = format!(
+            "ok\x1b[31m\n\u{202E}\u{061C}\u{200B}\u{FEFF}{}",
+            "x".repeat(300)
+        );
+        let clean = sanitize_untrusted(&dirty);
+        assert_eq!(clean.chars().count(), MAX_UNTRUSTED_LEN);
+        assert!(clean.starts_with("ok[31mxxx"));
+        assert!(!clean.chars().any(char::is_control));
+
+        let err = Envelope::new(
+            "test",
+            ErrorData {
+                error: Exit::Error,
+                exit_code: Exit::Error.code(),
+                message: dirty.clone(),
+            },
+        );
+        assert_eq!(err.data.message, clean);
+
+        let updates = Envelope::new(
+            "test",
+            UpdatesData {
+                updates: Vec::new(),
+                total_bytes: 0,
+                not_offered: Vec::new(),
+                warnings: vec![WarningJson {
+                    source: SourceJson::Catalog,
+                    message: dirty.clone(),
+                }],
+            },
+        );
+        assert_eq!(updates.data.warnings[0].message, clean);
+
+        let ev = Envelope::new(
+            "test",
+            InstallEventData(InstallEventJson::Refused {
+                id: None,
+                reason: dirty.clone(),
+            }),
+        );
+        assert!(matches!(
+            ev.data.0,
+            InstallEventJson::Refused { ref reason, .. } if reason == &clean
+        ));
+
+        let undo = Envelope::new(
+            "test",
+            UndoData {
+                entry: 1,
+                reboot_required: false,
+                items: vec![UndoItemJson {
+                    device_id: "PCI\\1".into(),
+                    device_name: dirty.clone(),
+                    succeeded: false,
+                    method: None,
+                    driver: Some(DriverJson {
+                        inf_name: "oem1.inf".into(),
+                        provider: dirty.clone(),
+                        version: None,
+                        date: None,
+                        signer: SignerJson::Whql,
+                    }),
+                    message: Some(dirty),
+                    reboot_required: false,
+                }],
+            },
+        );
+        assert_eq!(undo.data.items[0].device_name, clean);
+        assert_eq!(undo.data.items[0].driver.as_ref().unwrap().provider, clean);
+        assert_eq!(undo.data.items[0].message.as_deref(), Some(clean.as_str()));
     }
 }

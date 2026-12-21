@@ -234,7 +234,11 @@ pub(crate) fn refresh_feed(feed: &Path) -> Result<(), String> {
         else {
             continue;
         };
-        if name.contains(['/', '\\']) || name.starts_with('.') {
+        if name.is_empty()
+            || name.contains(['/', '\\', ':'])
+            || name.starts_with('.')
+            || name.chars().any(char::is_control)
+        {
             return Err(format!("unexpected file name {name:?}"));
         }
         let Ok(bytes) = std::fs::read(dir.join(&name)) else {

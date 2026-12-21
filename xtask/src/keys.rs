@@ -38,15 +38,17 @@ fn make_private_dir(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn home() -> PathBuf {
+fn home() -> Result<PathBuf, String> {
     std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .filter(|v| !v.is_empty())
         .map(PathBuf::from)
-        .unwrap_or_default()
+        .ok_or_else(|| "neither HOME nor USERPROFILE is set".to_owned())
 }
 
 /// The development key's location (outside the repo).
-pub(crate) fn dev_dir() -> PathBuf {
-    home().join(".config/detent-dev-keys")
+pub(crate) fn dev_dir() -> Result<PathBuf, String> {
+    Ok(home()?.join(".config/detent-dev-keys"))
 }
 
 /// `keygen --dev`: an **unencrypted** dev key in `~/.config/detent-dev-keys`
@@ -56,7 +58,7 @@ pub(crate) fn dev_dir() -> PathBuf {
 pub(crate) fn keygen(repo: &Path, dev: bool, out: Option<PathBuf>) -> Result<(), String> {
     let err = |e: minisign::PError| e.to_string();
     if dev {
-        let dir = dev_dir();
+        let dir = dev_dir()?;
         make_private_dir(&dir)?;
         let kp = KeyPair::generate_unencrypted_keypair(ALG).map_err(err)?;
         let sk = kp

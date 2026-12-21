@@ -462,7 +462,7 @@ fn helper_error(e: &detent_ipc::client::ClientError) -> CliError {
             code: ErrorCode::Declined,
             ..
         }) => Exit::Declined,
-        E::NotRunning | E::Launch(_) => Exit::Unavailable,
+        E::NotRunning | E::Launch(_) | E::Connection(_) => Exit::Unavailable,
         E::Helper(IpcError {
             code: ErrorCode::NotFound,
             ..
@@ -555,8 +555,19 @@ fn helper_journal(mode: HelperMode) -> Result<Journal, CliError> {
     let unreadable = |e: &dyn std::fmt::Display| {
         CliError::error(format!("Can't read the history in {}: {e}", path.display()))
     };
-    match std::fs::read_to_string(&path) {
-        Ok(s) => Journal::from_json(&s).map_err(|e| unreadable(&e)),
+    const MAX_JOURNAL_BYTES: u64 = 64 * 1024 * 1024;
+    let mut bytes = Vec::new();
+    match std::fs::File::open(&path).and_then(|f| {
+        use std::io::Read as _;
+        f.take(MAX_JOURNAL_BYTES + 1).read_to_end(&mut bytes)
+    }) {
+        Ok(_) if bytes.len() as u64 > MAX_JOURNAL_BYTES => Err(unreadable(&format!(
+            "history file exceeds {MAX_JOURNAL_BYTES} bytes"
+        ))),
+        Ok(_) => {
+            let s = std::str::from_utf8(&bytes).map_err(|e| unreadable(&e))?;
+            Journal::from_json(s).map_err(|e| unreadable(&e))
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Journal::default()),
         Err(e) => Err(unreadable(&e)),
     }
@@ -610,7 +621,10 @@ impl Backend for SystemBackend {
     fn settings(&self) -> Settings {
         let (s, problem) = Settings::load_default();
         if let Some(p) = problem {
-            eprintln!("detent: ignoring the settings file {p}");
+            eprintln!(
+                "detent: ignoring the settings file {}",
+                crate::human::clean(&p.to_string())
+            );
         }
         s
     }

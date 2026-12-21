@@ -109,7 +109,7 @@ pub async fn search(backend: &dyn Backend) -> Result<Search, CliError> {
                 failed.insert(source);
                 warnings.push(WarningJson {
                     source: source_json(source),
-                    message: failure.message,
+                    message: crate::views::sanitize_untrusted(&failure.message),
                 });
             }
             ScanEvent::SourceDone(_) => {}
@@ -171,6 +171,11 @@ fn category_names() -> String {
 pub fn plan(offers: &[OfferedUpdate], req: &Request) -> Result<BatchPlan, CliError> {
     let known = |id: &str| offers.iter().any(|o| o.candidate.id.as_str() == id);
     if !req.ids.is_empty() {
+        if req.all || !req.categories.is_empty() || !req.skip.is_empty() {
+            return Err(CliError::usage(
+                "Cannot combine explicit update ids with --all, --category or --skip",
+            ));
+        }
         let unknown: Vec<&str> = req
             .ids
             .iter()
@@ -327,7 +332,7 @@ pub async fn install(
                     };
                     on_event(InstallEventJson::Refused {
                         id,
-                        reason: error.to_string(),
+                        reason: crate::views::sanitize_untrusted(&error.to_string()),
                     });
                 }
                 BatchEvent::Idle(r) => {
@@ -430,9 +435,11 @@ fn install_data(plan: &BatchPlan, report: &BatchReport, batch: Option<u64>) -> I
                 ItemState::Done { reboot_required } => {
                     (ResultOutcomeJson::Installed, *reboot_required, None)
                 }
-                ItemState::Failed { message, .. } => {
-                    (ResultOutcomeJson::Failed, false, Some(message.clone()))
-                }
+                ItemState::Failed { message, .. } => (
+                    ResultOutcomeJson::Failed,
+                    false,
+                    Some(crate::views::sanitize_untrusted(message)),
+                ),
                 _ => (ResultOutcomeJson::Cancelled, false, None),
             };
             let bound = report
@@ -449,7 +456,7 @@ fn install_data(plan: &BatchPlan, report: &BatchReport, batch: Option<u64>) -> I
             Some(ResultItemJson {
                 id: it.id.to_string(),
                 device_id: o.candidate.device.to_string(),
-                device_name: o.device_name.to_string(),
+                device_name: crate::views::sanitize_untrusted(o.device_name.as_str()),
                 outcome,
                 from_version: o.installed_version.map(|v| v.to_string()),
                 to_version: to.map(|v| v.to_string()),
@@ -530,12 +537,12 @@ pub async fn undo(
                 reboot_required: out.reboot_required,
             },
             Err(message) => UndoItemJson {
-                device_name: name_of(&d.device),
+                device_name: crate::views::sanitize_untrusted(&name_of(&d.device)),
                 device_id: d.device.to_string(),
                 succeeded: false,
                 method: None,
                 driver: None,
-                message: Some(message),
+                message: Some(crate::views::sanitize_untrusted(&message)),
                 reboot_required: false,
             },
         })

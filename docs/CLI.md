@@ -95,9 +95,10 @@ With `--fake` the file is neither read nor written.
   once. A batch that never started (Cancel in Detent's window, UAC refused) is
   never retried automatically: that would ask the person again.
 
-Order: normal drivers, then network, then storage, firmware last. Downloads
-run in parallel, installs one at a time. Progress goes to stderr; the summary
-to stdout (`Done. 4 installed, 1 failed.`, `Restart to finish.`).
+Order: normal drivers, then network, then storage, graphics last (firmware
+only when named explicitly, after everything else). Downloads run in parallel,
+installs one at a time. Progress goes to stderr; the summary to stdout
+(`Done. 4 installed, 1 failed.`, `Restart to finish.`).
 
 ### `detent undo [<entry>]`
 
