@@ -1,0 +1,2184 @@
+# Driver coverage matrix: common devices in Windows 10/11 desktops and
+# laptops sold since 2018, by category. `tests/coverage.rs` asks a depot
+# index which upstreams offer a driver for each (see docs/COVERAGE.md).
+#
+# Each entry names one device by its most specific id, as Windows reports it
+# (`id`). The tool expands it into the hardware and compatible ids Windows
+# derives for that bus:
+#
+# - PCI\VEN_v&DEV_d&SUBSYS_s&REV_r: + SUBSYS without REV; with `class`, the
+#   &CC_ forms; compatible: VEN&DEV&REV, VEN&DEV, and the class forms.
+# - USB\VID_v&PID_p&REV_r[&MI_n]: + without REV.
+# - HDAUDIO\FUNC_01&VEN_v&DEV_d&SUBSYS_s&REV_r (and INTELAUDIO\...): + SUBSYS
+#   without REV; compatible: VEN&DEV&REV, VEN&DEV.
+# - ACPI\VEN_xxxx&DEV_yyyy: + ACPI\xxxxyyyy and *xxxxyyyy.
+# - Anything else is used as given (`also` adds more ids, most specific first).
+#
+# Sources: pci.ids and usb.ids (names and subsystems), and the hardware ids
+# vendor INFs list (SDIO packs, Intel and AMD packages, the MS Update
+# Catalog), for ids those databases lack (HDAudio subsystems, ACPI, HID,
+# composite USB interfaces). `inbox = true` marks devices Windows normally
+# runs on its own driver: an offer is a bonus, a gap is not a problem.
+#
+# Categories: chipset-amd, chipset-intel, lan, wifi, bluetooth, audio-codec,
+# audio-controller, audio-usb, gpu-nvidia, gpu-amd, gpu-intel, storage,
+# input, card-reader, camera, fingerprint.
+
+# ---- AMD platform (AM4, AM5, Ryzen laptops) --------------------------------
+
+[[device]]
+category = "chipset-amd"
+name = "Starship/Matisse PSP (Ryzen 3000/5000 desktop)"
+vendor = "AMD"
+id = 'PCI\VEN_1022&DEV_1486&SUBSYS_14861022'
+class = "108000"
+
+[[device]]
+category = "chipset-amd"
+name = "Raven/Renoir/Cezanne PSP (Ryzen APUs)"
+vendor = "AMD"
+id = 'PCI\VEN_1022&DEV_15DF&SUBSYS_15DF1022'
+class = "108000"
+
+[[device]]
+category = "chipset-amd"
+name = "Phoenix/Hawk Point CCP/PSP (Ryzen 7040/8040)"
+vendor = "AMD"
+id = 'PCI\VEN_1022&DEV_15C7&SUBSYS_15C71022'
+class = "108000"
+
+[[device]]
+category = "chipset-amd"
+name = "Strix/Krackan CCP/ASP (Ryzen AI 300)"
+vendor = "AMD"
+id = 'PCI\VEN_1022&DEV_17E0&SUBSYS_17E01022'
+class = "108000"
+
+[[device]]
+category = "chipset-amd"
+name = "GPIO controller (AMDI0030)"
+vendor = "AMD"
+id = 'ACPI\VEN_AMDI&DEV_0030'
+
+[[device]]
+category = "chipset-amd"
+name = "I2C controller (AMDI0010)"
+vendor = "AMD"
+id = 'ACPI\VEN_AMDI&DEV_0010'
+
+[[device]]
+category = "chipset-amd"
+name = "Power Management Framework (AMDI0102)"
+vendor = "AMD"
+id = 'ACPI\VEN_AMDI&DEV_0102'
+
+[[device]]
+category = "chipset-amd"
+name = "Micro PEP (AMDI0005)"
+vendor = "AMD"
+id = 'ACPI\VEN_AMDI&DEV_0005'
+
+[[device]]
+category = "chipset-amd"
+name = "FCH SMBus controller"
+vendor = "AMD"
+id = 'PCI\VEN_1022&DEV_790B&SUBSYS_790B1022&REV_61'
+class = "0C0500"
+
+[[device]]
+category = "chipset-amd"
+name = "Starship/Matisse GPP bridge"
+vendor = "AMD"
+id = 'PCI\VEN_1022&DEV_1483'
+class = "060400"
+inbox = true
+
+[[device]]
+category = "chipset-amd"
+name = "Raphael/Granite Ridge GPP bridge"
+vendor = "AMD"
+id = 'PCI\VEN_1022&DEV_14DB'
+class = "060400"
+inbox = true
+
+[[device]]
+category = "chipset-amd"
+name = "400 Series chipset USB 3.1 xHCI"
+vendor = "AMD"
+id = 'PCI\VEN_1022&DEV_43D5&SUBSYS_11421B21&REV_01'
+class = "0C0330"
+inbox = true
+
+[[device]]
+category = "chipset-amd"
+name = "500 Series chipset USB 3.1 xHCI"
+vendor = "AMD"
+id = 'PCI\VEN_1022&DEV_43EE&SUBSYS_11421B21&REV_00'
+class = "0C0330"
+inbox = true
+
+[[device]]
+category = "chipset-amd"
+name = "600 Series chipset USB 3.2 xHCI (AM5)"
+vendor = "AMD"
+id = 'PCI\VEN_1022&DEV_43F7&SUBSYS_11421B21&REV_01'
+class = "0C0330"
+inbox = true
+
+[[device]]
+category = "chipset-amd"
+name = "800 Series chipset USB 3.x xHCI (AM5)"
+vendor = "AMD"
+id = 'PCI\VEN_1022&DEV_43FD'
+class = "0C0330"
+inbox = true
+
+[[device]]
+category = "chipset-amd"
+name = "Matisse USB 3.0 host controller (CPU)"
+vendor = "AMD"
+id = 'PCI\VEN_1022&DEV_149C&SUBSYS_149C1022'
+class = "0C0330"
+inbox = true
+
+[[device]]
+category = "chipset-amd"
+name = "Raphael/Granite Ridge USB 3.1 xHCI (CPU)"
+vendor = "AMD"
+id = 'PCI\VEN_1022&DEV_15B6'
+class = "0C0330"
+inbox = true
+
+[[device]]
+category = "chipset-amd"
+name = "Pink Sardine USB4 NHI (Ryzen 7040 laptops)"
+vendor = "AMD"
+id = 'PCI\VEN_1022&DEV_1668'
+class = "0C0340"
+inbox = true
+
+[[device]]
+category = "chipset-amd"
+name = "FCH SATA controller (AHCI)"
+vendor = "AMD"
+id = 'PCI\VEN_1022&DEV_7901&SUBSYS_79011022&REV_51'
+class = "010601"
+
+[[device]]
+category = "chipset-amd"
+name = "400 Series chipset SATA controller"
+vendor = "AMD"
+id = 'PCI\VEN_1022&DEV_43C8&SUBSYS_10621B21'
+class = "010601"
+
+[[device]]
+category = "chipset-amd"
+name = "500 Series chipset SATA controller"
+vendor = "AMD"
+id = 'PCI\VEN_1022&DEV_43EB&SUBSYS_10621B21'
+class = "010601"
+
+[[device]]
+category = "chipset-amd"
+name = "600 Series chipset SATA controller (AM5)"
+vendor = "AMD"
+id = 'PCI\VEN_1022&DEV_43F6&SUBSYS_10621B21'
+class = "010601"
+
+[[device]]
+category = "chipset-amd"
+name = "FCH SATA RAID (AMD RAID; id from AMD's RAID INF)"
+vendor = "AMD"
+id = 'PCI\VEN_1022&DEV_7916&SUBSYS_79161022'
+class = "010400"
+
+[[device]]
+category = "chipset-amd"
+name = "Sensor Fusion Hub"
+vendor = "AMD"
+id = 'PCI\VEN_1022&DEV_15E4&SUBSYS_15E41022'
+
+[[device]]
+category = "chipset-amd"
+name = "Phoenix/Hawk Point NPU (IPU)"
+vendor = "AMD"
+id = 'PCI\VEN_1022&DEV_1502&SUBSYS_15021022'
+
+[[device]]
+category = "chipset-amd"
+name = "Strix/Krackan NPU"
+vendor = "AMD"
+id = 'PCI\VEN_1022&DEV_17F0&SUBSYS_17F01022'
+
+# ---- Intel platform (300–800 series, Core Ultra) ---------------------------
+
+[[device]]
+category = "chipset-intel"
+name = "300 Series HECI #1 (ME)"
+vendor = "Intel"
+id = 'PCI\VEN_8086&DEV_A360&SUBSYS_86941043&REV_10'
+class = "078000"
+
+[[device]]
+category = "chipset-intel"
+name = "Cannon Point-LP MEI #1 (ME, 8th/9th gen laptops)"
+vendor = "Intel"
+id = 'PCI\VEN_8086&DEV_9DE0'
+class = "078000"
+
+[[device]]
+category = "chipset-intel"
+name = "400 Series HECI #1 (ME)"
+vendor = "Intel"
+id = 'PCI\VEN_8086&DEV_06E0'
+class = "078000"
+
+[[device]]
+category = "chipset-intel"
+name = "400 Series on-package MEI #1 (Comet Lake-U)"
+vendor = "Intel"
+id = 'PCI\VEN_8086&DEV_02E0'
+class = "078000"
+
+[[device]]
+category = "chipset-intel"
+name = "500 Series CSME HECI #1"
+vendor = "Intel"
+id = 'PCI\VEN_8086&DEV_43E0'
+class = "078000"
+
+[[device]]
+category = "chipset-intel"
+name = "500 Series on-package CSME HECI #1 (Tiger Lake)"
+vendor = "Intel"
+id = 'PCI\VEN_8086&DEV_A0E0'
+class = "078000"
+
+[[device]]
+category = "chipset-intel"
+name = "600 Series CSME HECI #1"
+vendor = "Intel"
+id = 'PCI\VEN_8086&DEV_7AE8'
+class = "078000"
+
+[[device]]
+category = "chipset-intel"
+name = "600/700 on-package CSME HECI #1 (Alder/Raptor Lake-P)"
+vendor = "Intel"
+id = 'PCI\VEN_8086&DEV_51E0'
+class = "078000"
+
+[[device]]
+category = "chipset-intel"
+name = "700 Series CSME HECI #1"
+vendor = "Intel"
+id = 'PCI\VEN_8086&DEV_7A68'
+class = "078000"
+
+[[device]]
+category = "chipset-intel"
+name = "800 Series CSME HECI #1"
+vendor = "Intel"
+id = 'PCI\VEN_8086&DEV_7F68'
+class = "078000"
+
+[[device]]
+category = "chipset-intel"
+name = "Core Ultra (Meteor Lake) CSME HECI #1"
+vendor = "Intel"
+id = 'PCI\VEN_8086&DEV_7E70'
+class = "078000"
+
+[[device]]
+category = "chipset-intel"
+name = "Core Ultra 200V (Lunar Lake) CSME HECI #1"
+vendor = "Intel"
+id = 'PCI\VEN_8086&DEV_A870'
+class = "078000"
+
+[[device]]
+category = "chipset-intel"
+name = "Cannon Point-LP Serial IO I2C #0"
+vendor = "Intel"
+id = 'PCI\VEN_8086&DEV_9DE8'
+class = "0C8000"
+
+[[device]]
+category = "chipset-intel"
+name = "400 Series on-package I2C #0 (Comet Lake-U)"
+vendor = "Intel"
+id = 'PCI\VEN_8086&DEV_02E8'
+class = "0C8000"
+
+[[device]]
+category = "chipset-intel"
+name = "500 Series on-package I2C #0 (Tiger Lake)"
+vendor = "Intel"
+id = 'PCI\VEN_8086&DEV_A0E8'
+class = "0C8000"
+
+[[device]]
+category = "chipset-intel"
+name = "600/700 on-package I2C #0 (Alder/Raptor Lake-P)"
+vendor = "Intel"
+id = 'PCI\VEN_8086&DEV_51E8'
+class = "0C8000"
+
+[[device]]
+category = "chipset-intel"
+name = "600 Series I2C #0"
+vendor = "Intel"
+id = 'PCI\VEN_8086&DEV_7ACC'
+class = "0C8000"
+
+[[device]]
+category = "chipset-intel"
+name = "700 Series I2C #0"
+vendor = "Intel"
+id = 'PCI\VEN_8086&DEV_7A4C'
+class = "0C8000"
+
+[[device]]
+category = "chipset-intel"
+name = "Core Ultra (Meteor Lake) I2C #0"
+vendor = "Intel"
+id = 'PCI\VEN_8086&DEV_7E78'
+class = "0C8000"
+
+[[device]]
+category = "chipset-intel"
+name = "500 Series on-package UART #0 (Tiger Lake)"
+vendor = "Intel"
+id = 'PCI\VEN_8086&DEV_A0A8'
+
+[[device]]
+category = "chipset-intel"
+name = "600/700 on-package UART #0 (Alder/Raptor Lake-P)"
+vendor = "Intel"
+id = 'PCI\VEN_8086&DEV_51A8'
+
+[[device]]
+category = "chipset-intel"
+name = "Cannon Lake-LP GPIO (INT3450)"
+vendor = "Intel"
+id = 'ACPI\VEN_INT&DEV_3450'
+
+[[device]]
+category = "chipset-intel"
+name = "Tiger Lake-LP GPIO (INT34C5)"
+vendor = "Intel"
+id = 'ACPI\VEN_INT&DEV_34C5'
+
+[[device]]
+category = "chipset-intel"
+name = "Alder Lake-P GPIO (INTC1055)"
+vendor = "Intel"
+id = 'ACPI\VEN_INTC&DEV_1055'
+
+[[device]]
+category = "chipset-intel"
+name = "Alder Lake-S GPIO (INTC1056)"
+vendor = "Intel"
+id = 'ACPI\VEN_INTC&DEV_1056'
+
+[[device]]
+category = "chipset-intel"
+name = "300 Series SMBus"
+vendor = "Intel"
+id = 'PCI\VEN_8086&DEV_A323&SUBSYS_86941043&REV_10'
+class = "0C0500"
+
+[[device]]
+category = "chipset-intel"
+name = "400 Series SMBus"
+vendor = "Intel"
+id = 'PCI\VEN_8086&DEV_06A3'
+class = "0C0500"
+
+[[device]]
+category = "chipset-intel"
+name = "500 Series on-package SMBus (Tiger Lake)"
+vendor = "Intel"
+id = 'PCI\VEN_8086&DEV_A0A3'
+class = "0C0500"
+
+[[device]]
+category = "chipset-intel"
+name = "600 Series SMBus"
+vendor = "Intel"
+id = 'PCI\VEN_8086&DEV_7AA3'
+class = "0C0500"
+
+[[device]]
+category = "chipset-intel"
+name = "600/700 on-package SMBus (Alder/Raptor Lake-P)"
+vendor = "Intel"
+id = 'PCI\VEN_8086&DEV_51A3'
+class = "0C0500"
+
+[[device]]
+category = "chipset-intel"
+name = "700 Series SMBus"
+vendor = "Intel"
+id = 'PCI\VEN_8086&DEV_7A23'
+class = "0C0500"
+
+[[device]]
+category = "chipset-intel"
+name = "800 Series SMBus"
+vendor = "Intel"
+id = 'PCI\VEN_8086&DEV_7F23'
+class = "0C0500"
+
+[[device]]
+category = "chipset-intel"
+name = "11th gen VMD (RST)"
+vendor = "Intel"
+id = 'PCI\VEN_8086&DEV_9A0B&SUBSYS_00008086'
+class = "010400"
+
+[[device]]
+category = "chipset-intel"
+name = "12th–14th gen VMD (RST)"
+vendor = "Intel"
+id = 'PCI\VEN_8086&DEV_467F&SUBSYS_00008086'
+class = "010400"
+
+[[device]]
+category = "chipset-intel"
+name = "13th/14th gen VMD (RST)"
+vendor = "Intel"
+id = 'PCI\VEN_8086&DEV_A77F&SUBSYS_00008086'
+class = "010400"
+
+[[device]]
+category = "chipset-intel"
+name = "Core Ultra 200 VMD (RST)"
+vendor = "Intel"
+id = 'PCI\VEN_8086&DEV_AD0B&SUBSYS_00008086'
+class = "010400"
+
+[[device]]
+category = "chipset-intel"
+name = "Desktop RST SATA RAID"
+vendor = "Intel"
+id = 'PCI\VEN_8086&DEV_2822'
+class = "010400"
+
+[[device]]
+category = "chipset-intel"
+name = "11th gen Thunderbolt 4 DMA #0"
+vendor = "Intel"
+id = 'PCI\VEN_8086&DEV_9A1B'
+class = "0C0340"
+inbox = true
+
+[[device]]
+category = "chipset-intel"
+name = "12th–14th gen Thunderbolt DMA0"
+vendor = "Intel"
+id = 'PCI\VEN_8086&DEV_463E'
+class = "0C0340"
+inbox = true
+
+[[device]]
+category = "chipset-intel"
+name = "Thunderbolt 4 NHI (Maple Ridge 4C, desktop add-in)"
+vendor = "Intel"
+id = 'PCI\VEN_8086&DEV_1137'
+class = "0C0340"
+
+[[device]]
+category = "chipset-intel"
+name = "JHL7540 Thunderbolt 3 NHI (Titan Ridge 4C)"
+vendor = "Intel"
+id = 'PCI\VEN_8086&DEV_15EB'
+class = "088000"
+
+[[device]]
+category = "chipset-intel"
+name = "11th gen GNA"
+vendor = "Intel"
+id = 'PCI\VEN_8086&DEV_9A11'
+
+[[device]]
+category = "chipset-intel"
+name = "12th–14th gen GNA"
+vendor = "Intel"
+id = 'PCI\VEN_8086&DEV_464F'
+
+[[device]]
+category = "chipset-intel"
+name = "Core Ultra (Meteor Lake) NPU"
+vendor = "Intel"
+id = 'PCI\VEN_8086&DEV_7D1D'
+
+[[device]]
+category = "chipset-intel"
+name = "Core Ultra 200 (Arrow Lake) NPU"
+vendor = "Intel"
+id = 'PCI\VEN_8086&DEV_AD1D'
+
+[[device]]
+category = "chipset-intel"
+name = "Core Ultra 200V (Lunar Lake) NPU"
+vendor = "Intel"
+id = 'PCI\VEN_8086&DEV_643E'
+
+[[device]]
+category = "chipset-intel"
+name = "11th gen Dynamic Tuning (processor participant)"
+vendor = "Intel"
+id = 'PCI\VEN_8086&DEV_9A03'
+
+[[device]]
+category = "chipset-intel"
+name = "12th–14th gen DTT (processor participant)"
+vendor = "Intel"
+id = 'PCI\VEN_8086&DEV_461D'
+
+[[device]]
+category = "chipset-intel"
+name = "Core Ultra DTT (processor participant)"
+vendor = "Intel"
+id = 'PCI\VEN_8086&DEV_7D03'
+
+[[device]]
+category = "chipset-intel"
+name = "DPTF manager (INT3400)"
+vendor = "Intel"
+id = 'ACPI\VEN_INT&DEV_3400'
+
+[[device]]
+category = "chipset-intel"
+name = "DTT manager, Alder Lake (INTC1040)"
+vendor = "Intel"
+id = 'ACPI\VEN_INTC&DEV_1040'
+
+[[device]]
+category = "chipset-intel"
+name = "500 Series on-package ISH (Tiger Lake sensor hub)"
+vendor = "Intel"
+id = 'PCI\VEN_8086&DEV_A0FC'
+
+[[device]]
+category = "chipset-intel"
+name = "600/700 on-package ISH (Alder/Raptor Lake-P)"
+vendor = "Intel"
+id = 'PCI\VEN_8086&DEV_51FC'
+
+# ---- Wired LAN -------------------------------------------------------------
+
+[[device]]
+category = "lan"
+name = "Intel I211 Gigabit"
+vendor = "Intel"
+id = 'PCI\VEN_8086&DEV_1539&SUBSYS_85F01043&REV_03'
+class = "020000"
+
+[[device]]
+category = "lan"
+name = "Intel I219-V (7), Coffee Lake desktops"
+vendor = "Intel"
+id = 'PCI\VEN_8086&DEV_15BC'
+class = "020000"
+
+[[device]]
+category = "lan"
+name = "Intel I219-V (12), Comet Lake desktops"
+vendor = "Intel"
+id = 'PCI\VEN_8086&DEV_0D55'
+class = "020000"
+
+[[device]]
+category = "lan"
+name = "Intel I219-LM (13), Tiger Lake"
+vendor = "Intel"
+id = 'PCI\VEN_8086&DEV_15FB'
+class = "020000"
+
+[[device]]
+category = "lan"
+name = "Intel I219-V (17), Alder Lake-S"
+vendor = "Intel"
+id = 'PCI\VEN_8086&DEV_1A1D'
+class = "020000"
+
+[[device]]
+category = "lan"
+name = "Intel I219-LM (16), Alder Lake-P"
+vendor = "Intel"
+id = 'PCI\VEN_8086&DEV_1A1E'
+class = "020000"
+
+[[device]]
+category = "lan"
+name = "Intel I225-V"
+vendor = "Intel"
+id = 'PCI\VEN_8086&DEV_15F3&SUBSYS_87D21043&REV_03'
+class = "020000"
+
+[[device]]
+category = "lan"
+name = "Intel I226-V"
+vendor = "Intel"
+id = 'PCI\VEN_8086&DEV_125C&SUBSYS_88671043&REV_04'
+class = "020000"
+
+[[device]]
+category = "lan"
+name = "Intel I226-LM"
+vendor = "Intel"
+id = 'PCI\VEN_8086&DEV_125B'
+class = "020000"
+
+[[device]]
+category = "lan"
+name = "Killer E3100X 2.5G"
+vendor = "Intel (Killer)"
+id = 'PCI\VEN_8086&DEV_3101'
+class = "020000"
+
+[[device]]
+category = "lan"
+name = "Killer E2600 (Realtek RTL8111H based)"
+vendor = "Rivet/Killer"
+id = 'PCI\VEN_10EC&DEV_2600'
+class = "020000"
+
+[[device]]
+category = "lan"
+name = "Killer E3000 2.5G (Realtek RTL8125 based)"
+vendor = "Rivet/Killer"
+id = 'PCI\VEN_10EC&DEV_3000'
+class = "020000"
+
+[[device]]
+category = "lan"
+name = "Realtek RTL8111/8168 Gigabit"
+vendor = "Realtek"
+id = 'PCI\VEN_10EC&DEV_8168&SUBSYS_86771043&REV_15'
+class = "020000"
+
+[[device]]
+category = "lan"
+name = "Realtek RTL8125 2.5GbE"
+vendor = "Realtek"
+id = 'PCI\VEN_10EC&DEV_8125&SUBSYS_87D71043&REV_05'
+class = "020000"
+
+[[device]]
+category = "lan"
+name = "Realtek RTL8126 5GbE"
+vendor = "Realtek"
+id = 'PCI\VEN_10EC&DEV_8126'
+class = "020000"
+
+[[device]]
+category = "lan"
+name = "Marvell AQtion AQC107 10G"
+vendor = "Marvell (Aquantia)"
+id = 'PCI\VEN_1D6A&DEV_07B1'
+class = "020000"
+
+[[device]]
+category = "lan"
+name = "Marvell AQtion AQC113 10G"
+vendor = "Marvell (Aquantia)"
+id = 'PCI\VEN_1D6A&DEV_04C0'
+class = "020000"
+
+[[device]]
+category = "lan"
+name = "Marvell AQtion AQC113C 10G"
+vendor = "Marvell (Aquantia)"
+id = 'PCI\VEN_1D6A&DEV_14C0'
+class = "020000"
+
+[[device]]
+category = "lan"
+name = "Realtek USB 2.5GbE (RTL8156)"
+vendor = "Realtek"
+id = 'USB\VID_0BDA&PID_8156'
+
+[[device]]
+category = "lan"
+name = "Realtek USB GbE (RTL8153)"
+vendor = "Realtek"
+id = 'USB\VID_0BDA&PID_8153'
+
+# ---- Wi-Fi -----------------------------------------------------------------
+
+[[device]]
+category = "wifi"
+name = "Intel Wireless-AC 9260"
+vendor = "Intel"
+id = 'PCI\VEN_8086&DEV_2526&SUBSYS_00148086&REV_29'
+class = "028000"
+
+[[device]]
+category = "wifi"
+name = "Intel Wireless-AC 9560 (CNVi, 300 series)"
+vendor = "Intel"
+id = 'PCI\VEN_8086&DEV_A370&SUBSYS_00348086&REV_10'
+class = "028000"
+
+[[device]]
+category = "wifi"
+name = "Intel Wireless-AC 9560 (CNVi, Cannon Point-LP)"
+vendor = "Intel"
+id = 'PCI\VEN_8086&DEV_9DF0&SUBSYS_00348086&REV_30'
+class = "028000"
+
+[[device]]
+category = "wifi"
+name = "Intel Wi-Fi 6 AX200"
+vendor = "Intel"
+id = 'PCI\VEN_8086&DEV_2723&SUBSYS_00848086&REV_1A'
+class = "028000"
+
+[[device]]
+category = "wifi"
+name = "Intel Wi-Fi 6 AX201 (CNVi, 400 series)"
+vendor = "Intel"
+id = 'PCI\VEN_8086&DEV_06F0&SUBSYS_00748086&REV_00'
+class = "028000"
+
+[[device]]
+category = "wifi"
+name = "Intel Wi-Fi 6 AX201 (CNVi, 500 series)"
+vendor = "Intel"
+id = 'PCI\VEN_8086&DEV_43F0&SUBSYS_00748086&REV_11'
+class = "028000"
+
+[[device]]
+category = "wifi"
+name = "Intel Wi-Fi 6 AX201 (CNVi, Tiger Lake)"
+vendor = "Intel"
+id = 'PCI\VEN_8086&DEV_A0F0&SUBSYS_00748086&REV_20'
+class = "028000"
+
+[[device]]
+category = "wifi"
+name = "Intel Wi-Fi 6E AX210"
+vendor = "Intel"
+id = 'PCI\VEN_8086&DEV_2725&SUBSYS_00248086&REV_1A'
+class = "028000"
+
+[[device]]
+category = "wifi"
+name = "Intel Wi-Fi 6E AX211 (CNVi, Alder Lake-P)"
+vendor = "Intel"
+id = 'PCI\VEN_8086&DEV_51F0&SUBSYS_00948086&REV_01'
+class = "028000"
+
+[[device]]
+category = "wifi"
+name = "Intel Wi-Fi 6E AX211 (CNVi, 600 series)"
+vendor = "Intel"
+id = 'PCI\VEN_8086&DEV_7AF0&SUBSYS_00948086&REV_11'
+class = "028000"
+
+[[device]]
+category = "wifi"
+name = "Intel Wi-Fi 6E AX211 (CNVi, Meteor Lake)"
+vendor = "Intel"
+id = 'PCI\VEN_8086&DEV_7E40&SUBSYS_00948086&REV_20'
+class = "028000"
+
+[[device]]
+category = "wifi"
+name = "Intel Wi-Fi 6E AX411 (CNVi)"
+vendor = "Intel"
+id = 'PCI\VEN_8086&DEV_51F0&SUBSYS_00B48086&REV_01'
+class = "028000"
+
+[[device]]
+category = "wifi"
+name = "Intel Wi-Fi 7 BE200"
+vendor = "Intel"
+id = 'PCI\VEN_8086&DEV_272B&SUBSYS_00F48086&REV_1A'
+class = "028000"
+
+[[device]]
+category = "wifi"
+name = "Intel Wi-Fi 7 BE202"
+vendor = "Intel"
+id = 'PCI\VEN_8086&DEV_272B&SUBSYS_02F48086'
+class = "028000"
+
+[[device]]
+category = "wifi"
+name = "Killer Wi-Fi 6 AX1650x (AX200)"
+vendor = "Intel (Killer)"
+id = 'PCI\VEN_8086&DEV_2723&SUBSYS_16541A56&REV_1A'
+class = "028000"
+
+[[device]]
+category = "wifi"
+name = "Killer Wi-Fi 6 AX1650i (CNVi)"
+vendor = "Intel (Killer)"
+id = 'PCI\VEN_8086&DEV_06F0&SUBSYS_16521A56'
+class = "028000"
+
+[[device]]
+category = "wifi"
+name = "Killer Wi-Fi 6E AX1675x (AX210)"
+vendor = "Intel (Killer)"
+id = 'PCI\VEN_8086&DEV_2725&SUBSYS_16741A56&REV_1A'
+class = "028000"
+
+[[device]]
+category = "wifi"
+name = "Killer Wi-Fi 6E AX1675i (CNVi)"
+vendor = "Intel (Killer)"
+id = 'PCI\VEN_8086&DEV_51F0&SUBSYS_16721A56'
+class = "028000"
+
+[[device]]
+category = "wifi"
+name = "Killer Wi-Fi 6E AX1690i (CNVi)"
+vendor = "Intel (Killer)"
+id = 'PCI\VEN_8086&DEV_51F0&SUBSYS_16921A56'
+class = "028000"
+
+[[device]]
+category = "wifi"
+name = "Realtek RTL8821CE"
+vendor = "Realtek"
+id = 'PCI\VEN_10EC&DEV_C821&SUBSYS_30401A3B'
+class = "028000"
+
+[[device]]
+category = "wifi"
+name = "Realtek RTL8822CE"
+vendor = "Realtek"
+id = 'PCI\VEN_10EC&DEV_C822&SUBSYS_37501A3B'
+class = "028000"
+
+[[device]]
+category = "wifi"
+name = "Realtek RTL8822BE"
+vendor = "Realtek"
+id = 'PCI\VEN_10EC&DEV_B822&SUBSYS_29501A3B'
+class = "028000"
+
+[[device]]
+category = "wifi"
+name = "Realtek RTL8852AE"
+vendor = "Realtek"
+id = 'PCI\VEN_10EC&DEV_8852&SUBSYS_47301A3B'
+class = "028000"
+
+[[device]]
+category = "wifi"
+name = "Realtek RTL8852BE"
+vendor = "Realtek"
+id = 'PCI\VEN_10EC&DEV_B852&SUBSYS_54701A3B'
+class = "028000"
+
+[[device]]
+category = "wifi"
+name = "Realtek RTL8852BE (1T1R)"
+vendor = "Realtek"
+id = 'PCI\VEN_10EC&DEV_B85B&SUBSYS_88E6103C'
+class = "028000"
+
+[[device]]
+category = "wifi"
+name = "Realtek RTL8852CE"
+vendor = "Realtek"
+id = 'PCI\VEN_10EC&DEV_C852&SUBSYS_54001A3B'
+class = "028000"
+
+[[device]]
+category = "wifi"
+name = "Realtek RTL8922AE (Wi-Fi 7)"
+vendor = "Realtek"
+id = 'PCI\VEN_10EC&DEV_8922&SUBSYS_60101A3B'
+class = "028000"
+
+[[device]]
+category = "wifi"
+name = "Realtek RTL8851BE"
+vendor = "Realtek"
+id = 'PCI\VEN_10EC&DEV_B851&SUBSYS_B85110EC'
+class = "028000"
+
+[[device]]
+category = "wifi"
+name = "MediaTek MT7921 (Filogic 330)"
+vendor = "MediaTek"
+id = 'PCI\VEN_14C3&DEV_7961&SUBSYS_46801A3B'
+class = "028000"
+
+[[device]]
+category = "wifi"
+name = "MediaTek MT7921K (RZ608)"
+vendor = "MediaTek"
+id = 'PCI\VEN_14C3&DEV_0608&SUBSYS_060814C3'
+class = "028000"
+
+[[device]]
+category = "wifi"
+name = "MediaTek MT7922 (RZ616)"
+vendor = "MediaTek"
+id = 'PCI\VEN_14C3&DEV_0616&SUBSYS_061614C3'
+class = "028000"
+
+[[device]]
+category = "wifi"
+name = "MediaTek MT7922"
+vendor = "MediaTek"
+id = 'PCI\VEN_14C3&DEV_7922&SUBSYS_53001A3B'
+class = "028000"
+
+[[device]]
+category = "wifi"
+name = "MediaTek MT7925 (Filogic 360, Wi-Fi 7)"
+vendor = "MediaTek"
+id = 'PCI\VEN_14C3&DEV_7925&SUBSYS_071714C3'
+class = "028000"
+
+[[device]]
+category = "wifi"
+name = "MediaTek MT7902 (Filogic 310)"
+vendor = "MediaTek"
+id = 'PCI\VEN_14C3&DEV_7902&SUBSYS_55201A3B'
+class = "028000"
+
+[[device]]
+category = "wifi"
+name = "Qualcomm QCA6174 (Killer 1535)"
+vendor = "Qualcomm"
+id = 'PCI\VEN_168C&DEV_003E&SUBSYS_15351A56&REV_32'
+class = "028000"
+
+[[device]]
+category = "wifi"
+name = "Qualcomm QCA9377"
+vendor = "Qualcomm"
+id = 'PCI\VEN_168C&DEV_0042&SUBSYS_080611AD&REV_31'
+class = "028000"
+
+[[device]]
+category = "wifi"
+name = "Qualcomm QCNFA765 / WCN685x (FastConnect 6900)"
+vendor = "Qualcomm"
+id = 'PCI\VEN_17CB&DEV_1103&SUBSYS_010817CB'
+class = "028000"
+
+[[device]]
+category = "wifi"
+name = "Qualcomm WCN785x (FastConnect 7800)"
+vendor = "Qualcomm"
+id = 'PCI\VEN_17CB&DEV_1107&SUBSYS_110717CB&REV_01'
+class = "028000"
+
+[[device]]
+category = "wifi"
+name = "Broadcom BCM4352"
+vendor = "Broadcom"
+id = 'PCI\VEN_14E4&DEV_43B1'
+class = "028000"
+
+[[device]]
+category = "wifi"
+name = "Broadcom BCM4360"
+vendor = "Broadcom"
+id = 'PCI\VEN_14E4&DEV_43A0'
+class = "028000"
+
+# ---- Bluetooth (USB radios of the Wi-Fi cards above) -----------------------
+
+[[device]]
+category = "bluetooth"
+name = "Intel Wireless-AC 9260 Bluetooth"
+vendor = "Intel"
+id = 'USB\VID_8087&PID_0025&REV_0002'
+
+[[device]]
+category = "bluetooth"
+name = "Intel 9460/9560 Bluetooth"
+vendor = "Intel"
+id = 'USB\VID_8087&PID_0AAA&REV_0002'
+
+[[device]]
+category = "bluetooth"
+name = "Intel AX200 Bluetooth"
+vendor = "Intel"
+id = 'USB\VID_8087&PID_0029&REV_0001'
+
+[[device]]
+category = "bluetooth"
+name = "Intel AX201 Bluetooth"
+vendor = "Intel"
+id = 'USB\VID_8087&PID_0026&REV_0002'
+
+[[device]]
+category = "bluetooth"
+name = "Intel AX210 Bluetooth"
+vendor = "Intel"
+id = 'USB\VID_8087&PID_0032&REV_0000'
+
+[[device]]
+category = "bluetooth"
+name = "Intel AX211/AX411 Bluetooth"
+vendor = "Intel"
+id = 'USB\VID_8087&PID_0033&REV_0000'
+
+[[device]]
+category = "bluetooth"
+name = "Intel BE200 Bluetooth"
+vendor = "Intel"
+id = 'USB\VID_8087&PID_0036&REV_0000'
+
+[[device]]
+category = "bluetooth"
+name = "Realtek RTL8821CE Bluetooth"
+vendor = "Realtek"
+id = 'USB\VID_0BDA&PID_B00C'
+
+[[device]]
+category = "bluetooth"
+name = "Realtek RTL8822CE Bluetooth"
+vendor = "Realtek"
+id = 'USB\VID_0BDA&PID_C822'
+
+[[device]]
+category = "bluetooth"
+name = "Realtek RTL8852AE Bluetooth"
+vendor = "Realtek"
+id = 'USB\VID_0BDA&PID_8852'
+
+[[device]]
+category = "bluetooth"
+name = "Realtek RTL8852BE Bluetooth"
+vendor = "Realtek"
+id = 'USB\VID_0BDA&PID_B85B'
+
+[[device]]
+category = "bluetooth"
+name = "Realtek RTL8852CE Bluetooth"
+vendor = "Realtek"
+id = 'USB\VID_0BDA&PID_C852'
+
+[[device]]
+category = "bluetooth"
+name = "Realtek RTL8922AE Bluetooth"
+vendor = "Realtek"
+id = 'USB\VID_0BDA&PID_8922'
+
+[[device]]
+category = "bluetooth"
+name = "MediaTek MT7921 Bluetooth"
+vendor = "MediaTek"
+id = 'USB\VID_0E8D&PID_0608&REV_0100&MI_00'
+
+[[device]]
+category = "bluetooth"
+name = "MediaTek MT7922 Bluetooth"
+vendor = "MediaTek"
+id = 'USB\VID_0E8D&PID_0616&REV_0100&MI_00'
+
+[[device]]
+category = "bluetooth"
+name = "MediaTek MT7922 Bluetooth (Foxconn module)"
+vendor = "MediaTek"
+id = 'USB\VID_0489&PID_E0D8&REV_0100&MI_00'
+
+[[device]]
+category = "bluetooth"
+name = "MediaTek MT7925 Bluetooth"
+vendor = "MediaTek"
+id = 'USB\VID_0E8D&PID_0717&REV_0100&MI_00'
+
+[[device]]
+category = "bluetooth"
+name = "Qualcomm QCA61x4 Bluetooth"
+vendor = "Qualcomm"
+id = 'USB\VID_0CF3&PID_E300'
+
+[[device]]
+category = "bluetooth"
+name = "Qualcomm WCN685x Bluetooth (Foxconn module)"
+vendor = "Qualcomm"
+id = 'USB\VID_0489&PID_E0D0'
+
+# ---- HDAudio codecs ---------------------------------------------------------
+
+[[device]]
+category = "audio-codec"
+name = "Realtek ALC236 (Dell laptop)"
+vendor = "Realtek"
+id = 'HDAUDIO\FUNC_01&VEN_10EC&DEV_0236&SUBSYS_1028083B&REV_1000'
+
+[[device]]
+category = "audio-codec"
+name = "Realtek ALC245 (HP laptop)"
+vendor = "Realtek"
+id = 'HDAUDIO\FUNC_01&VEN_10EC&DEV_0245&SUBSYS_103C8721&REV_1000'
+
+[[device]]
+category = "audio-codec"
+name = "Realtek ALC255 (Dell laptop)"
+vendor = "Realtek"
+id = 'HDAUDIO\FUNC_01&VEN_10EC&DEV_0255&SUBSYS_1028061F&REV_1000'
+
+[[device]]
+category = "audio-codec"
+name = "Realtek ALC256 (HP laptop)"
+vendor = "Realtek"
+id = 'HDAUDIO\FUNC_01&VEN_10EC&DEV_0256&SUBSYS_103C81B7&REV_1000'
+
+[[device]]
+category = "audio-codec"
+name = "Realtek ALC257 (Lenovo laptop)"
+vendor = "Realtek"
+id = 'HDAUDIO\FUNC_01&VEN_10EC&DEV_0257&SUBSYS_17AA001A&REV_1000'
+
+[[device]]
+category = "audio-codec"
+name = "Realtek ALC269 (Lenovo laptop)"
+vendor = "Realtek"
+id = 'HDAUDIO\FUNC_01&VEN_10EC&DEV_0269&SUBSYS_17AA0001&REV_1002'
+
+[[device]]
+category = "audio-codec"
+name = "Realtek ALC274 (Dell)"
+vendor = "Realtek"
+id = 'HDAUDIO\FUNC_01&VEN_10EC&DEV_0274&SUBSYS_1028084A&REV_1000'
+
+[[device]]
+category = "audio-codec"
+name = "Realtek ALC285 (HP laptop)"
+vendor = "Realtek"
+id = 'HDAUDIO\FUNC_01&VEN_10EC&DEV_0285&SUBSYS_103C83A6&REV_1000'
+
+[[device]]
+category = "audio-codec"
+name = "Realtek ALC287 (Lenovo laptop)"
+vendor = "Realtek"
+id = 'HDAUDIO\FUNC_01&VEN_10EC&DEV_0287&SUBSYS_17AA22C6&REV_1000'
+
+[[device]]
+category = "audio-codec"
+name = "Realtek ALC289 (ASUS laptop)"
+vendor = "Realtek"
+id = 'HDAUDIO\FUNC_01&VEN_10EC&DEV_0289&SUBSYS_10431212&REV_1000'
+
+[[device]]
+category = "audio-codec"
+name = "Realtek ALC294 (ASUS laptop)"
+vendor = "Realtek"
+id = 'HDAUDIO\FUNC_01&VEN_10EC&DEV_0294&SUBSYS_10431013&REV_1000'
+
+[[device]]
+category = "audio-codec"
+name = "Realtek ALC295 (HP laptop)"
+vendor = "Realtek"
+id = 'HDAUDIO\FUNC_01&VEN_10EC&DEV_0295&SUBSYS_103C81A2&REV_1000'
+
+[[device]]
+category = "audio-codec"
+name = "Realtek ALC298 (Dell laptop)"
+vendor = "Realtek"
+id = 'HDAUDIO\FUNC_01&VEN_10EC&DEV_0298&SUBSYS_102806D6&REV_1000'
+
+[[device]]
+category = "audio-codec"
+name = "Realtek ALC623 (Lenovo laptop)"
+vendor = "Realtek"
+id = 'HDAUDIO\FUNC_01&VEN_10EC&DEV_0623&SUBSYS_17AA1048&REV_1000'
+
+[[device]]
+category = "audio-codec"
+name = "Realtek ALC887 (desktop board)"
+vendor = "Realtek"
+id = 'HDAUDIO\FUNC_01&VEN_10EC&DEV_0887&SUBSYS_103C2AB0&REV_1003'
+
+[[device]]
+category = "audio-codec"
+name = "Realtek ALC888 (desktop board)"
+vendor = "Realtek"
+id = 'HDAUDIO\FUNC_01&VEN_10EC&DEV_0888&SUBSYS_103C2A33&REV_1002'
+
+[[device]]
+category = "audio-codec"
+name = "Realtek ALC892 (desktop board)"
+vendor = "Realtek"
+id = 'HDAUDIO\FUNC_01&VEN_10EC&DEV_0892&SUBSYS_103C2B36&REV_1003'
+
+[[device]]
+category = "audio-codec"
+name = "Realtek ALC897 (ASUS desktop board)"
+vendor = "Realtek"
+id = 'HDAUDIO\FUNC_01&VEN_10EC&DEV_0897&SUBSYS_10431603&REV_1004'
+
+[[device]]
+category = "audio-codec"
+name = "Realtek ALC898/899 (MSI desktop board)"
+vendor = "Realtek"
+id = 'HDAUDIO\FUNC_01&VEN_10EC&DEV_0899&SUBSYS_14621143&REV_1003'
+
+[[device]]
+category = "audio-codec"
+name = "Realtek ALC1150 (MSI desktop board)"
+vendor = "Realtek"
+id = 'HDAUDIO\FUNC_01&VEN_10EC&DEV_0900&SUBSYS_1462B090&REV_1001'
+
+[[device]]
+category = "audio-codec"
+name = "Realtek ALC1200 (MSI desktop board)"
+vendor = "Realtek"
+id = 'HDAUDIO\FUNC_01&VEN_10EC&DEV_1168&SUBSYS_14625C77&REV_1000'
+
+[[device]]
+category = "audio-codec"
+name = "Realtek ALC1220 (desktop board)"
+vendor = "Realtek"
+id = 'HDAUDIO\FUNC_01&VEN_10EC&DEV_1220&SUBSYS_103C8375&REV_1003'
+
+[[device]]
+category = "audio-codec"
+name = "Realtek ALC S1200A (ASUS desktop board)"
+vendor = "Realtek"
+id = 'HDAUDIO\FUNC_01&VEN_10EC&DEV_0B00&SUBSYS_10438796&REV_1000'
+
+[[device]]
+category = "audio-codec"
+name = "Realtek ALC897 on the Intel SST bus (laptop)"
+vendor = "Realtek"
+id = 'INTELAUDIO\FUNC_01&VEN_10EC&DEV_0897&SUBSYS_17AA1036&REV_1000'
+
+[[device]]
+category = "audio-codec"
+name = "Realtek ALC256 on the Intel SST bus (laptop)"
+vendor = "Realtek"
+id = 'INTELAUDIO\FUNC_01&VEN_10EC&DEV_0256&SUBSYS_102806AB&REV_1000'
+
+[[device]]
+category = "audio-codec"
+name = "Conexant/Synaptics SN6140 (Lenovo laptop)"
+vendor = "Synaptics (Conexant)"
+id = 'HDAUDIO\FUNC_01&VEN_14F1&DEV_1F86&SUBSYS_17AA0018&REV_1000'
+
+[[device]]
+category = "audio-codec"
+name = "Conexant/Synaptics CX11880 (HP laptop)"
+vendor = "Synaptics (Conexant)"
+id = 'HDAUDIO\FUNC_01&VEN_14F1&DEV_2008&SUBSYS_103C8174&REV_1000'
+
+[[device]]
+category = "audio-codec"
+name = "Conexant CX20753/4 (Lenovo laptop)"
+vendor = "Synaptics (Conexant)"
+id = 'HDAUDIO\FUNC_01&VEN_14F1&DEV_510F&SUBSYS_17AA0004&REV_1000'
+
+[[device]]
+category = "audio-codec"
+name = "Cirrus Logic CS8409 (Dell laptop)"
+vendor = "Cirrus Logic"
+id = 'HDAUDIO\FUNC_01&VEN_1013&DEV_8409&SUBSYS_10280A11&REV_1000'
+
+[[device]]
+category = "audio-codec"
+name = "VIA VT2021 (Gigabyte desktop board)"
+vendor = "VIA"
+id = 'HDAUDIO\FUNC_01&VEN_1106&DEV_0441&SUBSYS_1458A014&REV_1000'
+
+[[device]]
+category = "audio-codec"
+name = "Intel display audio (HDMI/DP, Coffee/Comet Lake)"
+vendor = "Intel"
+id = 'HDAUDIO\FUNC_01&VEN_8086&DEV_280B&SUBSYS_80860101&REV_1000'
+
+[[device]]
+category = "audio-codec"
+name = "Intel display audio (Tiger Lake, SST bus)"
+vendor = "Intel"
+id = 'INTELAUDIO\FUNC_01&VEN_8086&DEV_2812&SUBSYS_80860101&REV_1000'
+
+[[device]]
+category = "audio-codec"
+name = "Intel display audio (Alder Lake, SST bus)"
+vendor = "Intel"
+id = 'INTELAUDIO\FUNC_01&VEN_8086&DEV_2815&SUBSYS_80860101&REV_1000'
+
+[[device]]
+category = "audio-codec"
+name = "NVIDIA HDMI audio (function)"
+vendor = "NVIDIA"
+id = 'HDAUDIO\FUNC_01&VEN_10DE&DEV_00A3&SUBSYS_10DE14C3&REV_1001'
+
+[[device]]
+category = "audio-codec"
+name = "AMD HDMI audio (function)"
+vendor = "AMD"
+id = 'HDAUDIO\FUNC_01&VEN_1002&DEV_AA01&SUBSYS_00AA0100&REV_1009'
+
+# ---- Audio controllers and DSPs ----------------------------------------------
+
+[[device]]
+category = "audio-controller"
+name = "Intel 300 Series HD Audio (cAVS)"
+vendor = "Intel"
+id = 'PCI\VEN_8086&DEV_A348&SUBSYS_86941043&REV_10'
+class = "040300"
+inbox = true
+
+[[device]]
+category = "audio-controller"
+name = "Intel Cannon Point-LP cAVS (SST)"
+vendor = "Intel"
+id = 'PCI\VEN_8086&DEV_9DC8'
+class = "040380"
+
+[[device]]
+category = "audio-controller"
+name = "Intel 400 Series on-package cAVS (Comet Lake-U SST)"
+vendor = "Intel"
+id = 'PCI\VEN_8086&DEV_02C8'
+class = "040380"
+
+[[device]]
+category = "audio-controller"
+name = "Intel 500 Series on-package cAVS (Tiger Lake SST)"
+vendor = "Intel"
+id = 'PCI\VEN_8086&DEV_A0C8'
+class = "040100"
+
+[[device]]
+category = "audio-controller"
+name = "Intel 600/700 on-package cAVS (Alder/Raptor Lake-P SST)"
+vendor = "Intel"
+id = 'PCI\VEN_8086&DEV_51C8'
+class = "040100"
+
+[[device]]
+category = "audio-controller"
+name = "Intel 600 Series HD Audio"
+vendor = "Intel"
+id = 'PCI\VEN_8086&DEV_7AD0'
+class = "040300"
+inbox = true
+
+[[device]]
+category = "audio-controller"
+name = "Intel Meteor Lake-P HD Audio (ACE)"
+vendor = "Intel"
+id = 'PCI\VEN_8086&DEV_7E28'
+class = "040100"
+
+[[device]]
+category = "audio-controller"
+name = "Intel Lunar Lake HD Audio (ACE)"
+vendor = "Intel"
+id = 'PCI\VEN_8086&DEV_A828'
+class = "040100"
+
+[[device]]
+category = "audio-controller"
+name = "AMD Raven/Renoir ACP (audio coprocessor)"
+vendor = "AMD"
+id = 'PCI\VEN_1022&DEV_15E2'
+class = "048000"
+
+[[device]]
+category = "audio-controller"
+name = "AMD Family 17h/19h HD Audio controller"
+vendor = "AMD"
+id = 'PCI\VEN_1022&DEV_15E3&SUBSYS_86C71043'
+class = "040300"
+inbox = true
+
+[[device]]
+category = "audio-controller"
+name = "AMD Starship/Matisse HD Audio controller"
+vendor = "AMD"
+id = 'PCI\VEN_1022&DEV_1487&SUBSYS_87C51043'
+class = "040300"
+inbox = true
+
+[[device]]
+category = "audio-controller"
+name = "AMD Navi 21/23 HDMI/DP audio controller"
+vendor = "AMD"
+id = 'PCI\VEN_1002&DEV_AB28'
+class = "040300"
+inbox = true
+
+[[device]]
+category = "audio-controller"
+name = "AMD Rembrandt/Raphael HDMI/DP audio controller"
+vendor = "AMD"
+id = 'PCI\VEN_1002&DEV_1640'
+class = "040300"
+inbox = true
+
+[[device]]
+category = "audio-controller"
+name = "NVIDIA GA104 HD Audio controller"
+vendor = "NVIDIA"
+id = 'PCI\VEN_10DE&DEV_228B'
+class = "040300"
+inbox = true
+
+[[device]]
+category = "audio-controller"
+name = "NVIDIA AD107 HD Audio controller"
+vendor = "NVIDIA"
+id = 'PCI\VEN_10DE&DEV_22BE'
+class = "040300"
+inbox = true
+
+# ---- USB audio and audio extensions -------------------------------------------
+
+[[device]]
+category = "audio-usb"
+name = "Realtek ALC4080 USB audio (ASUS boards)"
+vendor = "Realtek"
+id = 'USB\VID_0B05&PID_1A52&MI_00'
+
+[[device]]
+category = "audio-usb"
+name = "Realtek ALC4080 USB audio (MSI boards)"
+vendor = "Realtek"
+id = 'USB\VID_0DB0&PID_005A'
+
+[[device]]
+category = "audio-usb"
+name = "Focusrite Scarlett 2i2 3rd Gen"
+vendor = "Focusrite"
+id = 'USB\VID_1235&PID_8210'
+
+[[device]]
+category = "audio-usb"
+name = "Focusrite Scarlett Solo 3rd Gen"
+vendor = "Focusrite"
+id = 'USB\VID_1235&PID_8211'
+
+[[device]]
+category = "audio-usb"
+name = "Creative Sound Blaster X G6"
+vendor = "Creative"
+id = 'USB\VID_041E&PID_3256'
+
+[[device]]
+category = "audio-usb"
+name = "Nahimic APO component (MSI)"
+vendor = "A-Volute"
+id = 'SWC\VEN_NHHS&AID_0100'
+
+# ---- GPUs: NVIDIA ---------------------------------------------------------
+
+[[device]]
+category = "gpu-nvidia"
+name = "GeForce GTX 1050 Ti"
+vendor = "NVIDIA"
+id = 'PCI\VEN_10DE&DEV_1C82'
+class = "030000"
+
+[[device]]
+category = "gpu-nvidia"
+name = "GeForce GTX 1060 6GB"
+vendor = "NVIDIA"
+id = 'PCI\VEN_10DE&DEV_1C03'
+class = "030000"
+
+[[device]]
+category = "gpu-nvidia"
+name = "GeForce GTX 1070"
+vendor = "NVIDIA"
+id = 'PCI\VEN_10DE&DEV_1B81'
+class = "030000"
+
+[[device]]
+category = "gpu-nvidia"
+name = "GeForce GTX 1080 Ti"
+vendor = "NVIDIA"
+id = 'PCI\VEN_10DE&DEV_1B06'
+class = "030000"
+
+[[device]]
+category = "gpu-nvidia"
+name = "GeForce GTX 1650"
+vendor = "NVIDIA"
+id = 'PCI\VEN_10DE&DEV_1F82'
+class = "030000"
+
+[[device]]
+category = "gpu-nvidia"
+name = "GeForce GTX 1650 Mobile / Max-Q"
+vendor = "NVIDIA"
+id = 'PCI\VEN_10DE&DEV_1F99&SUBSYS_09E11028'
+class = "030000"
+
+[[device]]
+category = "gpu-nvidia"
+name = "GeForce GTX 1660 SUPER"
+vendor = "NVIDIA"
+id = 'PCI\VEN_10DE&DEV_21C4'
+class = "030000"
+
+[[device]]
+category = "gpu-nvidia"
+name = "GeForce RTX 2060"
+vendor = "NVIDIA"
+id = 'PCI\VEN_10DE&DEV_1E89'
+class = "030000"
+
+[[device]]
+category = "gpu-nvidia"
+name = "GeForce RTX 2070 SUPER"
+vendor = "NVIDIA"
+id = 'PCI\VEN_10DE&DEV_1E84'
+class = "030000"
+
+[[device]]
+category = "gpu-nvidia"
+name = "GeForce RTX 2080 Ti"
+vendor = "NVIDIA"
+id = 'PCI\VEN_10DE&DEV_1E04'
+class = "030000"
+
+[[device]]
+category = "gpu-nvidia"
+name = "GeForce RTX 3050 6GB Laptop GPU"
+vendor = "NVIDIA"
+id = 'PCI\VEN_10DE&DEV_25EC&SUBSYS_0BEF1028'
+class = "030000"
+
+[[device]]
+category = "gpu-nvidia"
+name = "GeForce RTX 3060"
+vendor = "NVIDIA"
+id = 'PCI\VEN_10DE&DEV_2503'
+class = "030000"
+
+[[device]]
+category = "gpu-nvidia"
+name = "GeForce RTX 3060 Laptop GPU"
+vendor = "NVIDIA"
+id = 'PCI\VEN_10DE&DEV_2560&SUBSYS_0A6E1028'
+class = "030000"
+
+[[device]]
+category = "gpu-nvidia"
+name = "GeForce RTX 3060 Ti"
+vendor = "NVIDIA"
+id = 'PCI\VEN_10DE&DEV_2486'
+class = "030000"
+
+[[device]]
+category = "gpu-nvidia"
+name = "GeForce RTX 3070"
+vendor = "NVIDIA"
+id = 'PCI\VEN_10DE&DEV_2484'
+class = "030000"
+
+[[device]]
+category = "gpu-nvidia"
+name = "GeForce RTX 3080"
+vendor = "NVIDIA"
+id = 'PCI\VEN_10DE&DEV_2206'
+class = "030000"
+
+[[device]]
+category = "gpu-nvidia"
+name = "GeForce RTX 3090"
+vendor = "NVIDIA"
+id = 'PCI\VEN_10DE&DEV_2204'
+class = "030000"
+
+[[device]]
+category = "gpu-nvidia"
+name = "GeForce RTX 4060"
+vendor = "NVIDIA"
+id = 'PCI\VEN_10DE&DEV_2882'
+class = "030000"
+
+[[device]]
+category = "gpu-nvidia"
+name = "GeForce RTX 4060 Laptop GPU"
+vendor = "NVIDIA"
+id = 'PCI\VEN_10DE&DEV_28E0&SUBSYS_0BEF1028'
+class = "030000"
+
+[[device]]
+category = "gpu-nvidia"
+name = "GeForce RTX 4060 Ti"
+vendor = "NVIDIA"
+id = 'PCI\VEN_10DE&DEV_2803'
+class = "030000"
+
+[[device]]
+category = "gpu-nvidia"
+name = "GeForce RTX 4070"
+vendor = "NVIDIA"
+id = 'PCI\VEN_10DE&DEV_2786'
+class = "030000"
+
+[[device]]
+category = "gpu-nvidia"
+name = "GeForce RTX 4070 SUPER"
+vendor = "NVIDIA"
+id = 'PCI\VEN_10DE&DEV_2783'
+class = "030000"
+
+[[device]]
+category = "gpu-nvidia"
+name = "GeForce RTX 4080"
+vendor = "NVIDIA"
+id = 'PCI\VEN_10DE&DEV_2704'
+class = "030000"
+
+[[device]]
+category = "gpu-nvidia"
+name = "GeForce RTX 4090"
+vendor = "NVIDIA"
+id = 'PCI\VEN_10DE&DEV_2684'
+class = "030000"
+
+[[device]]
+category = "gpu-nvidia"
+name = "GeForce RTX 5060 Ti"
+vendor = "NVIDIA"
+id = 'PCI\VEN_10DE&DEV_2D04'
+class = "030000"
+
+[[device]]
+category = "gpu-nvidia"
+name = "GeForce RTX 5070"
+vendor = "NVIDIA"
+id = 'PCI\VEN_10DE&DEV_2F04'
+class = "030000"
+
+[[device]]
+category = "gpu-nvidia"
+name = "GeForce RTX 5070 Ti"
+vendor = "NVIDIA"
+id = 'PCI\VEN_10DE&DEV_2C05'
+class = "030000"
+
+[[device]]
+category = "gpu-nvidia"
+name = "GeForce RTX 5080"
+vendor = "NVIDIA"
+id = 'PCI\VEN_10DE&DEV_2C02'
+class = "030000"
+
+[[device]]
+category = "gpu-nvidia"
+name = "GeForce RTX 5090"
+vendor = "NVIDIA"
+id = 'PCI\VEN_10DE&DEV_2B85'
+class = "030000"
+
+# ---- GPUs: AMD -----------------------------------------------------------
+
+[[device]]
+category = "gpu-amd"
+name = "Radeon RX 5600 XT / 5700 / 5700 XT (Navi 10)"
+vendor = "AMD"
+id = 'PCI\VEN_1002&DEV_731F&SUBSYS_E4111DA2&REV_C1'
+class = "030000"
+
+[[device]]
+category = "gpu-amd"
+name = "Radeon RX 5500 / 5500M (Navi 14)"
+vendor = "AMD"
+id = 'PCI\VEN_1002&DEV_7340&REV_C5'
+class = "030000"
+
+[[device]]
+category = "gpu-amd"
+name = "Radeon RX 6800 / 6800 XT / 6900 XT (Navi 21)"
+vendor = "AMD"
+id = 'PCI\VEN_1002&DEV_73BF&REV_C1'
+class = "030000"
+
+[[device]]
+category = "gpu-amd"
+name = "Radeon RX 6700 XT / 6750 XT (Navi 22)"
+vendor = "AMD"
+id = 'PCI\VEN_1002&DEV_73DF&REV_C1'
+class = "030000"
+
+[[device]]
+category = "gpu-amd"
+name = "Radeon RX 6600 / 6600 XT (Navi 23)"
+vendor = "AMD"
+id = 'PCI\VEN_1002&DEV_73FF&REV_C7'
+class = "030000"
+
+[[device]]
+category = "gpu-amd"
+name = "Radeon RX 6400 / 6500 XT (Navi 24)"
+vendor = "AMD"
+id = 'PCI\VEN_1002&DEV_743F&REV_C1'
+class = "030000"
+
+[[device]]
+category = "gpu-amd"
+name = "Radeon RX 7900 XT / XTX / GRE (Navi 31)"
+vendor = "AMD"
+id = 'PCI\VEN_1002&DEV_744C&REV_C8'
+class = "030000"
+
+[[device]]
+category = "gpu-amd"
+name = "Radeon RX 7700 XT / 7800 XT (Navi 32)"
+vendor = "AMD"
+id = 'PCI\VEN_1002&DEV_747E&REV_C8'
+class = "030000"
+
+[[device]]
+category = "gpu-amd"
+name = "Radeon RX 7600 / 7600 XT (Navi 33)"
+vendor = "AMD"
+id = 'PCI\VEN_1002&DEV_7480&REV_C0'
+class = "030000"
+
+[[device]]
+category = "gpu-amd"
+name = "Radeon RX 9070 / 9070 XT (Navi 48)"
+vendor = "AMD"
+id = 'PCI\VEN_1002&DEV_7550&REV_C0'
+class = "030000"
+
+[[device]]
+category = "gpu-amd"
+name = "Radeon RX 9060 XT (Navi 44)"
+vendor = "AMD"
+id = 'PCI\VEN_1002&DEV_7590&REV_C0'
+class = "030000"
+
+[[device]]
+category = "gpu-amd"
+name = "Radeon Vega (Picasso/Raven 2 APU)"
+vendor = "AMD"
+id = 'PCI\VEN_1002&DEV_15D8&REV_C2'
+class = "030000"
+
+[[device]]
+category = "gpu-amd"
+name = "Radeon Graphics (Renoir APU)"
+vendor = "AMD"
+id = 'PCI\VEN_1002&DEV_1636&REV_C6'
+class = "030000"
+
+[[device]]
+category = "gpu-amd"
+name = "Radeon Graphics (Cezanne/Barcelo APU)"
+vendor = "AMD"
+id = 'PCI\VEN_1002&DEV_1638&REV_C8'
+class = "030000"
+
+[[device]]
+category = "gpu-amd"
+name = "Radeon 660M/680M (Rembrandt APU)"
+vendor = "AMD"
+id = 'PCI\VEN_1002&DEV_1681&REV_C8'
+class = "030000"
+
+[[device]]
+category = "gpu-amd"
+name = "Radeon 610M (Raphael/Granite Ridge iGPU)"
+vendor = "AMD"
+id = 'PCI\VEN_1002&DEV_164E&REV_C1'
+class = "030000"
+
+[[device]]
+category = "gpu-amd"
+name = "Radeon 740M/760M/780M (Phoenix APU)"
+vendor = "AMD"
+id = 'PCI\VEN_1002&DEV_15BF&REV_C1'
+class = "030000"
+
+[[device]]
+category = "gpu-amd"
+name = "Radeon 880M/890M (Strix Point APU)"
+vendor = "AMD"
+id = 'PCI\VEN_1002&DEV_150E&REV_C1'
+class = "030000"
+
+# ---- GPUs: Intel ---------------------------------------------------------
+
+[[device]]
+category = "gpu-intel"
+name = "UHD Graphics 620 (Whiskey Lake-U)"
+vendor = "Intel"
+id = 'PCI\VEN_8086&DEV_3EA0'
+class = "030000"
+
+[[device]]
+category = "gpu-intel"
+name = "UHD Graphics 630 (Coffee Lake-S)"
+vendor = "Intel"
+id = 'PCI\VEN_8086&DEV_3E92'
+class = "030000"
+
+[[device]]
+category = "gpu-intel"
+name = "UHD Graphics 630 (Comet Lake-S)"
+vendor = "Intel"
+id = 'PCI\VEN_8086&DEV_9BC5'
+class = "030000"
+
+[[device]]
+category = "gpu-intel"
+name = "UHD Graphics (Comet Lake-U)"
+vendor = "Intel"
+id = 'PCI\VEN_8086&DEV_9B41'
+class = "030000"
+
+[[device]]
+category = "gpu-intel"
+name = "Iris Xe Graphics (Tiger Lake)"
+vendor = "Intel"
+id = 'PCI\VEN_8086&DEV_9A49'
+class = "030000"
+
+[[device]]
+category = "gpu-intel"
+name = "UHD Graphics 750 (Rocket Lake-S)"
+vendor = "Intel"
+id = 'PCI\VEN_8086&DEV_4C8A'
+class = "030000"
+
+[[device]]
+category = "gpu-intel"
+name = "UHD Graphics 770 (Alder Lake-S)"
+vendor = "Intel"
+id = 'PCI\VEN_8086&DEV_4680'
+class = "030000"
+
+[[device]]
+category = "gpu-intel"
+name = "Iris Xe Graphics (Alder Lake-P)"
+vendor = "Intel"
+id = 'PCI\VEN_8086&DEV_46A6'
+class = "030000"
+
+[[device]]
+category = "gpu-intel"
+name = "UHD Graphics 770 (Raptor Lake-S)"
+vendor = "Intel"
+id = 'PCI\VEN_8086&DEV_A780'
+class = "030000"
+
+[[device]]
+category = "gpu-intel"
+name = "Iris Xe Graphics (Raptor Lake-P)"
+vendor = "Intel"
+id = 'PCI\VEN_8086&DEV_A7A0'
+class = "030000"
+
+[[device]]
+category = "gpu-intel"
+name = "UHD Graphics (Alder Lake-N)"
+vendor = "Intel"
+id = 'PCI\VEN_8086&DEV_46D1'
+class = "030000"
+
+[[device]]
+category = "gpu-intel"
+name = "Arc Graphics (Meteor Lake)"
+vendor = "Intel"
+id = 'PCI\VEN_8086&DEV_7D55'
+class = "030000"
+
+[[device]]
+category = "gpu-intel"
+name = "Arc 130V/140V (Lunar Lake)"
+vendor = "Intel"
+id = 'PCI\VEN_8086&DEV_64A0'
+class = "030000"
+
+[[device]]
+category = "gpu-intel"
+name = "Graphics (Arrow Lake-S)"
+vendor = "Intel"
+id = 'PCI\VEN_8086&DEV_7D67'
+class = "030000"
+
+[[device]]
+category = "gpu-intel"
+name = "Arc A770"
+vendor = "Intel"
+id = 'PCI\VEN_8086&DEV_56A0'
+class = "030000"
+
+[[device]]
+category = "gpu-intel"
+name = "Arc A750"
+vendor = "Intel"
+id = 'PCI\VEN_8086&DEV_56A1'
+class = "030000"
+
+[[device]]
+category = "gpu-intel"
+name = "Arc A380"
+vendor = "Intel"
+id = 'PCI\VEN_8086&DEV_56A5'
+class = "030000"
+
+[[device]]
+category = "gpu-intel"
+name = "Arc B580"
+vendor = "Intel"
+id = 'PCI\VEN_8086&DEV_E20B'
+class = "030000"
+
+# ---- Storage --------------------------------------------------------------
+
+[[device]]
+category = "storage"
+name = "Samsung 970 EVO/Plus NVMe (Phoenix)"
+vendor = "Samsung"
+id = 'PCI\VEN_144D&DEV_A808&SUBSYS_A801144D'
+class = "010802"
+inbox = true
+
+[[device]]
+category = "storage"
+name = "Samsung 980 PRO / 990 PRO NVMe"
+vendor = "Samsung"
+id = 'PCI\VEN_144D&DEV_A80A&SUBSYS_A801144D'
+class = "010802"
+inbox = true
+
+[[device]]
+category = "storage"
+name = "Samsung PM9A1 / 980 NVMe"
+vendor = "Samsung"
+id = 'PCI\VEN_144D&DEV_A809'
+class = "010802"
+inbox = true
+
+[[device]]
+category = "storage"
+name = "WD Black SN750 NVMe"
+vendor = "Western Digital"
+id = 'PCI\VEN_15B7&DEV_5006'
+class = "010802"
+inbox = true
+
+[[device]]
+category = "storage"
+name = "WD Black SN850X NVMe"
+vendor = "Western Digital"
+id = 'PCI\VEN_15B7&DEV_5030'
+class = "010802"
+inbox = true
+
+[[device]]
+category = "storage"
+name = "AMD RAID bottom device"
+vendor = "AMD"
+id = 'PCI\VEN_1022&DEV_B000'
+
+[[device]]
+category = "storage"
+name = "ASMedia ASM1062 SATA"
+vendor = "ASMedia"
+id = 'PCI\VEN_1B21&DEV_0612'
+class = "010601"
+inbox = true
+
+[[device]]
+category = "storage"
+name = "ASMedia ASM1142 USB 3.1 host"
+vendor = "ASMedia"
+id = 'PCI\VEN_1B21&DEV_1242'
+class = "0C0330"
+inbox = true
+
+# ---- Input --------------------------------------------------------------
+
+[[device]]
+category = "input"
+name = "Synaptics I2C HID touchpad (SYNA2B33)"
+vendor = "Synaptics"
+id = 'ACPI\VEN_SYNA&DEV_2B33'
+
+[[device]]
+category = "input"
+name = "Synaptics touchpad HID collection (SYNA3281)"
+vendor = "Synaptics"
+id = 'HID\VEN_SYNA&DEV_3281&COL02'
+
+[[device]]
+category = "input"
+name = "ELAN I2C HID touchpad (ELAN0001 family, HID collection)"
+vendor = "ELAN"
+id = 'HID\ELAN0100&COL01'
+
+[[device]]
+category = "input"
+name = "ELAN touchpad (ACPI ELAN2233)"
+vendor = "ELAN"
+id = 'ACPI\VEN_ELAN&DEV_2233'
+
+[[device]]
+category = "input"
+name = "Logitech Unifying receiver"
+vendor = "Logitech"
+id = 'USB\VID_046D&PID_C52B&REV_1211'
+inbox = true
+
+[[device]]
+category = "input"
+name = "Logitech Bolt receiver"
+vendor = "Logitech"
+id = 'USB\VID_046D&PID_C548'
+inbox = true
+
+[[device]]
+category = "input"
+name = "Logitech Lightspeed receiver"
+vendor = "Logitech"
+id = 'USB\VID_046D&PID_C539'
+inbox = true
+
+# ---- Card readers -----------------------------------------------------------
+
+[[device]]
+category = "card-reader"
+name = "Realtek RTS5227 PCIe"
+vendor = "Realtek"
+id = 'PCI\VEN_10EC&DEV_5227'
+class = "FF0000"
+
+[[device]]
+category = "card-reader"
+name = "Realtek RTS522A PCIe"
+vendor = "Realtek"
+id = 'PCI\VEN_10EC&DEV_522A'
+class = "FF0000"
+
+[[device]]
+category = "card-reader"
+name = "Realtek RTS5249 PCIe"
+vendor = "Realtek"
+id = 'PCI\VEN_10EC&DEV_5249'
+class = "FF0000"
+
+[[device]]
+category = "card-reader"
+name = "Realtek RTS525A PCIe"
+vendor = "Realtek"
+id = 'PCI\VEN_10EC&DEV_525A'
+class = "FF0000"
+
+[[device]]
+category = "card-reader"
+name = "Realtek RTS5260 PCIe"
+vendor = "Realtek"
+id = 'PCI\VEN_10EC&DEV_5260'
+class = "FF0000"
+
+[[device]]
+category = "card-reader"
+name = "Realtek RTS5261 PCIe (SD Express)"
+vendor = "Realtek"
+id = 'PCI\VEN_10EC&DEV_5261'
+class = "FF0000"
+
+[[device]]
+category = "card-reader"
+name = "Realtek RTS5129 USB"
+vendor = "Realtek"
+id = 'USB\VID_0BDA&PID_0129'
+
+[[device]]
+category = "card-reader"
+name = "Realtek RTS5139 USB"
+vendor = "Realtek"
+id = 'USB\VID_0BDA&PID_0139'
+
+[[device]]
+category = "card-reader"
+name = "O2 Micro SD card reader"
+vendor = "O2 Micro"
+id = 'PCI\VEN_1217&DEV_8621'
+
+[[device]]
+category = "card-reader"
+name = "Genesys Logic GL9750 SD host"
+vendor = "Genesys Logic"
+id = 'PCI\VEN_17A0&DEV_9750'
+
+# ---- Cameras --------------------------------------------------------------
+
+[[device]]
+category = "camera"
+name = "Realtek integrated webcam (Dell)"
+vendor = "Realtek"
+id = 'USB\VID_0BDA&PID_58C2&MI_00'
+inbox = true
+
+[[device]]
+category = "camera"
+name = "Realtek HP Truevision HD webcam"
+vendor = "Realtek"
+id = 'USB\VID_0BDA&PID_5776&MI_00'
+inbox = true
+
+[[device]]
+category = "camera"
+name = "Realtek ASUS laptop camera"
+vendor = "Realtek"
+id = 'USB\VID_0BDA&PID_570C&MI_00'
+inbox = true
+
+[[device]]
+category = "camera"
+name = "Intel IPU6 camera (Alder Lake-P)"
+vendor = "Intel"
+id = 'PCI\VEN_8086&DEV_465D'
+
+[[device]]
+category = "camera"
+name = "Intel IPU6 camera (Tiger Lake)"
+vendor = "Intel"
+id = 'PCI\VEN_8086&DEV_9A19'
+
+# ---- Fingerprint readers --------------------------------------------------
+
+[[device]]
+category = "fingerprint"
+name = "Goodix fingerprint (27C6:538C)"
+vendor = "Goodix"
+id = 'USB\VID_27C6&PID_538C'
+
+[[device]]
+category = "fingerprint"
+name = "Goodix fingerprint (27C6:5385)"
+vendor = "Goodix"
+id = 'USB\VID_27C6&PID_5385'
+
+[[device]]
+category = "fingerprint"
+name = "Goodix fingerprint (27C6:55B4)"
+vendor = "Goodix"
+id = 'USB\VID_27C6&PID_55B4'
+
+[[device]]
+category = "fingerprint"
+name = "Synaptics Prometheus fingerprint (06CB:00BD)"
+vendor = "Synaptics"
+id = 'USB\VID_06CB&PID_00BD'
+
+[[device]]
+category = "fingerprint"
+name = "Synaptics Prometheus fingerprint (06CB:00FC)"
+vendor = "Synaptics"
+id = 'USB\VID_06CB&PID_00FC'
+
+[[device]]
+category = "fingerprint"
+name = "ELAN fingerprint (04F3:0C4B)"
+vendor = "ELAN"
+id = 'USB\VID_04F3&PID_0C4B'
