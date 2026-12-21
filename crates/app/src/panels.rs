@@ -83,10 +83,30 @@ fn ver(d: Option<&InstalledDriver>) -> String {
     .unwrap_or_else(|| "\u{2013}".into())
 }
 
+/// What an install left on its device: its version, or `after restart`
+/// when Windows binds it at the next restart (the helper records no driver
+/// until then; never shown as "no driver").
+fn installed_words(i: &detent_core::journal::BatchItem) -> String {
+    match (&i.after, &i.outcome) {
+        (
+            None,
+            ItemOutcome::Installed {
+                reboot_required: true,
+            },
+        ) => "after restart".into(),
+        (after, _) => ver(after.as_ref()),
+    }
+}
+
 impl DetentApp {
     /// History, newest first.
     pub(crate) fn hist_entries(&self) -> Vec<HistEntry> {
-        let j = self.backend.journal();
+        // Cached: this runs every frame while History shows (and its size
+        // every frame after), and the real journal is a file.
+        let Some(cache) = self.hist_cache.clone() else {
+            return Vec::new();
+        };
+        let (j, backups) = &*cache;
         let now = Timestamp::now().0;
         let mut out: Vec<HistEntry> = Vec::new();
         let mut k = 0;
@@ -100,9 +120,9 @@ impl DetentApp {
                         .filter(|i| matches!(i.outcome, ItemOutcome::Installed { .. }))
                         .map(|i| {
                             (
-                                i.device_name.as_str().to_owned(),
+                                crate::model::plain_text(i.device_name.as_str()),
                                 ver(i.before.as_ref()),
-                                ver(i.after.as_ref()),
+                                installed_words(i),
                             )
                         })
                         .collect();
@@ -141,7 +161,7 @@ impl DetentApp {
                         }
                         ids.push(j.entries[k].id);
                         items.push((
-                            q.device_name.as_str().to_owned(),
+                            crate::model::plain_text(q.device_name.as_str()),
                             ver(q.before.as_ref()),
                             ver(q.after.as_ref()),
                         ));
@@ -164,7 +184,7 @@ impl DetentApp {
                 }
             }
         }
-        for b in self.backend.backups() {
+        for b in backups {
             out.push(HistEntry {
                 key: HistKey::Backup(b.at.0),
                 at: b.at.0,
@@ -442,6 +462,7 @@ impl DetentApp {
                             .flex()
                             .items_center()
                             .cursor_pointer()
+                            .opacity(if self.helper_free() { 1.0 } else { 0.5 })
                             .child(format!("Update to {v}"))
                             .on_click(cx.listener(|this, _, _, cx| this.apply_update(cx))),
                     )
@@ -754,6 +775,18 @@ impl DetentApp {
                     }
                     body = body.child(chgs);
                 }
+                if let Some((_, note)) = self.hist_note.as_ref().filter(|(k, _)| *k == e.key) {
+                    // Why a rollback did not happen (the helper's words, e.g.
+                    // what Windows has now); the button stays as it was.
+                    body = body.child(
+                        div()
+                            .pt(px(6.0))
+                            .text_size(px(12.0))
+                            .line_height(px(16.0))
+                            .text_color(t.red)
+                            .child(note.clone()),
+                    );
+                }
                 if let Some(b) = e.button {
                     body = body.child(self.hist_button(n, &e, b, ask, cx));
                 }
@@ -780,7 +813,16 @@ impl DetentApp {
             .iter()
             .filter(|x| self.hist_open.as_ref() == Some(&x.key))
             .map(|x| {
+                // A note wraps at about 40 characters a line.
+                let note = self
+                    .hist_note
+                    .as_ref()
+                    .filter(|(k, _)| *k == x.key)
+                    .map_or(0.0, |(_, n)| {
+                        6.0 + 16.0 * n.chars().count().div_ceil(40) as f32
+                    });
                 2.0 + (x.items.len() as f32 * 39.0).min(226.0)
+                    + note
                     + if x.button.is_some() { 42.0 } else { 0.0 }
                     + 12.0
             })
@@ -819,7 +861,7 @@ impl DetentApp {
         let f = self.focusable(&format!("pill{n}"), cx);
         let key = e.key.clone();
         let date = e.date.clone();
-        let busy = self.hist_busy;
+        let busy = self.hist_busy || !self.helper_free();
         div()
             .id(("pill", n))
             .role(Role::Button)
@@ -845,7 +887,7 @@ impl DetentApp {
             .opacity(if busy { 0.5 } else { 1.0 })
             .child(word)
             .on_click(cx.listener(move |this, _, _, cx| {
-                if this.hist_busy {
+                if this.hist_busy || !this.helper_free() {
                     return;
                 }
                 this.sync();
@@ -1219,10 +1261,7 @@ impl DetentApp {
         let line2: AnyElement = if d.st == St::Failed {
             div()
                 .text_color(t.red)
-                .child(format!(
-                    "Still on {}",
-                    d.from.clone().unwrap_or_else(|| "\u{2013}".into())
-                ))
+                .child(self.m.still_words(i))
                 .into_any_element()
         } else {
             div()
@@ -1553,4 +1592,51 @@ fn switch(on: bool, flip: (f32, f32), t: &Theme) -> impl IntoElement + use<> {
                     ..shadow(gpui::hsla(0.0, 0.0, 0.0, 0.25), 0.0, 1.0, 0.0)
                 }]),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use detent_core::{
+        InstalledDriver, SignerClass, UntrustedText,
+        ids::{CandidateId, DeviceInstanceId},
+        journal::BatchItem,
+    };
+
+    use super::*;
+
+    fn item(after: Option<&str>, outcome: ItemOutcome) -> BatchItem {
+        let drv = |v: &str| InstalledDriver {
+            inf_name: "oem1.inf".into(),
+            provider: String::new(),
+            version: v.parse().ok(),
+            date: None,
+            signer: SignerClass::Whql,
+            match_rank: None,
+        };
+        BatchItem {
+            device: DeviceInstanceId::new(r"PCI\X").unwrap(),
+            device_name: UntrustedText::new("X"),
+            candidate: CandidateId::new("wu:x").unwrap(),
+            before: Some(drv("1.0.0.0")),
+            after: after.map(drv),
+            outcome,
+        }
+    }
+
+    #[test]
+    fn a_pending_restart_install_is_not_no_driver() {
+        let pending = ItemOutcome::Installed {
+            reboot_required: true,
+        };
+        assert_eq!(
+            installed_words(&item(None, pending.clone())),
+            "after restart"
+        );
+        assert_eq!(installed_words(&item(Some("2.0.0.0"), pending)), "2.0");
+        let done = ItemOutcome::Installed {
+            reboot_required: false,
+        };
+        assert_eq!(installed_words(&item(None, done)), "\u{2013}");
+    }
 }

@@ -14,7 +14,7 @@ use detent_core::{
     batch::{self, BatchPlan, Selection},
     eta::Eta,
     ids::CandidateId,
-    pipeline::{FailureAction, ItemState, ItemView},
+    pipeline::{ActionError, FailureAction, ItemState, ItemView},
     policy::{OfferedUpdate, Tier},
     runner::{BatchEvent, Control},
 };
@@ -71,6 +71,9 @@ pub(crate) struct Driver {
     pub failures: u8,
     /// Retry, or Skip after the second failure.
     pub failure_action: Option<FailureAction>,
+    /// Why the last attempt failed: the runner's message as one short plain
+    /// line (it can quote a driver's provider, third-party text).
+    pub fail_note: Option<String>,
     /// Windows asked for a restart after installing it.
     pub reboot_required: bool,
     /// When to play the "just queued" pop (model clock).
@@ -86,7 +89,7 @@ impl Driver {
             .or_else(|| c.date.map(|d| d.to_string()))
             .unwrap_or_else(|| "\u{2013}".to_owned());
         Self {
-            name: offer.device_name.as_str().to_owned(),
+            name: plain_text(offer.device_name.as_str()),
             // Policy gives an extension the installed extension it
             // replaces (same provider), never the function driver; a new
             // extension has nothing to come from.
@@ -108,6 +111,7 @@ impl Driver {
             install_secs: detent_core::eta::install_prior_secs(offer.category) * install_scale,
             failures: 0,
             failure_action: None,
+            fail_note: None,
             reboot_required: false,
             pop_at: None,
             offer,
@@ -121,6 +125,78 @@ impl Driver {
     pub(crate) fn category(&self) -> Category {
         self.offer.category
     }
+}
+
+/// Third-party text (device names) as the app shows it: one plain line.
+/// [`detent_core::UntrustedText`] already drops control and bidi-override
+/// characters; this also drops the invisible format characters it keeps
+/// (word joiners, Arabic letter mark, tag and filler characters, variation
+/// selectors) and turns line and paragraph separators and every other kind
+/// of whitespace into single spaces, so a name can neither hide text, break
+/// onto a second line nor look like something it isn't.
+pub(crate) fn plain_text(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut space = false;
+    for c in s.chars() {
+        if invisible(c) {
+            continue;
+        }
+        if c.is_whitespace() || c.is_control() {
+            space = !out.is_empty();
+            continue;
+        }
+        if space {
+            out.push(' ');
+            space = false;
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// The start of the helper's message when Windows installed the package
+/// but kept the old driver on the device (it ranks the old one higher).
+const KEPT: &str = "Windows added the driver but kept";
+
+/// A failure message (or any third-party sentence) as a short note: one
+/// plain line of at most [`NOTE_CHARS`] characters.
+pub(crate) fn short_note(s: &str) -> String {
+    let t = plain_text(s);
+    if t.chars().count() <= NOTE_CHARS {
+        return t;
+    }
+    let mut out: String = t.chars().take(NOTE_CHARS - 1).collect();
+    out.truncate(out.trim_end().len());
+    out.push('\u{2026}');
+    out
+}
+
+/// Longest note shown or spoken.
+const NOTE_CHARS: usize = 200;
+
+/// Format and filler characters that draw nothing.
+fn invisible(c: char) -> bool {
+    matches!(
+        c,
+        '\u{ad}'
+            | '\u{34f}'
+            | '\u{61c}'
+            | '\u{115f}'
+            | '\u{1160}'
+            | '\u{17b4}'
+            | '\u{17b5}'
+            | '\u{180b}'..='\u{180f}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}'
+            | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}'
+            | '\u{feff}'
+            | '\u{ffa0}'
+            | '\u{fff0}'..='\u{fffb}'
+            | '\u{1d173}'..='\u{1d17a}'
+            | '\u{e0000}'..='\u{e0fff}'
+    )
 }
 
 /// Whether `d` holds the ring slot `o` belongs to: the same device, and
@@ -573,10 +649,13 @@ impl Model {
     pub(crate) fn state_words(&self, i: usize) -> String {
         let d = &self.drivers[i];
         if d.st == St::Failed {
-            return format!(
-                "failed, still on {}",
-                d.from.as_deref().unwrap_or("no driver")
-            );
+            let still = self.still_words(i).replacen("Still on", "still on", 1);
+            let mut t = format!("failed, {still}");
+            if let Some(n) = &d.fail_note {
+                t += ". ";
+                t += n;
+            }
+            return t;
         }
         if self.is_skip(i) {
             return "skipped".into();
@@ -598,6 +677,19 @@ impl Model {
             );
         }
         String::new()
+    }
+
+    /// What a failed driver's device has now (labels, list rows, the slot):
+    /// `Windows kept {old}` when Windows installed the package but kept the
+    /// old driver, otherwise `Still on {old}`.
+    pub(crate) fn still_words(&self, i: usize) -> String {
+        let d = &self.drivers[i];
+        let old = d.from.as_deref().unwrap_or("\u{2013}");
+        if d.fail_note.as_deref().is_some_and(|n| n.starts_with(KEPT)) {
+            format!("Windows kept {old}")
+        } else {
+            format!("Still on {old}")
+        }
     }
 
     /// Accessible name of a ring key (SPEC §12).
@@ -883,6 +975,17 @@ impl Model {
         }
     }
 
+    /// Closes an idle open batch (History needs the helper). Later events
+    /// from it no longer touch the ring; installing again starts a new batch.
+    pub(crate) fn close_batch(&mut self) -> Vec<Effect> {
+        if !self.batch_open || !self.queue.is_empty() || self.active.is_some() {
+            return Vec::new();
+        }
+        self.batch_open = false;
+        self.sent.clear();
+        vec![Effect::Control(Control::Close)]
+    }
+
     /// Takes a waiting driver out of the queue.
     pub(crate) fn dequeue(&mut self, i: usize) -> Vec<Effect> {
         if !self.is_waiting(i) {
@@ -1068,7 +1171,12 @@ impl Model {
             return fx;
         }
         if self.batch_open {
+            // Closed for the model at once: anything installed from here on
+            // starts a new batch instead of joining one that is ending (its
+            // late events no longer touch the ring).
             fx.push(Effect::Control(Control::Close));
+            self.batch_open = false;
+            self.sent.clear();
         }
         if self.needs_restart {
             self.mode = Mode::Restart;
@@ -1078,6 +1186,46 @@ impl Model {
             fx.push(Effect::Announce("Done".into()));
         }
         fx
+    }
+
+    /// Takes over a batch the helper was already running when the app
+    /// started (re-attached after a restart of the app). Its items that this
+    /// scan offers join the ring as sent; the rest (already installed, so
+    /// no longer offered) are not shown. Returns `None` when none of them
+    /// is on the ring: the caller lets that batch go.
+    pub(crate) fn adopt(&mut self, items: &[ItemView], now: f64) -> Option<Vec<Effect>> {
+        if self.batch_open
+            || !matches!(
+                self.mode,
+                Mode::Results | Mode::Done | Mode::UpToDate | Mode::Idle
+            )
+        {
+            return None;
+        }
+        let mine: Vec<usize> = items
+            .iter()
+            .filter_map(|it| self.by_id.get(&it.id).copied())
+            .collect();
+        if mine.is_empty() {
+            return None;
+        }
+        self.zoom = None;
+        self.batch_open = true;
+        for &i in &mine {
+            self.skipped.candidates.remove(self.drivers[i].id());
+            if !self.sent.contains(&i) {
+                self.sent.push(i);
+            }
+        }
+        let mut fx = Vec::new();
+        for it in items {
+            fx.extend(self.apply_item(it, now));
+        }
+        self.begin_work(false);
+        if self.queue.is_empty() && self.active.is_none() {
+            fx.extend(self.finish_work());
+        }
+        Some(fx)
     }
 
     /// Applies one batch event.
@@ -1122,16 +1270,37 @@ impl Model {
                 for it in &report.items {
                     self.apply_item(it, now);
                 }
+                // Nothing still queued can progress once the batch is over
+                // (the helper went away, or the batch ended under us).
+                for i in std::mem::take(&mut self.queue) {
+                    if self.drivers[i].st == St::Pend {
+                        self.drivers[i].dl = 0.0;
+                        self.drivers[i].installing_since = None;
+                    }
+                }
+                self.active = None;
                 self.batch_open = false;
                 self.sent.clear();
-                Vec::new()
+                if self.mode == Mode::Working {
+                    self.finish_work()
+                } else {
+                    Vec::new()
+                }
             }
-            BatchEvent::Rejected { action, error } => {
-                // The runner refused (e.g. a dequeue raced its install start):
-                // its next item event or report puts things right.
-                if let Control::Dequeue(id) = action
-                    && let Some(&i) = self.by_id.get(id)
-                    && matches!(error, detent_core::pipeline::ActionError::AlreadyInstalling)
+            BatchEvent::Rejected { action, error } => self.rejected(action, error),
+            BatchEvent::RestorePoint(_) => Vec::new(),
+        }
+    }
+
+    /// The runner refused an action. A dequeue that raced its install start
+    /// puts the driver back; an add or retry the helper refused (declined
+    /// in its window, policy, busy) takes the driver out of the queue again,
+    /// so the batch can still end.
+    fn rejected(&mut self, action: &Control, error: &ActionError) -> Vec<Effect> {
+        let (id, retry) = match action {
+            Control::Dequeue(id) => {
+                if let Some(&i) = self.by_id.get(id)
+                    && matches!(error, ActionError::AlreadyInstalling)
                 {
                     self.skipped.candidates.remove(id);
                     if !self.sent.contains(&i) {
@@ -1139,9 +1308,36 @@ impl Model {
                     }
                     self.queue_insert(i);
                 }
-                Vec::new()
+                return Vec::new();
             }
-            BatchEvent::RestorePoint(_) => Vec::new(),
+            // Already in the batch: its item events carry on.
+            Control::Enqueue(_) if matches!(error, ActionError::AlreadyQueued) => {
+                return Vec::new();
+            }
+            Control::Enqueue(o) => (&o.candidate.id, false),
+            Control::Retry(id) => (id, true),
+            Control::Cancel | Control::Close => return Vec::new(),
+        };
+        let Some(&i) = self.by_id.get(id) else {
+            return Vec::new();
+        };
+        if self.active == Some(i) || !self.queue.contains(&i) {
+            return Vec::new();
+        }
+        self.queue.retain(|&q| q != i);
+        let d = &mut self.drivers[i];
+        d.dl = 0.0;
+        d.pop_at = None;
+        if retry && d.failures > 0 {
+            // Still failed: Retry (or Skip) stays on the knob.
+            d.st = St::Failed;
+        } else {
+            self.sent.retain(|&q| q != i);
+        }
+        if self.mode == Mode::Working && self.queue.is_empty() && self.active.is_none() {
+            self.finish_work()
+        } else {
+            Vec::new()
         }
     }
 
@@ -1193,9 +1389,10 @@ impl Model {
                     self.active = None;
                 }
             }
-            ItemState::Failed { .. } => {
+            ItemState::Failed { message, .. } => {
                 let was = d.st;
                 d.st = St::Failed;
+                d.fail_note = Some(short_note(message)).filter(|n| !n.is_empty());
                 d.dl = 0.0;
                 d.fill = 0.0;
                 d.installing_since = None;
@@ -1253,6 +1450,10 @@ impl Model {
         self.zoom = None;
         self.queue.clear();
         self.active = None;
+        // The view closes any open batch: its late events must not mark a
+        // rolled-back driver installed again.
+        self.batch_open = false;
+        self.sent.clear();
         items
     }
 
@@ -1611,6 +1812,287 @@ mod tests {
         assert_eq!(m.mode, Mode::Results);
         assert!(m.session.is_empty());
         assert_eq!(m.pend_in(&(0..5).collect::<Vec<_>>()), 5);
+    }
+
+    fn report(items: Vec<ItemView>) -> BatchReport {
+        BatchReport {
+            summary: Default::default(),
+            items,
+            installed: vec![],
+            restore_point: None,
+        }
+    }
+
+    fn done(m: &Model, i: usize) -> BatchEvent {
+        BatchEvent::Item(view(
+            m,
+            i,
+            ItemState::Done {
+                reboot_required: false,
+            },
+        ))
+    }
+
+    #[test]
+    fn a_refused_add_leaves_the_queue_and_work_can_end() {
+        let mut m = model();
+        // One driver starts the batch; the knob adds the other four.
+        let fx = m.act_on(0, 0.0);
+        assert!(matches!(fx.first(), Some(Effect::Start(_))));
+        let (_, fx) = m.knob_click(0.1);
+        let adds: Vec<Control> = fx
+            .into_iter()
+            .filter_map(|f| match f {
+                Effect::Control(c @ Control::Enqueue(_)) => Some(c),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(adds.len(), 4);
+        // The person declines them in the helper's window.
+        for a in adds {
+            m.on_batch(
+                &BatchEvent::Rejected {
+                    action: a,
+                    error: ActionError::Refused("declined".into()),
+                },
+                0.2,
+            );
+        }
+        assert_eq!(m.queue, vec![0]);
+        m.on_batch(&done(&m, 0), 1.0);
+        m.on_batch(&BatchEvent::Idle(report(vec![])), 1.0);
+        assert_eq!(m.mode, Mode::Results);
+        assert_eq!(m.pend_in(&(0..5).collect::<Vec<_>>()), 4);
+        // Already queued is not a refusal.
+        let o = Box::new(m.drivers[0].offer.clone());
+        assert!(
+            m.rejected(&Control::Enqueue(o), &ActionError::AlreadyQueued)
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_refused_retry_stays_failed() {
+        let mut m = model();
+        m.knob_click(0.0);
+        for i in [0, 1, 3, 4] {
+            m.on_batch(&done(&m, i), 1.0);
+        }
+        let mut fail = view(
+            &m,
+            2,
+            ItemState::Failed {
+                stage: detent_core::pipeline::Stage::Install,
+                retryable: true,
+                message: "x".into(),
+            },
+        );
+        fail.failures = 1;
+        fail.failure_action = Some(FailureAction::Retry);
+        m.on_batch(&BatchEvent::Item(fail), 1.0);
+        m.finish_work();
+        let (_, fx) = m.knob_click(2.0);
+        let Some(Effect::Control(retry)) = fx.into_iter().next() else {
+            panic!("expected a retry");
+        };
+        assert_eq!(m.mode, Mode::Working);
+        m.on_batch(
+            &BatchEvent::Rejected {
+                action: retry,
+                error: ActionError::NotRetryable,
+            },
+            2.1,
+        );
+        assert_eq!(m.mode, Mode::Error);
+        assert_eq!(m.drivers[2].st, St::Failed);
+        assert_eq!(m.knob("", 0).face, Face::Retry);
+    }
+
+    #[test]
+    fn a_batch_that_ends_under_us_ends_work() {
+        let mut m = model();
+        m.knob_click(0.0);
+        m.on_batch(&done(&m, 0), 1.0);
+        // The helper went away: Finished without the rest.
+        m.on_batch(&BatchEvent::Finished(report(vec![])), 2.0);
+        assert_eq!(m.mode, Mode::Results);
+        assert!(m.queue.is_empty() && m.active.is_none() && !m.batch_open);
+        assert_eq!(m.pend_in(&(0..5).collect::<Vec<_>>()), 4);
+    }
+
+    #[test]
+    fn installing_after_done_starts_a_new_batch() {
+        let mut m = model();
+        m.set_skip(&[3], true);
+        m.knob_click(0.0);
+        for i in [0, 1, 2, 4] {
+            m.on_batch(&done(&m, i), 1.0);
+        }
+        let fx = m.on_batch(&BatchEvent::Idle(report(vec![])), 1.0);
+        assert_eq!(m.mode, Mode::Done);
+        assert!(fx.contains(&Effect::Control(Control::Close)));
+        // Before the closing batch's Finished arrives, the skipped driver is
+        // included and installed: a new batch, not an add to the old one.
+        m.set_skip(&[3], false);
+        let fx = m.act_on(3, 2.0);
+        assert!(matches!(fx.first(), Some(Effect::Start(_))), "{fx:?}");
+        // (The view stops following the old batch when it starts the new
+        // one, so the old one's Finished never reaches the model.)
+        assert!(m.batch_open);
+        assert_eq!(m.mode, Mode::Working);
+    }
+
+    #[test]
+    fn late_events_do_not_undo_an_undo() {
+        let mut m = model();
+        m.knob_click(0.0);
+        for i in 0..5 {
+            m.on_batch(&done(&m, i), 1.0);
+        }
+        m.on_batch(&BatchEvent::Idle(report(vec![])), 1.0);
+        let order = m.undo_start();
+        for &i in &order {
+            m.undo_one(i, true);
+        }
+        // The closing batch's report arrives late.
+        let items = (0..5)
+            .map(|i| {
+                view(
+                    &m,
+                    i,
+                    ItemState::Done {
+                        reboot_required: false,
+                    },
+                )
+            })
+            .collect();
+        m.on_batch(&BatchEvent::Finished(report(items)), 2.0);
+        m.undo_end(false);
+        assert!(m.session.is_empty());
+        assert!(m.drivers.iter().all(|d| d.st == St::Pend));
+        assert_eq!(m.mode, Mode::Results);
+    }
+
+    #[test]
+    fn closing_an_idle_batch_for_history() {
+        let mut m = model();
+        m.act_on(0, 0.0);
+        assert!(m.close_batch().is_empty(), "not while it works");
+        m.on_batch(&done(&m, 0), 1.0);
+        m.on_batch(&BatchEvent::Idle(report(vec![])), 1.0);
+        assert_eq!(m.mode, Mode::Results);
+        assert_eq!(m.close_batch(), vec![Effect::Control(Control::Close)]);
+        assert!(!m.batch_open);
+        assert!(matches!(m.act_on(1, 2.0).first(), Some(Effect::Start(_))));
+    }
+
+    #[test]
+    fn adopting_a_running_batch() {
+        let mut m = model();
+        let unknown = ItemView {
+            id: CandidateId::new("wu:gone").unwrap(),
+            ..view(&m, 0, ItemState::Queued)
+        };
+        // Nothing of it on the ring: let it go.
+        assert!(m.adopt(std::slice::from_ref(&unknown), 0.0).is_none());
+        assert_eq!(m.mode, Mode::Results);
+        m.set_skip(&[2], true);
+        let items = vec![
+            unknown,
+            view(&m, 1, ItemState::Installing),
+            view(&m, 2, ItemState::Queued),
+        ];
+        let fx = m.adopt(&items, 0.0).unwrap();
+        assert!(fx.contains(&Effect::Announce(format!(
+            "Installing {}",
+            m.drivers[1].name
+        ))));
+        assert_eq!(m.mode, Mode::Working);
+        assert!(m.batch_open);
+        assert_eq!(m.active, Some(1));
+        assert!(m.is_waiting(2) && !m.is_skip(2));
+        // Its events now drive the ring.
+        m.on_batch(&done(&m, 1), 1.0);
+        m.on_batch(&done(&m, 2), 1.0);
+        m.on_batch(&BatchEvent::Idle(report(vec![])), 1.0);
+        assert_eq!(m.mode, Mode::Results);
+        assert_eq!(m.session, vec![1, 2]);
+        // Not twice, and not while a batch is open.
+        assert!(m.adopt(&items, 2.0).is_none());
+    }
+
+    fn fail_with(m: &Model, i: usize, message: &str) -> BatchEvent {
+        let mut v = view(
+            m,
+            i,
+            ItemState::Failed {
+                stage: detent_core::pipeline::Stage::Install,
+                retryable: false,
+                message: message.into(),
+            },
+        );
+        v.failures = 1;
+        v.failure_action = Some(FailureAction::Skip);
+        BatchEvent::Item(v)
+    }
+
+    #[test]
+    fn windows_keeping_the_old_driver_is_said_plainly() {
+        let mut m = model();
+        m.knob_click(0.0);
+        let old = m.drivers[1].from.clone().unwrap();
+        m.on_batch(
+            &fail_with(
+                &m,
+                1,
+                "Windows added the driver but kept Con\u{2028}toso\u{2060} 1.0.0.0 on this \
+                 device (Windows ranks it higher). Nothing on this device changed.",
+            ),
+            1.0,
+        );
+        assert_eq!(m.still_words(1), format!("Windows kept {old}"));
+        let note = m.drivers[1].fail_note.clone().unwrap();
+        assert!(
+            note.starts_with("Windows added the driver but kept Con toso 1.0.0.0"),
+            "{note}"
+        );
+        let words = m.state_words(1);
+        assert!(
+            words.starts_with(&format!("failed, Windows kept {old}. Windows added")),
+            "{words}"
+        );
+        // Any other failure: "Still on {old}", the reason spoken after it.
+        m.on_batch(&fail_with(&m, 2, "The download was corrupt."), 1.0);
+        let old2 = m.drivers[2]
+            .from
+            .clone()
+            .unwrap_or_else(|| "\u{2013}".into());
+        assert_eq!(m.still_words(2), format!("Still on {old2}"));
+        assert_eq!(
+            m.state_words(2),
+            format!("failed, still on {old2}. The download was corrupt.")
+        );
+    }
+
+    #[test]
+    fn notes_are_short() {
+        let long = "x".repeat(500);
+        let n = short_note(&long);
+        assert_eq!(n.chars().count(), NOTE_CHARS);
+        assert!(n.ends_with('\u{2026}'));
+        assert_eq!(short_note(" a\nb "), "a b");
+    }
+
+    #[test]
+    fn third_party_names_are_one_plain_line() {
+        assert_eq!(plain_text("Intel\u{2028}Wi-Fi"), "Intel Wi-Fi");
+        assert_eq!(
+            plain_text("  NV\u{2060}IDIA \u{61c}GPU\u{e0041}  "),
+            "NVIDIA GPU"
+        );
+        assert_eq!(plain_text("a\u{3000}\u{a0}\tb"), "a b");
+        assert_eq!(plain_text("Caf\u{e9} \u{1f600}"), "Caf\u{e9} \u{1f600}");
+        assert_eq!(plain_text("\u{2029}"), "");
     }
 
     #[test]

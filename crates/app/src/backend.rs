@@ -195,6 +195,29 @@ impl Connector for NoHelper {
     }
 }
 
+/// How long a helper request waits out `Busy` (a batch the app just closed
+/// is still finishing) before giving up.
+const BUSY_PATIENCE: Duration = Duration::from_secs(15);
+
+/// Runs `f` until the helper is not busy (or [`BUSY_PATIENCE`] runs out).
+fn patient<T>(mut f: impl FnMut() -> Result<T, ClientError>) -> Result<T, ClientError> {
+    let deadline = std::time::Instant::now() + BUSY_PATIENCE;
+    loop {
+        match f() {
+            Err(ClientError::Helper(e))
+                if e.code == detent_ipc::ErrorCode::Busy
+                    && std::time::Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(250));
+            }
+            r => return r,
+        }
+    }
+}
+
+/// One device's rollback result.
+pub(crate) type DeviceResult = (DeviceInstanceId, Result<RollbackOutcome, Failure>);
+
 fn helper_failure(e: &ClientError) -> Failure {
     let kind = match e {
         ClientError::ElevationDeclined => FailureKind::Cancelled,
@@ -451,7 +474,7 @@ impl Backend {
                 let helper = r.helper.clone();
                 let device = target.device;
                 let run = on_thread("detent-rollback", move || {
-                    helper.rollback(device).map_err(|e| helper_failure(&e))
+                    patient(|| helper.rollback(device.clone())).map_err(|e| helper_failure(&e))
                 });
                 return async move {
                     run.await.unwrap_or_else(|| {
@@ -500,6 +523,75 @@ impl Backend {
             });
             Ok(outcome)
         }
+        .boxed()
+    }
+
+    /// Undoes `targets`, which all belong to journal entry `entry`. The real
+    /// helper undoes the whole entry after **one** confirmation in its own
+    /// window (`RollbackEntry`), not one window per device; the fake rolls
+    /// each target back in turn. One result per device.
+    pub(crate) fn roll_back_entry(
+        &self,
+        entry: EntryId,
+        targets: Vec<UndoTarget>,
+    ) -> BoxFuture<'static, Vec<DeviceResult>> {
+        if let Imp::Real(r) = &self.imp {
+            let helper = r.helper.clone();
+            let devices: Vec<DeviceInstanceId> = targets.into_iter().map(|t| t.device).collect();
+            return on_thread("detent-undo", move || {
+                match patient(|| helper.rollback_entry(entry)) {
+                    Ok(results) => results
+                        .into_iter()
+                        .map(|r| {
+                            let res = match r.result {
+                                RollbackResult::RolledBack(o) => Ok(o),
+                                RollbackResult::Failed { message } => {
+                                    Err(Failure::new(FailureKind::Other, message, true))
+                                }
+                            };
+                            (r.device_instance_id, res)
+                        })
+                        .collect(),
+                    Err(e) => {
+                        let f = helper_failure(&e);
+                        devices.into_iter().map(|d| (d, Err(f.clone()))).collect()
+                    }
+                }
+            })
+            .map(Option::unwrap_or_default)
+            .boxed();
+        }
+        let steps: Vec<_> = targets
+            .into_iter()
+            .map(|t| (t.device.clone(), self.roll_back(t)))
+            .collect();
+        async move {
+            let mut out = Vec::new();
+            for (device, f) in steps {
+                out.push((device, f.await));
+            }
+            out
+        }
+        .boxed()
+    }
+
+    /// Re-attaches to a batch the helper is already running (the app was
+    /// closed or crashed during installs). Never starts the helper, so no
+    /// UAC prompt. `None` for fakes, with no helper, or when it is idle.
+    pub(crate) fn attach(
+        &self,
+    ) -> BoxFuture<'static, Option<(BoxFuture<'static, ()>, BatchHandle)>> {
+        let Imp::Real(r) = &self.imp else {
+            return futures::future::ready(None).boxed();
+        };
+        let helper = r.helper.clone();
+        on_thread("detent-attach", move || {
+            helper.attach().unwrap_or_else(|e| {
+                eprintln!("detent-app: attach: {e}");
+                None
+            })
+        })
+        .map(Option::flatten)
         .boxed()
     }
 
@@ -565,7 +657,8 @@ impl Backend {
                         .ok_or_else(|| {
                             Failure::new(FailureKind::Other, "that backup is gone", false)
                         })?;
-                    let results = helper.restore_backup(id).map_err(|e| helper_failure(&e))?;
+                    let results = patient(|| helper.restore_backup(id.clone()))
+                        .map_err(|e| helper_failure(&e))?;
                     Ok(results
                         .into_iter()
                         .filter(|r| matches!(r.result, RollbackResult::RolledBack(_)))
@@ -741,7 +834,12 @@ fn real_backups() -> Vec<detent_ipc::files::BackupInfo> {
 fn restart_windows() -> Result<(), Failure> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let status = std::process::Command::new("shutdown.exe")
+    // By full path: a bare name is also looked up next to this app first.
+    let windir = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+    let exe = std::path::Path::new(&windir)
+        .join("System32")
+        .join("shutdown.exe");
+    let status = std::process::Command::new(exe)
         .args(["/r", "/t", "0"])
         .creation_flags(CREATE_NO_WINDOW)
         .status()

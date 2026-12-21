@@ -464,13 +464,13 @@ Driver names, versions, sources, dates and sizes are data.
 
 - **Title bar:** `Settings`, `History`, `List` (tooltips).
 - **Knob:** `Retry`, `Skip`, `Restart`, `min`, `h`, `~`, `<`, `–`, `+n`, digits.
-- **Slot:** `Scan`, `Install all`, `Install`, `Install n`, `Install {Group}`, `Add all`, `Add n`, `Undo`, `Windows Update`, `Still on {version}`, `+N`.
+- **Slot:** `Scan`, `Install all`, `Install`, `Install n`, `Install {Group}`, `Add all`, `Add n`, `Undo`, `Windows Update`, `Still on {version}`, `+N`, `Windows kept {version}` (§14).
 - **Labels:** `All`, `+N`, `Skip`, `Include`, `Still on {version}`.
 - **Groups / categories:** `Display`, `Network`, `Audio`, `System`, `Storage`, `USB`, `Bluetooth`, `Input`, `Printers`, `Sensors`.
 - **List:** `Install all`, `Install n`, `Add all`, `Add n`, `N MB`, `N.N GB`, `<1 MB`.
 - **Undo bead (touch):** `Undo`.
 - **Settings:** `Restore point`, `Driver packs`, `Ignored`, `Back up drivers`, `Restore backup`, `Auto-update app`, `Detent {version}`, `Update to {version}`.
-- **History:** `Today`, `{d Mon}`, `Full backup`, `{n} drivers`, `Back to {date}`, `Roll back`, `Roll back n driver(s)?`, `Restore`, `Restore every driver?`, `Undo`.
+- **History:** `Today`, `{d Mon}`, `Full backup`, `{n} drivers`, `Back to {date}`, `Roll back`, `Roll back n driver(s)?`, `Restore`, `Restore every driver?`, `Undo`, `after restart` (§14).
 
 Accessible-only strings (not visible):
 - `Install all, n drivers[, k skipped]`, `Nothing to install, k skipped`, `Nothing left here`
@@ -518,3 +518,12 @@ Choices made while wiring the app to the real PC (2026-12-21). They extend the s
   - After a restart the done seal waits 420 ms before closing.
   - A label's version and source wrap onto two lines when they don't fit beside the dial (CSS `white-space: normal` on `.dv`); the wrapped source keeps its 8 px indent.
 - **Unknown sizes.** A size the source does not give (0) is not shown at all (no `<1 MB`, no `0 B`).
+- **Review round 2 (2026-12-21).**
+  - *Undo and History roll back one journal entry per request.* The real helper confirms once for every device of an entry (`RollbackEntry`), not once per device. The arcs still empty one by one, after the entry's answer. A request the helper answers `Busy` (a batch the app just closed is still ending) is retried for up to 15 s.
+  - *Re-attach.* If the helper is still running a batch when the app starts (the app was closed or crashed during installs), the app follows it once the first scan ends: its drivers that the scan offers go back to queued / installing / done on the ring and the app is in working. A batch with none of its drivers on the ring is left to finish alone.
+  - *A refused add or retry* (declined in the helper's window, refused by policy) takes the driver out of the queue again; a refused retry leaves it failed. Work ends when nothing is left.
+  - *History while installing.* `Roll back`, `Restore` and `Undo` in History are dimmed (50 %) and do nothing while the app installs or undoes; the helper cannot take them then. An idle batch still open (a failure waiting for Retry) is closed first. `Update to {version}` is dimmed the same way.
+  - *A refused rollback* (declined, or the helper's policy: what Windows has now) leaves its History entry open with the helper's reason under the changes (12/16 px `red`, one short plain line, at most 200 characters, wrapping), and the button back at its first step. It is announced instead of `Rolled back to {date}`. A refused Undo from the bead announces the reason after `Undone`.
+  - *Windows kept the old driver.* When the helper reports that Windows installed the package but kept the old driver (it ranks the old one higher), the failed driver reads `Windows kept {old}` wherever it would read `Still on {old}` (slot, label, list row). Screen readers hear the helper's reason after the state (`failed, still on {old}. {reason}`).
+  - *Pending restart in History.* An install whose driver Windows binds at the next restart (the journal records no driver yet) reads `{old} → after restart`, never as no driver.
+  - *Third-party text* (device names, failure reasons) is shown as one plain line: besides the control and bidi characters the core already drops, invisible format characters are dropped and line separators and other whitespace become single spaces.

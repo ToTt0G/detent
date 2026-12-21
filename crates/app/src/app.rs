@@ -236,6 +236,15 @@ pub(crate) struct DetentApp {
     before: HashMap<CandidateId, Option<InstalledDriver>>,
     /// Batch entries written by this app run (History undoes them in one click).
     pub session_entries: Vec<EntryId>,
+    /// A batch the helper was already running at launch, waiting for the
+    /// first scan to end so its items can be found on the ring.
+    attach: Option<detent_core::source::BatchHandle>,
+    /// The followed batch is a re-attached one: its `Started` is adopted.
+    adopting: bool,
+    /// History's journal and backups, read when History opens and after
+    /// anything that changes them (never per frame: the real journal is a
+    /// file).
+    pub hist_cache: Option<Rc<(detent_core::journal::Journal, Vec<crate::backend::Backup>)>>,
     scan_task: Option<Task<()>>,
     scan_names: Vec<String>,
     scan_name_k: usize,
@@ -256,6 +265,8 @@ pub(crate) struct DetentApp {
     scan_late: bool,
     /// Late offers arrived while they could not be shown (installing).
     scan_late_dirty: bool,
+    /// Offers arrived since the last evaluation.
+    scan_eval_dirty: bool,
     scan_done: bool,
     pub found: usize,
     last_mode: Mode,
@@ -273,6 +284,8 @@ pub(crate) struct DetentApp {
     pub hist_open: Option<HistKey>,
     pub hist_ask: Option<HistKey>,
     pub hist_busy: bool,
+    /// Why the last History rollback of an entry did not happen.
+    pub hist_note: Option<(HistKey, String)>,
     pub backup_flash: Option<f64>,
     pub backup_busy: bool,
     /// The settings switch last flipped, and when (its knob slides 160 ms).
@@ -420,6 +433,9 @@ impl DetentApp {
             entry_of: HashMap::new(),
             before: HashMap::new(),
             session_entries: Vec::new(),
+            attach: None,
+            adopting: false,
+            hist_cache: None,
             scan_task: None,
             scan_names: Vec::new(),
             scan_name_k: 0,
@@ -433,6 +449,7 @@ impl DetentApp {
             scan_inventory_failed: false,
             scan_late: false,
             scan_late_dirty: false,
+            scan_eval_dirty: false,
             scan_done: false,
             found: 0,
             last_mode: Mode::Idle,
@@ -448,6 +465,7 @@ impl DetentApp {
             hist_open: None,
             hist_ask: None,
             hist_busy: false,
+            hist_note: None,
             backup_flash: None,
             backup_busy: false,
             sw_flip: None,
@@ -467,6 +485,20 @@ impl DetentApp {
         if real && opts.state.is_none() {
             // Out of the first scan's way.
             app.at(20.0, Timer::UpdateCheck);
+            // The helper may still be running a batch this app started
+            // before it was closed: follow it once the scan has found its
+            // drivers.
+            let f = app.backend.attach();
+            cx.spawn(async move |this, cx| {
+                if let Some((fut, handle)) = f.await {
+                    cx.background_executor().spawn(fut).detach();
+                    let _ = this.update(cx, |app, cx| {
+                        app.attach = Some(handle);
+                        cx.notify();
+                    });
+                }
+            })
+            .detach();
         }
         // Like the prototype, nothing has focus at launch: the first Tab
         // lands on Settings (the title bar comes first), and keys still
@@ -622,6 +654,7 @@ impl DetentApp {
         self.dims = Dims::new(f32::from(size.width), f32::from(size.height));
         self.fire_due(cx);
         self.on_mode_change();
+        self.try_adopt(cx);
         #[allow(clippy::cast_possible_truncation, reason = "a frame's dt")]
         let dt = (self.now - self.last_frame).clamp(0.0, 0.05) as f32;
         self.last_frame = self.now;
@@ -1113,14 +1146,7 @@ impl DetentApp {
                         } else {
                             String::new()
                         };
-                        format!(
-                            "{}{more}\n{}",
-                            m.drivers[i].name,
-                            m.drivers[i]
-                                .from
-                                .clone()
-                                .unwrap_or_else(|| "\u{2013}".into())
-                        )
+                        format!("{}{more}\n{}", m.drivers[i].name, m.still_words(i))
                     })
                     .unwrap_or_default()
             }
@@ -1198,30 +1224,69 @@ impl DetentApp {
         }
         let (fut, handle) = self.backend.run(plan, &self.settings);
         cx.background_executor().spawn(fut).detach();
-        self.control = Some(handle.control);
         self.batch_entry = self.backend.begin_batch();
         if let Some(e) = self.batch_entry {
             self.session_entries.push(e);
         }
+        self.adopting = false;
+        self.follow(handle, cx);
+    }
+
+    /// Follows a batch's events (replacing any batch followed before).
+    fn follow(&mut self, handle: detent_core::source::BatchHandle, cx: &mut Context<'_, Self>) {
+        self.control = Some(handle.control);
         let mut events = handle.events;
         self.batch_task = Some(cx.spawn(async move |this, cx| {
             while let Some(ev) = events.next().await {
-                if this.update(cx, |app, cx| app.on_batch(&ev, cx)).is_err() {
+                if !matches!(this.update(cx, |app, cx| app.on_batch(&ev, cx)), Ok(true)) {
                     break;
                 }
             }
         }));
     }
 
-    fn on_batch(&mut self, ev: &BatchEvent, cx: &mut Context<'_, Self>) {
+    /// Follows the batch the helper was running at launch once a scan has
+    /// put drivers on the ring and nothing else is running.
+    fn try_adopt(&mut self, cx: &mut Context<'_, Self>) {
+        if self.attach.is_none()
+            || self.control.is_some()
+            || self.m.batch_open
+            || !matches!(self.m.mode, Mode::Results | Mode::Done | Mode::UpToDate)
+        {
+            return;
+        }
+        if let Some(handle) = self.attach.take() {
+            self.batch_entry = None;
+            self.adopting = true;
+            self.follow(handle, cx);
+        }
+    }
+
+    /// One batch event; `false` stops following the batch.
+    fn on_batch(&mut self, ev: &BatchEvent, cx: &mut Context<'_, Self>) -> bool {
         self.sync();
+        if std::mem::take(&mut self.adopting)
+            && let BatchEvent::Started { items } = ev
+        {
+            let Some(fx) = self.m.adopt(items, self.now) else {
+                // None of its drivers is on the ring: let it finish alone.
+                if let Some(tx) = self.control.take() {
+                    let _ = tx.unbounded_send(Control::Close);
+                }
+                return false;
+            };
+            self.run(fx, cx);
+            return true;
+        }
         self.journal_event(ev);
         if matches!(ev, BatchEvent::Finished(_)) {
             self.control = None;
             self.batch_entry = None;
+            self.refresh_history();
         }
         let fx = self.m.on_batch(ev, self.now);
         self.run(fx, cx);
+        true
     }
 
     /// Writes the journal as the batch runs (the helper does this in the
@@ -1313,6 +1378,7 @@ impl DetentApp {
         self.scan_inventory_failed = false;
         self.scan_late = false;
         self.scan_late_dirty = false;
+        self.scan_eval_dirty = false;
         self.scan_devices.clear();
         self.scan_names.clear();
         self.scan_done = false;
@@ -1349,8 +1415,15 @@ impl DetentApp {
             })
             .detach();
         self.scan_task = Some(cx.spawn(async move |this, cx| {
-            while let Some(msg) = rx.next().await {
-                if this.update(cx, |app, cx| app.on_scan(msg, cx)).is_err() {
+            while let Some(first) = rx.next().await {
+                // Everything already waiting is handled in one go, so a
+                // burst of offers (a driver pack) is evaluated once, not
+                // once per candidate.
+                let mut msgs = vec![first];
+                while let Ok(m) = rx.try_recv() {
+                    msgs.push(m);
+                }
+                if this.update(cx, |app, cx| app.on_scan(msgs, cx)).is_err() {
                     break;
                 }
             }
@@ -1358,19 +1431,35 @@ impl DetentApp {
         cx.notify();
     }
 
-    fn on_scan(&mut self, msg: ScanMsg, cx: &mut Context<'_, Self>) {
+    fn on_scan(&mut self, msgs: Vec<ScanMsg>, cx: &mut Context<'_, Self>) {
         self.sync();
+        for msg in msgs {
+            self.on_scan_msg(msg, cx);
+        }
+        if self.scan_eval_dirty {
+            if self.m.mode == Mode::Scanning {
+                self.evaluate();
+            } else {
+                self.evaluate_late();
+            }
+        }
+        cx.notify();
+    }
+
+    fn on_scan_msg(&mut self, msg: ScanMsg, cx: &mut Context<'_, Self>) {
         if self.m.mode != Mode::Scanning {
             if self.scan_late {
                 self.on_late_scan(msg);
-                cx.notify();
             }
             return;
         }
         self.scan_last = self.now;
         match msg {
             ScanMsg::Devices(devs) => {
-                self.scan_names = devs.iter().map(|d| d.name.as_str().to_owned()).collect();
+                self.scan_names = devs
+                    .iter()
+                    .map(|d| crate::model::plain_text(d.name.as_str()))
+                    .collect();
                 // Stage 1: every device is named while it is checked
                 // against the offers (0 → 0.7).
                 #[allow(clippy::cast_precision_loss, reason = "small counts")]
@@ -1381,7 +1470,7 @@ impl DetentApp {
             }
             ScanMsg::Source(ScanEvent::Found(c)) => {
                 self.scan_found.push(*c);
-                self.evaluate();
+                self.scan_eval_dirty = true;
                 if self.now >= self.scan_wu_at {
                     self.scan_t += (self.scan_ceiling() - self.scan_t) * 0.12;
                 }
@@ -1401,6 +1490,7 @@ impl DetentApp {
                 self.scan_t = self.scan_t.max(self.scan_ceiling() - 0.03);
                 self.scan_slot_name();
                 if self.scan_can_end() && self.now >= self.scan_wu_at {
+                    self.evaluate();
                     self.finish_scan(cx);
                 }
             }
@@ -1413,11 +1503,11 @@ impl DetentApp {
                 self.scan_done = true;
                 self.scan_pending.clear();
                 if self.now >= self.scan_wu_at {
+                    self.evaluate();
                     self.finish_scan(cx);
                 }
             }
         }
-        cx.notify();
     }
 
     /// Where stage 2's progress may rise to now: 0.7 plus a share of 0.3 for
@@ -1447,6 +1537,9 @@ impl DetentApp {
     }
 
     fn evaluate(&mut self) {
+        if !std::mem::take(&mut self.scan_eval_dirty) {
+            return;
+        }
         let offers = self
             .backend
             .evaluate(&self.scan_devices, &self.scan_found, &self.settings);
@@ -1459,7 +1552,7 @@ impl DetentApp {
         match msg {
             ScanMsg::Source(ScanEvent::Found(c)) => {
                 self.scan_found.push(*c);
-                self.evaluate_late();
+                self.scan_eval_dirty = true;
             }
             ScanMsg::Source(ScanEvent::Failed { source, failure }) => {
                 eprintln!(
@@ -1485,6 +1578,7 @@ impl DetentApp {
     /// Late offers join the ring when the app is calm; otherwise they wait
     /// for the next calm mode.
     fn evaluate_late(&mut self) {
+        self.scan_eval_dirty = false;
         let offers = self
             .backend
             .evaluate(&self.scan_devices, &self.scan_found, &self.settings);
@@ -1532,6 +1626,7 @@ impl DetentApp {
             self.scan_slot_name();
             self.scan_t = self.scan_t.max(0.7);
             if self.scan_done || self.scan_can_end() {
+                self.evaluate();
                 self.finish_scan_now();
             }
         }
@@ -1869,40 +1964,49 @@ impl DetentApp {
         let step = self.ms(step);
         let lead = self.ms(0.3);
         let tail = self.ms(0.42);
+        let groups = undo_groups(targets);
         cx.spawn(async move |this, cx| {
             cx.background_executor()
                 .timer(Duration::from_secs_f64(lead))
                 .await;
             let mut restart = false;
-            for (i, t) in targets {
-                let t0 = Instant::now();
-                let ok = match t {
-                    Some(t) => {
-                        let f = backend.roll_back(t);
-                        match f.await {
-                            Ok(o) => {
-                                restart |= o.reboot_required;
-                                true
-                            }
-                            Err(_) => false,
-                        }
+            let mut why: Option<String> = None;
+            for (entry, drivers) in groups {
+                // One request per journal entry: the real helper asks once
+                // for all of its devices, not once per device.
+                let results = match entry {
+                    Some(entry) => {
+                        let targets = drivers.iter().filter_map(|(_, t)| t.clone()).collect();
+                        backend.roll_back_entry(entry, targets).await
                     }
-                    None => false,
+                    None => Vec::new(),
                 };
-                let spent = t0.elapsed().as_secs_f64();
-                if spent < step {
+                // Then the arcs empty one by one.
+                for (i, t) in drivers {
+                    let r = t.and_then(|t| results.iter().find(|(d, _)| *d == t.device));
+                    let ok = match r {
+                        Some((_, Ok(o))) => {
+                            restart |= o.reboot_required;
+                            true
+                        }
+                        Some((_, Err(f))) => {
+                            why.get_or_insert_with(|| f.message.clone());
+                            false
+                        }
+                        None => false,
+                    };
                     cx.background_executor()
-                        .timer(Duration::from_secs_f64(step - spent))
+                        .timer(Duration::from_secs_f64(step))
                         .await;
-                }
-                if this
-                    .update(cx, |app, cx| {
-                        app.m.undo_one(i, ok);
-                        cx.notify();
-                    })
-                    .is_err()
-                {
-                    return;
+                    if this
+                        .update(cx, |app, cx| {
+                            app.m.undo_one(i, ok);
+                            cx.notify();
+                        })
+                        .is_err()
+                    {
+                        return;
+                    }
                 }
             }
             cx.background_executor()
@@ -1911,7 +2015,15 @@ impl DetentApp {
             let _ = this.update(cx, |app, cx| {
                 app.sync();
                 let fx = app.m.undo_end(restart);
+                app.refresh_history();
                 app.run(fx, cx);
+                // A refusal (what Windows has now) is said, not "Undone" alone.
+                if let Some(n) = why
+                    .map(|w| crate::model::short_note(&w))
+                    .filter(|n| !n.is_empty())
+                {
+                    app.say(n);
+                }
             });
         })
         .detach();
@@ -1919,6 +2031,11 @@ impl DetentApp {
     }
 
     // ---------- panels ----------
+
+    /// Re-reads History's journal and backups (once, not per frame).
+    pub(crate) fn refresh_history(&mut self) {
+        self.hist_cache = Some(Rc::new((self.backend.journal(), self.backend.backups())));
+    }
 
     pub(crate) fn open_panel(&mut self, p: Option<Panel>, at: Option<Category>) {
         self.sync();
@@ -1945,7 +2062,11 @@ impl DetentApp {
                     self.list_focus = Some(ListKey::Cat(c));
                 }
             }
-            Some(Panel::History) => self.hist_open = None,
+            Some(Panel::History) => {
+                self.hist_open = None;
+                self.hist_note = None;
+                self.refresh_history();
+            }
             _ => {}
         }
     }
@@ -1992,6 +2113,10 @@ impl DetentApp {
         let AppUpdate::Ready(v) = self.app_update.clone() else {
             return;
         };
+        // Not in the middle of installs or an undo: the app quits to update.
+        if !self.helper_free() || self.veil.is_some_and(|(_, on)| on) {
+            return;
+        }
         self.sync();
         self.veil = Some((self.now, true));
         self.hold(0.4);
@@ -2029,6 +2154,7 @@ impl DetentApp {
             let _ = this.update(cx, |app, cx| {
                 app.sync();
                 app.backup_busy = false;
+                app.refresh_history();
                 if ok {
                     app.backup_flash = Some(app.now);
                     app.at(1.8, Timer::Redraw);
@@ -2046,29 +2172,45 @@ impl DetentApp {
             HistKey::Roll(es) => es.clone(),
             HistKey::Backup(_) => Vec::new(),
         };
+        if self.hist_busy || !self.helper_free() {
+            return;
+        }
         self.hist_ask = None;
+        self.hist_note = None;
         self.hist_busy = true;
+        let key = key.clone();
+        // An idle batch still open (a failure waiting for Retry, or one
+        // driver installed from results) holds the helper: close it first.
+        let fx = self.m.close_batch();
+        self.run(fx, cx);
         let backend = self.backend.clone();
         let journal = backend.journal();
-        let targets: Vec<UndoTarget> = entries
+        // One request (and one confirmation window) per journal entry.
+        let steps: Vec<_> = entries
             .iter()
-            .flat_map(|&e| journal.undo_targets(e))
+            .map(|&e| (e, journal.undo_targets(e)))
+            .filter(|(_, t)| !t.is_empty())
             .collect();
         let backup = match key {
-            HistKey::Backup(at) => Some(*at),
+            HistKey::Backup(at) => Some(at),
             _ => None,
         };
         cx.spawn(async move |this, cx| {
             let mut back = Vec::new();
-            if let Some(at) = backup
-                && let Ok(devices) = backend.restore_backup(Timestamp(at)).await
-            {
-                back.extend(devices);
+            // The first reason something was not rolled back.
+            let mut why: Option<String> = None;
+            if let Some(at) = backup {
+                match backend.restore_backup(Timestamp(at)).await {
+                    Ok(devices) => back.extend(devices),
+                    Err(f) => why = why.or(Some(f.message)),
+                }
             }
-            for t in targets {
-                let device = t.device.clone();
-                if backend.roll_back(t).await.is_ok() {
-                    back.push(device);
+            for (entry, targets) in steps {
+                for (device, r) in backend.roll_back_entry(entry, targets).await {
+                    match r {
+                        Ok(_) => back.push(device),
+                        Err(f) => why = why.or(Some(f.message)),
+                    }
                 }
             }
             let _ = this.update(cx, |app, cx| {
@@ -2078,12 +2220,36 @@ impl DetentApp {
                     app.m.rolled_back(d);
                 }
                 app.hist_busy = false;
-                app.hist_open = None;
-                app.say(said);
+                app.refresh_history();
+                // Only what happened is said: a declined or refused rollback
+                // is not "Rolled back". Its reason stays on the entry, which
+                // stays open with its button back at the first step.
+                let note = why
+                    .map(|w| crate::model::short_note(&w))
+                    .filter(|n| !n.is_empty());
+                if !back.is_empty() {
+                    app.say(said);
+                }
+                match note {
+                    Some(n) => {
+                        if back.is_empty() {
+                            app.say(n.clone());
+                        }
+                        app.hist_open = Some(key.clone());
+                        app.hist_note = Some((key, n));
+                    }
+                    None => app.hist_open = None,
+                }
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    /// Whether the helper can take a rollback or restore now: not while
+    /// this app installs or undoes (the helper would answer Busy).
+    pub(crate) fn helper_free(&self) -> bool {
+        !matches!(self.m.mode, Mode::Working | Mode::Undoing)
     }
 
     // ---------- keyboard ----------
@@ -2339,7 +2505,24 @@ impl Focusable for DetentApp {
     }
 }
 
-/// What the scan task reports.
+/// Undo's drivers grouped by journal entry, keeping their order (newest
+/// install first): consecutive drivers of one entry form one group, so each
+/// entry is one rollback request. Drivers with no target form groups of
+/// their own (`None`).
+type UndoGroup = (Option<EntryId>, Vec<(usize, Option<UndoTarget>)>);
+
+fn undo_groups(targets: Vec<(usize, Option<UndoTarget>)>) -> Vec<UndoGroup> {
+    let mut out: Vec<UndoGroup> = Vec::new();
+    for (i, t) in targets {
+        let entry = t.as_ref().map(|t| t.entry);
+        match out.last_mut() {
+            Some((e, v)) if entry.is_some() && *e == entry => v.push((i, t)),
+            _ => out.push((entry, vec![(i, t)])),
+        }
+    }
+    out
+}
+
 /// The undo target for the newest journal batch that installed `id`.
 fn journal_target(j: &detent_core::journal::Journal, id: &CandidateId) -> Option<UndoTarget> {
     j.entries.iter().rev().find_map(|e| {
@@ -2353,10 +2536,55 @@ fn journal_target(j: &detent_core::journal::Journal, id: &CandidateId) -> Option
     })
 }
 
+/// What the scan task reports.
 #[derive(Debug)]
 enum ScanMsg {
     Devices(Vec<Device>),
     InventoryFailed(String),
     Source(ScanEvent),
     Done,
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use detent_core::{UntrustedText, ids::DeviceInstanceId};
+
+    use super::*;
+
+    fn target(entry: u64, dev: &str) -> Option<UndoTarget> {
+        Some(UndoTarget {
+            entry: EntryId(entry),
+            device: DeviceInstanceId::new(dev).unwrap(),
+            device_name: UntrustedText::new(dev),
+            restores: None,
+        })
+    }
+
+    #[test]
+    fn undo_asks_once_per_journal_entry() {
+        // Newest install first: two from entry 9, one with no journal
+        // entry, then two from entry 4.
+        let groups = undo_groups(vec![
+            (4, target(9, r"PCI\A")),
+            (3, target(9, r"PCI\B")),
+            (2, None),
+            (1, target(4, r"PCI\C")),
+            (0, target(4, r"PCI\D")),
+        ]);
+        let shape: Vec<(Option<EntryId>, Vec<usize>)> = groups
+            .iter()
+            .map(|(e, v)| (*e, v.iter().map(|(i, _)| *i).collect()))
+            .collect();
+        assert_eq!(
+            shape,
+            vec![
+                (Some(EntryId(9)), vec![4, 3]),
+                (None, vec![2]),
+                (Some(EntryId(4)), vec![1, 0]),
+            ]
+        );
+        // Drivers without a target never merge with each other.
+        assert_eq!(undo_groups(vec![(1, None), (0, None)]).len(), 2);
+    }
 }

@@ -642,8 +642,9 @@ impl DetentApp {
                 .text_color(t.p_ink)
                 .child(text)
                 .into_any_element()
-        } else if let Some((first, old)) = text.split_once('\n') {
-            // Error: the failed name (+N), and "Still on {old}".
+        } else if let Some((first, still)) = text.split_once('\n') {
+            // Error: the failed name (+N), and "Still on {old}" (or
+            // "Windows kept {old}").
             let (name, more) = first.split_once('\u{1}').unwrap_or((first, ""));
             div()
                 .flex()
@@ -662,7 +663,7 @@ impl DetentApp {
                             e.child(div().ml(px(8.0)).child(more.to_owned()))
                         }),
                 )
-                .child(div().text_color(t.red).child(format!("Still on {old}")))
+                .child(div().text_color(t.red).child(still.to_owned()))
                 .into_any_element()
         } else {
             div()
@@ -830,10 +831,7 @@ impl DetentApp {
                     let line2: AnyElement = if failed {
                         div()
                             .text_color(t.red)
-                            .child(format!(
-                                "Still on {}",
-                                dr.from.clone().unwrap_or_else(|| "\u{2013}".into())
-                            ))
+                            .child(m.still_words(i))
                             .into_any_element()
                     } else {
                         let o = if skip { 0.7 } else { 1.0 };
