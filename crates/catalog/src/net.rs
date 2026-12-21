@@ -506,7 +506,7 @@ impl Net {
                 let f = fs::File::create(&part).map_err(|e| SourceError::io(&part, e))?;
                 match &resp.etag {
                     Some(t) => {
-                        fs::write(&tag_file, t).map_err(|e| SourceError::io(&tag_file, e))?
+                        fs::write(&tag_file, t).map_err(|e| SourceError::io(&tag_file, e))?;
                     }
                     None => {
                         let _ = fs::remove_file(&tag_file);

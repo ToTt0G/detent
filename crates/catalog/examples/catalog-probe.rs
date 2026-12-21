@@ -113,7 +113,7 @@ fn main() {
                 build = args
                     .next()
                     .and_then(|b| b.parse().ok())
-                    .unwrap_or_else(|| usage())
+                    .unwrap_or_else(|| usage());
             }
             "--studio" => studio = true,
             "--source" => which = args.next().unwrap_or_else(|| usage()),
