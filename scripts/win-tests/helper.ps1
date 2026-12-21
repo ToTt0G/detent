@@ -84,41 +84,39 @@ function Save-Shot($w, [string]$file) {
     $g.Dispose(); $bmp.Dispose()
 }
 
-# TaskDialog buttons are DirectUI elements: UI Automation shows them by name
-# but not as Button controls, and maybe without an Invoke pattern. They are
-# found by name ("Cancel" assumes an English Windows UI; the accept label is
-# the helper's: Install / Add / Roll back) and pressed through Invoke when
-# offered, else by focusing them and pressing Space.
-function Find-Named($w, [string]$name) {
-    $c = New-Object System.Windows.Automation.PropertyCondition($UIA::NameProperty, $name)
-    @($w.FindAll($Tree::Descendants, $c))
-}
+# TaskDialog buttons are DirectUI elements: UI Automation shows them only as
+# panes, without Invoke. The script presses them the way the dialog's own
+# API does, with TDM_CLICK_BUTTON (WM_USER+102) sent to the dialog window:
+# 2 = Cancel, 100 = the helper's accept button (Install / Add / Roll back).
+# This works only because the test helper runs at medium integrity, like
+# this script. UIPI drops exactly this message when it is sent to the real,
+# elevated helper's window: the protection the confirmation relies on.
+Add-Type -Namespace Detent -Name Win -MemberDefinition @'
+[DllImport("user32.dll")] public static extern System.IntPtr SendMessageW(System.IntPtr h, uint m, System.IntPtr w, System.IntPtr l);
+[DllImport("user32.dll")] public static extern bool SetForegroundWindow(System.IntPtr h);
+'@
 
 function Focused-Name {
     try { $UIA::FocusedElement.Current.Name } catch { '' }
 }
 
+# The name of the focused element once the dialog is in front.
+function Dialog-Focus($w) {
+    [void][Detent.Win]::SetForegroundWindow([IntPtr]$w.Current.NativeWindowHandle)
+    Start-Sleep -Milliseconds 300
+    Focused-Name
+}
+
 function Click($w, [string]$name) {
-    $found = Find-Named $w $name
-    foreach ($e in $found) {
-        $p = $null
-        if ($e.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$p)) {
-            $p.Invoke(); return $true
-        }
+    $id = if ($name -eq 'Cancel') { 2 } else { 100 }
+    $text = Dialog-Text $w
+    if ($name -ne 'Cancel' -and $text -notmatch [regex]::Escape($name)) {
+        Write-Host "  (no '$name' button in the window)"
+        [void][Detent.Win]::SendMessageW([IntPtr]$w.Current.NativeWindowHandle, 0x466, [IntPtr]2, [IntPtr]::Zero)
+        return $false
     }
-    foreach ($e in $found) {
-        try {
-            $e.SetFocus(); Start-Sleep -Milliseconds 300
-            if ((Focused-Name) -eq $name) {
-                [System.Windows.Forms.SendKeys]::SendWait(' '); return $true
-            }
-        } catch {}
-    }
-    $types = ($found | ForEach-Object { $_.Current.ControlType.ProgrammaticName }) -join ','
-    Write-Host "  (could not press '$name'; elements with that name: $types; focused: '$(Focused-Name)')"
-    # Close the window (that is Cancel) so later steps don't find it.
-    try { $w.GetCurrentPattern([System.Windows.Automation.WindowPattern]::Pattern).Close() } catch {}
-    return $false
+    [void][Detent.Win]::SendMessageW([IntPtr]$w.Current.NativeWindowHandle, 0x466, [IntPtr]$id, [IntPtr]::Zero)
+    return $true
 }
 
 function Wait-DialogGone([int]$seconds = 15) {
@@ -174,7 +172,8 @@ if ($w) {
     $text = Dialog-Text $w
     Result 'window lists the drivers and who asked' ($text -match 'Install \d+ drivers\?' -and $text -match 'command line') $text
     Save-Shot $w 'dialog-install.png'
-    Result 'Cancel is the default (has keyboard focus)' ((Focused-Name) -eq 'Cancel') "focused: '$(Focused-Name)'"
+    $f = Dialog-Focus $w
+    Result 'Cancel is the default (has keyboard focus)' ($f -eq 'Cancel') "focused: '$f'"
     Result 'Cancel pressed' (Click $w 'Cancel')
 }
 $done = Wait-Probe $probe 60
