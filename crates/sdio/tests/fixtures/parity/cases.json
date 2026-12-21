@@ -1,0 +1,563 @@
+{
+  "comment": "SDIO matcher parity cases: run by src/matcher/parity.rs. Each case indexes the listed INFs (infs/) into packs the way SDIO does and asserts the driver SDIO would pick for the device; 'cites' names the C++ functions (SDIO r898 matcher.cpp, manager.cpp, enum.cpp) that decide it. os_attr is the OSAttr of the catalog the INF names (empty: no catalog).",
+  "devices": {
+    "nic": {
+      "comment": "Realtek RTL8168 NIC as Windows reports it (Device Manager > Hardware Ids / Compatible Ids)",
+      "hardware_ids": [
+        "PCI\\VEN_10EC&DEV_8168&SUBSYS_86771043&REV_15",
+        "PCI\\VEN_10EC&DEV_8168&SUBSYS_86771043",
+        "PCI\\VEN_10EC&DEV_8168&CC_020000",
+        "PCI\\VEN_10EC&DEV_8168&CC_0200"
+      ],
+      "compatible_ids": [
+        "PCI\\VEN_10EC&DEV_8168&REV_15",
+        "PCI\\VEN_10EC&DEV_8168",
+        "PCI\\VEN_10EC&CC_020000",
+        "PCI\\VEN_10EC&CC_0200",
+        "PCI\\VEN_10EC",
+        "PCI\\CC_020000",
+        "PCI\\CC_0200"
+      ]
+    }
+  },
+  "cases": [
+    {
+      "name": "newer_date_wins_a_tie",
+      "cites": "Hwidmatch::cmp: equal altsectscore and score, so the later DriverVer date wins",
+      "packs": [
+        {
+          "name": "DP_LAN_Realtek_25001.7z",
+          "infs": [
+            {
+              "path": "realtek\\x64\\",
+              "inf": "rt_2023.inf",
+              "os_attr": "2:10.0"
+            }
+          ]
+        },
+        {
+          "name": "DP_LAN_Realtek_25101.7z",
+          "infs": [
+            {
+              "path": "realtek\\x64\\",
+              "inf": "rt_2024.inf",
+              "os_attr": "2:10.0"
+            }
+          ]
+        }
+      ],
+      "expect": {
+        "pack": "DP_LAN_Realtek_25101.7z",
+        "inf": "realtek\\x64\\rt_2024.inf",
+        "hwid": "PCI\\VEN_10EC&DEV_8168",
+        "section": "realtek.ntamd64.10.0"
+      },
+      "target": {
+        "build": 22631,
+        "laptop": false,
+        "manufacturer": null
+      },
+      "working": false,
+      "device": "nic"
+    },
+    {
+      "name": "hardware_id_beats_newer_compatible_id",
+      "cites": "calc_identifierscore: hardware id at device position 1 (0x0001) beats compatible id at position 1 (0x2001); calc_score keeps it in the low bits, Hwidmatch::cmp compares score before date",
+      "packs": [
+        {
+          "name": "DP_LAN_Realtek_25001.7z",
+          "infs": [
+            {
+              "path": "realtek\\x64\\",
+              "inf": "rt_2024.inf",
+              "os_attr": "2:10.0"
+            },
+            {
+              "path": "realtek\\x64\\",
+              "inf": "rt_subsys_2022.inf",
+              "os_attr": "2:10.0"
+            }
+          ]
+        }
+      ],
+      "expect": {
+        "pack": "DP_LAN_Realtek_25001.7z",
+        "inf": "realtek\\x64\\rt_subsys_2022.inf",
+        "hwid": "PCI\\VEN_10EC&DEV_8168&SUBSYS_86771043",
+        "section": "realtek.ntamd64.10.0"
+      },
+      "target": {
+        "build": 22631,
+        "laptop": false,
+        "manufacturer": null
+      },
+      "working": false,
+      "device": "nic"
+    },
+    {
+      "name": "signed_beats_newer_unsigned",
+      "cites": "calc_altsectscore/isvalidcat: no CatalogFile gives altsectscore 1 against 2, the first key of Hwidmatch::cmp (calc_signature adds 0xC000 to its score as well)",
+      "packs": [
+        {
+          "name": "DP_LAN_Realtek_25001.7z",
+          "infs": [
+            {
+              "path": "realtek\\x64\\",
+              "inf": "rt_2023.inf",
+              "os_attr": "2:10.0"
+            },
+            {
+              "path": "realtek\\x64\\",
+              "inf": "rt_2025_unsigned.inf",
+              "os_attr": ""
+            }
+          ]
+        }
+      ],
+      "expect": {
+        "pack": "DP_LAN_Realtek_25001.7z",
+        "inf": "realtek\\x64\\rt_2023.inf",
+        "hwid": "PCI\\VEN_10EC&DEV_8168",
+        "section": "realtek.ntamd64.10.0"
+      },
+      "target": {
+        "build": 22631,
+        "laptop": false,
+        "manufacturer": null
+      },
+      "working": false,
+      "device": "nic"
+    },
+    {
+      "name": "catalog_for_this_os_beats_newer",
+      "cites": "isvalidcat: OSAttr 2:6.3 lacks 2:10.0, so altsectscore 1 against 2",
+      "packs": [
+        {
+          "name": "DP_LAN_Realtek_25001.7z",
+          "infs": [
+            {
+              "path": "realtek\\x64\\",
+              "inf": "rt_2023.inf",
+              "os_attr": "2:10.0"
+            },
+            {
+              "path": "realtek\\x64\\",
+              "inf": "rt_win81cat_2025.inf",
+              "os_attr": "2:6.3"
+            }
+          ]
+        }
+      ],
+      "expect": {
+        "pack": "DP_LAN_Realtek_25001.7z",
+        "inf": "realtek\\x64\\rt_2023.inf",
+        "hwid": "PCI\\VEN_10EC&DEV_8168",
+        "section": "realtek.ntamd64.10.0"
+      },
+      "target": {
+        "build": 22631,
+        "laptop": false,
+        "manufacturer": null
+      },
+      "working": false,
+      "device": "nic"
+    },
+    {
+      "name": "missing_driver_accepts_other_os_catalog",
+      "cites": "isdrivervalid (altsectscore 1 > 0) and Manager::filter's default view, which shows any valid driver for a device without one",
+      "packs": [
+        {
+          "name": "DP_LAN_Realtek_25001.7z",
+          "infs": [
+            {
+              "path": "realtek\\x64\\",
+              "inf": "rt_win81cat_2025.inf",
+              "os_attr": "2:6.3"
+            }
+          ]
+        }
+      ],
+      "expect": {
+        "pack": "DP_LAN_Realtek_25001.7z",
+        "inf": "realtek\\x64\\rt_win81cat_2025.inf",
+        "hwid": "PCI\\VEN_10EC&DEV_8168",
+        "section": "realtek.ntamd64.10.0"
+      },
+      "target": {
+        "build": 22631,
+        "laptop": false,
+        "manufacturer": null
+      },
+      "working": false,
+      "device": "nic"
+    },
+    {
+      "name": "working_device_needs_catalog_for_this_os",
+      "working": true,
+      "cites": "Manager::filter: for a working device only altsectscore 2 (catalog valid for this OS) is shown",
+      "packs": [
+        {
+          "name": "DP_LAN_Realtek_25001.7z",
+          "infs": [
+            {
+              "path": "realtek\\x64\\",
+              "inf": "rt_win81cat_2025.inf",
+              "os_attr": "2:6.3"
+            }
+          ]
+        }
+      ],
+      "expect": null,
+      "target": {
+        "build": 22631,
+        "laptop": false,
+        "manufacturer": null
+      },
+      "device": "nic"
+    },
+    {
+      "name": "most_specific_section_wins",
+      "cites": "calc_altsectscore returns 0 for the NTamd64 line because the manufacturer's NTamd64.10.0...22000 section scores higher (calc_decorscore) on build 22631",
+      "packs": [
+        {
+          "name": "DP_LAN_Realtek_25001.7z",
+          "infs": [
+            {
+              "path": "realtek\\x64\\",
+              "inf": "rt_sections.inf",
+              "os_attr": "2:10.0"
+            }
+          ]
+        }
+      ],
+      "expect": {
+        "pack": "DP_LAN_Realtek_25001.7z",
+        "inf": "realtek\\x64\\rt_sections.inf",
+        "hwid": "PCI\\VEN_10EC&DEV_8168",
+        "section": "realtek.ntamd64.10.0...22000"
+      },
+      "target": {
+        "build": 22631,
+        "laptop": false,
+        "manufacturer": null
+      },
+      "working": false,
+      "device": "nic"
+    },
+    {
+      "name": "older_build_uses_less_specific_section",
+      "target": {
+        "build": 19045,
+        "laptop": false,
+        "manufacturer": null
+      },
+      "cites": "calc_decorscore: NTamd64.10.0...22000 is 0 below build 22000, so the NTamd64 line is valid and its hardware id wins",
+      "packs": [
+        {
+          "name": "DP_LAN_Realtek_25001.7z",
+          "infs": [
+            {
+              "path": "realtek\\x64\\",
+              "inf": "rt_sections.inf",
+              "os_attr": "2:10.0"
+            }
+          ]
+        }
+      ],
+      "expect": {
+        "pack": "DP_LAN_Realtek_25001.7z",
+        "inf": "realtek\\x64\\rt_sections.inf",
+        "hwid": "PCI\\VEN_10EC&DEV_8168&SUBSYS_86771043",
+        "section": "realtek.ntamd64"
+      },
+      "working": false,
+      "device": "nic"
+    },
+    {
+      "name": "x86_only_inf_is_not_offered",
+      "cites": "calc_decorscore: NTx86 section on amd64 scores 0, isdrivervalid fails",
+      "packs": [
+        {
+          "name": "DP_LAN_Realtek_25001.7z",
+          "infs": [
+            {
+              "path": "realtek\\x64\\",
+              "inf": "rt_x86only.inf",
+              "os_attr": "2:10.0"
+            }
+          ]
+        }
+      ],
+      "expect": null,
+      "target": {
+        "build": 22631,
+        "laptop": false,
+        "manufacturer": null
+      },
+      "working": false,
+      "device": "nic"
+    },
+    {
+      "name": "section_for_a_later_build_is_not_offered",
+      "cites": "calc_decorscore: NTamd64.10.0...25216 needs build 25216",
+      "packs": [
+        {
+          "name": "DP_LAN_Realtek_25001.7z",
+          "infs": [
+            {
+              "path": "realtek\\x64\\",
+              "inf": "rt_future.inf",
+              "os_attr": "2:10.0"
+            }
+          ]
+        }
+      ],
+      "expect": null,
+      "target": {
+        "build": 22631,
+        "laptop": false,
+        "manufacturer": null
+      },
+      "working": false,
+      "device": "nic"
+    },
+    {
+      "name": "feature_score_beats_date",
+      "cites": "calc_score: FeatureScore 0x80 << 16 is lower than the default 0xFF << 16; score is compared before date",
+      "packs": [
+        {
+          "name": "DP_LAN_Realtek_25001.7z",
+          "infs": [
+            {
+              "path": "realtek\\x64\\",
+              "inf": "rt_2024.inf",
+              "os_attr": "2:10.0"
+            },
+            {
+              "path": "realtek\\x64\\",
+              "inf": "rt_feature_2020.inf",
+              "os_attr": "2:10.0"
+            }
+          ]
+        }
+      ],
+      "expect": {
+        "pack": "DP_LAN_Realtek_25001.7z",
+        "inf": "realtek\\x64\\rt_feature_2020.inf",
+        "hwid": "PCI\\VEN_10EC&DEV_8168",
+        "section": "realtek.ntamd64.10.0"
+      },
+      "target": {
+        "build": 22631,
+        "laptop": false,
+        "manufacturer": null
+      },
+      "working": false,
+      "device": "nic"
+    },
+    {
+      "name": "identical_inf_in_two_packs_keeps_the_first",
+      "cites": "MatcherImp::sort: the selection sort only moves strictly better matches (cmp < 0), so the tie keeps pack order; isdup marks the second",
+      "packs": [
+        {
+          "name": "DP_LAN_Realtek_25001.7z",
+          "infs": [
+            {
+              "path": "a\\",
+              "inf": "rt_2024.inf",
+              "os_attr": "2:10.0"
+            }
+          ]
+        },
+        {
+          "name": "DP_LAN_Realtek_25101.7z",
+          "infs": [
+            {
+              "path": "b\\",
+              "inf": "rt_2024.inf",
+              "os_attr": "2:10.0"
+            }
+          ]
+        }
+      ],
+      "expect": {
+        "pack": "DP_LAN_Realtek_25001.7z",
+        "inf": "a\\rt_2024.inf",
+        "hwid": "PCI\\VEN_10EC&DEV_8168",
+        "section": "realtek.ntamd64.10.0"
+      },
+      "target": {
+        "build": 22631,
+        "laptop": false,
+        "manufacturer": null
+      },
+      "working": false,
+      "device": "nic"
+    },
+    {
+      "name": "notebook_folder_skipped_on_desktop",
+      "cites": "calc_notebook (in calc_altsectscore): _nb\\ folders need a notebook whose vendor marker (State::genmarker) is in the path",
+      "packs": [
+        {
+          "name": "DP_LAN_Realtek_25001.7z",
+          "infs": [
+            {
+              "path": "realtek\\x64\\",
+              "inf": "rt_2023.inf",
+              "os_attr": "2:10.0"
+            },
+            {
+              "path": "dell_nb\\realtek\\",
+              "inf": "rt_2024.inf",
+              "os_attr": "2:10.0"
+            }
+          ]
+        }
+      ],
+      "expect": {
+        "pack": "DP_LAN_Realtek_25001.7z",
+        "inf": "realtek\\x64\\rt_2023.inf",
+        "hwid": "PCI\\VEN_10EC&DEV_8168",
+        "section": "realtek.ntamd64.10.0"
+      },
+      "target": {
+        "build": 22631,
+        "laptop": false,
+        "manufacturer": null
+      },
+      "working": false,
+      "device": "nic"
+    },
+    {
+      "name": "notebook_folder_used_on_that_vendors_notebook",
+      "target": {
+        "build": 22631,
+        "laptop": true,
+        "manufacturer": "Dell Inc."
+      },
+      "cites": "State::genmarker gives Dell_nb for 'Dell Inc.', so calc_notebook accepts dell_nb\\ and the newer date wins",
+      "packs": [
+        {
+          "name": "DP_LAN_Realtek_25001.7z",
+          "infs": [
+            {
+              "path": "realtek\\x64\\",
+              "inf": "rt_2023.inf",
+              "os_attr": "2:10.0"
+            },
+            {
+              "path": "dell_nb\\realtek\\",
+              "inf": "rt_2024.inf",
+              "os_attr": "2:10.0"
+            }
+          ]
+        }
+      ],
+      "expect": {
+        "pack": "DP_LAN_Realtek_25001.7z",
+        "inf": "dell_nb\\realtek\\rt_2024.inf",
+        "hwid": "PCI\\VEN_10EC&DEV_8168",
+        "section": "realtek.ntamd64.10.0"
+      },
+      "working": false,
+      "device": "nic"
+    },
+    {
+      "name": "notebook_folder_skipped_on_other_vendors_notebook",
+      "target": {
+        "build": 22631,
+        "laptop": true,
+        "manufacturer": "HP"
+      },
+      "cites": "State::genmarker gives HP_nb, which dell_nb\\ does not contain",
+      "packs": [
+        {
+          "name": "DP_LAN_Realtek_25001.7z",
+          "infs": [
+            {
+              "path": "realtek\\x64\\",
+              "inf": "rt_2023.inf",
+              "os_attr": "2:10.0"
+            },
+            {
+              "path": "dell_nb\\realtek\\",
+              "inf": "rt_2024.inf",
+              "os_attr": "2:10.0"
+            }
+          ]
+        }
+      ],
+      "expect": {
+        "pack": "DP_LAN_Realtek_25001.7z",
+        "inf": "realtek\\x64\\rt_2023.inf",
+        "hwid": "PCI\\VEN_10EC&DEV_8168",
+        "section": "realtek.ntamd64.10.0"
+      },
+      "working": false,
+      "device": "nic"
+    },
+    {
+      "name": "earlier_compatible_id_wins",
+      "cites": "calc_identifierscore: compatible id position 1 (0x2001) beats position 3 (0x2003)",
+      "packs": [
+        {
+          "name": "DP_LAN_Realtek_25001.7z",
+          "infs": [
+            {
+              "path": "realtek\\x64\\",
+              "inf": "rt_compat_2025.inf",
+              "os_attr": "2:10.0"
+            },
+            {
+              "path": "realtek\\x64\\",
+              "inf": "rt_2023.inf",
+              "os_attr": "2:10.0"
+            }
+          ]
+        }
+      ],
+      "expect": {
+        "pack": "DP_LAN_Realtek_25001.7z",
+        "inf": "realtek\\x64\\rt_2023.inf",
+        "hwid": "PCI\\VEN_10EC&DEV_8168",
+        "section": "realtek.ntamd64.10.0"
+      },
+      "target": {
+        "build": 22631,
+        "laptop": false,
+        "manufacturer": null
+      },
+      "working": false,
+      "device": "nic"
+    },
+    {
+      "name": "class_match_when_nothing_better",
+      "cites": "findHWIDs matches compatible ids too; the class-code line is the only match",
+      "packs": [
+        {
+          "name": "DP_LAN_Realtek_25001.7z",
+          "infs": [
+            {
+              "path": "realtek\\x64\\",
+              "inf": "rt_compat_2025.inf",
+              "os_attr": "2:10.0"
+            }
+          ]
+        }
+      ],
+      "expect": {
+        "pack": "DP_LAN_Realtek_25001.7z",
+        "inf": "realtek\\x64\\rt_compat_2025.inf",
+        "hwid": "PCI\\VEN_10EC&CC_0200",
+        "section": "realtek.ntamd64.10.0"
+      },
+      "target": {
+        "build": 22631,
+        "laptop": false,
+        "manufacturer": null
+      },
+      "working": false,
+      "device": "nic"
+    }
+  ]
+}

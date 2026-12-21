@@ -47,6 +47,8 @@
 //! - SDIO's "hide drivers that are not better than the installed one" view
 //!   filter is likewise left to the policy.
 
+#[cfg(test)]
+mod parity;
 mod tables;
 
 pub(crate) use tables::NTS;

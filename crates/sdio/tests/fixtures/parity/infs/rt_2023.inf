@@ -1,0 +1,20 @@
+; Test fixture for detent-sdio parity tests.
+[Version]
+Signature="$WINDOWS NT$"
+Class=Net
+ClassGuid={4d36e972-e325-11ce-bfc1-08002be10318}
+Provider=%Realtek%
+CatalogFile.NTamd64=rt.cat
+DriverVer=05/10/2023,10.60.510.2023
+
+[Manufacturer]
+%Realtek%=Realtek,NTamd64.10.0
+
+[Realtek.NTamd64.10.0]
+%D%=Inst,PCI\VEN_10EC&DEV_8168
+
+[Inst.NT]
+
+[Strings]
+Realtek="Realtek"
+D="Realtek PCIe GbE Family Controller"
