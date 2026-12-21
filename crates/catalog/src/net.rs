@@ -146,7 +146,7 @@ impl UreqTransport {
         // timer: pages get minutes (a trickling answer must not hold a
         // limiter slot and stall the scan for hours), packages hours.
         let agent = |body: Duration| -> ureq::Agent {
-            ureq::Agent::config_builder()
+            let config = ureq::Agent::config_builder()
                 .tls_config(tls.clone())
                 .https_only(true)
                 .max_redirects(0)
@@ -155,8 +155,12 @@ impl UreqTransport {
                 .timeout_recv_response(Some(Duration::from_secs(60)))
                 .timeout_recv_body(Some(body))
                 .user_agent(user_agent)
-                .build()
-                .into()
+                .build();
+            ureq::Agent::with_parts(
+                config,
+                ureq::unversioned::transport::DefaultConnector::default(),
+                Ipv4First,
+            )
         };
         Self {
             agent: agent(Duration::from_secs(2 * 60)),
@@ -217,6 +221,35 @@ impl Transport for UreqTransport {
             body: Box::new(body),
         })
     }
+}
+
+/// The system resolver, with IPv4 addresses tried before IPv6 ones.
+///
+/// ureq shares one connect timeout across a host's addresses (half of it to
+/// the first, a quarter to the second, …). Where DNS answers IPv6 first and
+/// the machine has no working IPv6 route, the IPv6 attempts can use up most
+/// of it, and the download fails though IPv4 works. IPv4 first costs an
+/// IPv6-only network nothing: its IPv4 attempts fail at once.
+#[derive(Debug, Default)]
+struct Ipv4First;
+
+impl ureq::unversioned::resolver::Resolver for Ipv4First {
+    fn resolve(
+        &self,
+        uri: &ureq::http::Uri,
+        config: &ureq::config::Config,
+        timeout: ureq::unversioned::transport::NextTimeout,
+    ) -> Result<ureq::unversioned::resolver::ResolvedSocketAddrs, ureq::Error> {
+        let mut addrs = ureq::unversioned::resolver::DefaultResolver::default()
+            .resolve(uri, config, timeout)?;
+        ipv4_first(&mut addrs);
+        Ok(addrs)
+    }
+}
+
+/// Moves IPv4 addresses ahead of IPv6 ones, keeping each family's order.
+fn ipv4_first(addrs: &mut [std::net::SocketAddr]) {
+    addrs.sort_by_key(std::net::SocketAddr::is_ipv6);
 }
 
 /// `bytes 100-199/200` → 100.
@@ -714,6 +747,30 @@ pub(crate) mod tests {
 
     /// Status, headers, body.
     type Canned = (u16, Vec<(String, String)>, Vec<u8>);
+
+    #[test]
+    fn ipv4_addresses_are_tried_first() {
+        let mut addrs: Vec<std::net::SocketAddr> = [
+            "[2001:db8::1]:443",
+            "192.0.2.1:443",
+            "[2001:db8::2]:443",
+            "192.0.2.2:443",
+        ]
+        .iter()
+        .map(|a| a.parse().unwrap())
+        .collect();
+        ipv4_first(&mut addrs);
+        let order: Vec<String> = addrs.iter().map(ToString::to_string).collect();
+        assert_eq!(
+            order,
+            [
+                "192.0.2.1:443",
+                "192.0.2.2:443",
+                "[2001:db8::1]:443",
+                "[2001:db8::2]:443"
+            ]
+        );
+    }
 
     /// Canned responses by `METHOD url`; records every request.
     #[derive(Debug, Default)]
