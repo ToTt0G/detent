@@ -130,7 +130,7 @@ impl PackSource {
     fn manifest_of(candidate: &Candidate) -> Result<&ManifestId, PackError> {
         match &candidate.source {
             CandidateSource::Pack { manifest_id, .. } => Ok(manifest_id),
-            CandidateSource::WindowsUpdate { .. } => Err(PackError::UnknownEntry(format!(
+            _ => Err(PackError::UnknownEntry(format!(
                 "{} is not a driver-pack candidate",
                 candidate.id
             ))),
