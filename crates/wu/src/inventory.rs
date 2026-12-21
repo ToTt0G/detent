@@ -82,11 +82,11 @@ impl DevInfoSet {
         let r = unsafe { SetupDiOpenDeviceInfoW(self.0, &wide, None, 0, Some(&raw mut data)) };
         match r {
             Ok(()) => Ok(Some(data)),
-            // ERROR_NO_SUCH_DEVINST (0xE000020B) and invalid-id errors mean "not here".
+            // ERROR_NO_SUCH_DEVINST, ERROR_INVALID_DEVINST_NAME, ERROR_INVALID_DATA: "not here".
             Err(e)
                 if matches!(
                     e.code().0.cast_unsigned(),
-                    0x800F_020B | 0x800F_0200 | 0x8007_000D
+                    0x800F_020B | 0x800F_0205 | 0x8007_000D
                 ) =>
             {
                 Ok(None)
