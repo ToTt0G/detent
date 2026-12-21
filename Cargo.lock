@@ -866,6 +866,7 @@ name = "detent-app"
 version = "0.1.0"
 dependencies = [
  "detent-core",
+ "embed-resource",
  "gpui",
  "gpui_platform",
 ]
@@ -900,6 +901,10 @@ name = "detent-ipc"
 version = "0.1.0"
 dependencies = [
  "detent-core",
+ "futures",
+ "serde",
+ "serde_json",
+ "thiserror",
 ]
 
 [[package]]

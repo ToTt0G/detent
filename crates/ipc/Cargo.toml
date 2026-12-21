@@ -1,6 +1,6 @@
 [package]
 name = "detent-ipc"
-description = "Detent UI/CLI <-> helper protocol: request/response types and framing"
+description = "Detent UI/CLI <-> helper protocol: request/response types, handshake and framing"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -10,6 +10,10 @@ publish.workspace = true
 
 [dependencies]
 detent-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+futures.workspace = true
 
 [lints]
 workspace = true
