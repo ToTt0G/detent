@@ -12,6 +12,8 @@
 //!   become `UntrustedText`, and what gets installed is checked on the PC
 //!   exactly like a driver from a pack.
 //! - [`bundle`]: unpacking a bundle zip safely and reading its manifest.
+//! - [`pairing`]: pairing and unpairing (depot, helper, settings file), for
+//!   the app and the CLI.
 //! - [`notify`]: `detent notify` (inventory, feed, one toast, a state file).
 //! - `mock` (feature `mock-depot`): a local depot for tests.
 //! - [`desktop`]: the Windows bits: the toast, the per-user scheduled task
@@ -26,6 +28,7 @@ pub mod inventory;
 #[cfg(any(test, feature = "mock-depot"))]
 pub mod mock;
 pub mod notify;
+pub mod pairing;
 pub mod source;
 
 use std::fmt;

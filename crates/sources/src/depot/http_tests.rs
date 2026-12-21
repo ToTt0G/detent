@@ -390,3 +390,91 @@ fn notify_posts_changed_inventories_and_mentions_each_offer_once() {
     assert_eq!(m.state().requests.len(), before);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn pairing_needs_the_depot_the_helper_and_the_settings_file() {
+    use super::pairing::{self, PairError};
+    use crate::settings::NvidiaChannel;
+    use std::sync::Mutex;
+
+    let m = depot_with(Vec::new(), Vec::new());
+    let dir = scratch("pairing");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("settings.json");
+    let link = PairLink::new(&m.url(), "CODE-1").unwrap();
+    let helper: Mutex<Option<(String, String)>> = Mutex::new(None);
+    let ok = |l: Option<(&str, &str)>| -> Result<(), String> {
+        *helper.lock().unwrap() = l.map(|(u, t)| (u.to_owned(), t.to_owned()));
+        Ok(())
+    };
+    let declined = |l: Option<(&str, &str)>| -> Result<(), String> {
+        if l.is_some() {
+            Err("declined".into())
+        } else {
+            Ok(())
+        }
+    };
+
+    // The helper declines: the token is revoked, nothing saved.
+    let r = pairing::pair(&link, "PC", &path, &declined);
+    assert_eq!(r, Err(PairError::Helper("declined".into())));
+    assert!(!path.exists());
+    assert!(m.state().requests.iter().any(|r| r == "DELETE /v1/device"));
+
+    // All three work.
+    {
+        let mut st = m.state();
+        st.code = Some("CODE-2".into());
+        st.token = TOKEN.into();
+    }
+    let link = PairLink::new(&m.url(), "CODE-2").unwrap();
+    let d = pairing::pair(&link, "PC", &path, &ok).unwrap();
+    assert_eq!(d.url, link.endpoint.base());
+    assert_eq!(d.token, TOKEN);
+    assert!(!d.notify);
+    assert_eq!(
+        *helper.lock().unwrap(),
+        Some((link.endpoint.base(), TOKEN.to_owned()))
+    );
+    let (s, problem) = Settings::load(&path);
+    assert!(problem.is_none());
+    assert_eq!(s.depot.as_ref().unwrap().device_id, d.device_id);
+    assert!(!s.sources.catalog && s.sources.nvidia == NvidiaChannel::Off);
+
+    // A used code: nothing changes.
+    assert!(matches!(
+        pairing::pair(&link, "PC", &path, &ok),
+        Err(PairError::Depot(DepotError::NotFound(_)))
+    ));
+
+    // Notifications on and off.
+    assert!(pairing::set_notify(&path, true).unwrap().notify);
+    assert!(Settings::load(&path).0.depot.unwrap().notify);
+
+    // Unpair: revoked, the helper forgets, switches come back.
+    let before = m.state().requests.len();
+    let u = pairing::unpair(&path, &ok).unwrap();
+    assert_eq!(u.was.unwrap().url, link.endpoint.base());
+    assert!(u.notes.is_empty(), "{:?}", u.notes);
+    assert_eq!(m.state().requests[before], "DELETE /v1/device");
+    assert_eq!(*helper.lock().unwrap(), None);
+    let s = Settings::load(&path).0;
+    assert!(s.depot.is_none() && s.sources.catalog);
+    // Again: nothing to do.
+    assert_eq!(
+        pairing::unpair(&path, &ok).unwrap(),
+        pairing::Unpaired::default()
+    );
+    assert!(pairing::set_notify(&path, true).is_err());
+
+    // A broken settings file is never overwritten.
+    std::fs::write(&path, "{ broken").unwrap();
+    m.state().code = Some("CODE-3".into());
+    let link = PairLink::new(&m.url(), "CODE-3").unwrap();
+    assert!(matches!(
+        pairing::pair(&link, "PC", &path, &ok),
+        Err(PairError::Settings(_))
+    ));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "{ broken");
+    let _ = std::fs::remove_dir_all(&dir);
+}

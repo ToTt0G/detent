@@ -29,6 +29,8 @@ pub const APP_USER_MODEL_ID: &str = "velopack.Detent";
 pub const OPEN_LINK: &str = "detent://open";
 /// The argument the scheduled task passes to `detent-app.exe`.
 pub const NOTIFY_ARG: &str = "--notify";
+/// The desktop app's file name (next to `detent.exe`).
+pub const APP_EXE: &str = "detent-app.exe";
 
 /// `s` escaped for XML text and attribute values.
 #[must_use]
