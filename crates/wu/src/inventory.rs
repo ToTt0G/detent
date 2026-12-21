@@ -25,6 +25,7 @@ use windows::{
             Properties::{
                 DEVPKEY_Device_Class, DEVPKEY_Device_ClassGuid, DEVPKEY_Device_CompatibleIds,
                 DEVPKEY_Device_DeviceDesc, DEVPKEY_Device_DriverDate, DEVPKEY_Device_DriverInfPath,
+                DEVPKEY_Device_ExtendedConfigurationIds,
                 DEVPKEY_Device_DriverProvider, DEVPKEY_Device_DriverVersion,
                 DEVPKEY_Device_FriendlyName, DEVPKEY_Device_HardwareIds,
                 DEVPKEY_Device_Manufacturer, DEVPKEY_Device_MatchingDeviceId, DEVPROPTYPE,
@@ -38,7 +39,8 @@ use windows::{
 
 use crate::{
     com::failure,
-    parse::{PropValue, RawDevice, decode_property, is_oem_inf},
+    inf::{Inf, decode, extension_infs, version_info},
+    parse::{PropValue, RawDevice, RawExtension, decode_property, is_oem_inf},
 };
 
 /// An owned device information set, destroyed on drop.
@@ -167,6 +169,10 @@ fn read(set: &DevInfoSet, data: &SP_DEVINFO_DATA, signers: &mut SignerCache) -> 
         matching_device_id: string(&DEVPKEY_Device_MatchingDeviceId),
         signer_score,
         problem_code: problem_code(data.DevInst),
+        extensions: extension_infs(&list(&DEVPKEY_Device_ExtendedConfigurationIds))
+            .into_iter()
+            .map(|name| signers.extension(&name))
+            .collect(),
     })
 }
 
@@ -264,6 +270,38 @@ impl SignerCache {
             .and_then(|dir| verify_inf(&format!("{dir}\\{key}")));
         self.scores.insert(key, s);
         s
+    }
+}
+
+impl SignerCache {
+    /// Reads an extension INF from `%windir%\INF` (provider, `DriverVer`)
+    /// and its signer score. Unreadable: just the name.
+    fn extension(&mut self, name: &str) -> RawExtension {
+        let mut out = RawExtension {
+            inf_name: name.to_owned(),
+            signer_score: self.score(name),
+            ..RawExtension::default()
+        };
+        let Some(dir) = self.inf_dir.as_deref() else {
+            return out;
+        };
+        let path = format!("{dir}\\{name}");
+        let Ok(meta) = std::fs::metadata(&path) else {
+            return out;
+        };
+        if !meta.is_file() || meta.len() > crate::inf::MAX_INF_BYTES as u64 {
+            return out;
+        }
+        if let Ok(bytes) = std::fs::read(&path) {
+            let v = version_info(&Inf::parse(&decode(&bytes)));
+            out.provider = v.provider;
+            out.date = v.date.map(|d| {
+                let (y, m, dd) = d.ymd();
+                format!("{m:02}/{dd:02}/{y:04}")
+            });
+            out.version = v.version.map(|v| v.to_string());
+        }
+        out
     }
 }
 

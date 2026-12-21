@@ -14,6 +14,9 @@
 //! | [`create_restore_point`] | `SRSetRestorePointW`, confirmed via WMI | yes |
 //! | [`set_update_hidden`] | `IUpdate::IsHidden` | yes |
 //! | [`read_device`], [`read_bound_driver`] | SetupAPI (same as the inventory) | no |
+//! | [`verify_package_signature`] | `WinVerifyTrust` (driver policy) per catalog member | no |
+//! | [`install_package`] | `SetupCopyOEMInfW` + `DiInstallDevice`, or `DiInstallDriverW` (extensions) | yes |
+//! | [`uninstall_package`] | `DiUninstallDriverW` | yes |
 //!
 //! Typical install, as the helper's `Installer` would do it:
 //!
@@ -35,8 +38,10 @@
 //! [`FailureKind::Install`]: detent_core::source::FailureKind::Install
 //! [`FailureKind::ServiceUnavailable`]: detent_core::source::FailureKind::ServiceUnavailable
 
+use std::path::PathBuf;
+
 use detent_core::{
-    device::{Device, InstalledDriver},
+    device::{Device, InstalledDriver, SignerClass},
     ids::{DeviceInstanceId, UpdateId},
     journal::RestorePointStatus,
     source::{Failure, InstallOutcome, RollbackOutcome},
@@ -133,6 +138,83 @@ pub fn set_update_hidden(
     #[cfg(not(windows))]
     {
         drop((update, revision, hidden));
+        crate::needs_windows()
+    }
+}
+
+/// Checks that every file in `members` hashes into `catalog` and that the
+/// catalog carries a valid Microsoft driver signature for this Windows
+/// version (`WinVerifyTrust`, `DRIVER_ACTION_VERIFY`). Returns the signer
+/// class read from the signing certificate's EKUs. Needs no admin rights.
+pub fn verify_package_signature(
+    catalog: PathBuf,
+    members: Vec<PathBuf>,
+) -> BoxFuture<'static, Result<SignerClass, Failure>> {
+    #[cfg(windows)]
+    return crate::on_mta_thread("verify", move || {
+        crate::package::verify_signature(&catalog, &members)
+    });
+    #[cfg(not(windows))]
+    {
+        drop((catalog, members));
+        crate::needs_windows()
+    }
+}
+
+/// How [`install_package`] installs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PackageKind {
+    /// A function driver, installed on exactly one device.
+    FunctionDriver,
+    /// An extension INF, added to the store and applied by PnP.
+    Extension,
+}
+
+/// What [`install_package`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackageInstall {
+    /// Windows asked for a restart.
+    pub reboot_required: bool,
+    /// The device afterwards, read back (`None`: no longer present).
+    pub device_after: Option<Device>,
+}
+
+/// Installs a verified, staged INF for `device` (see `package` module docs
+/// for why each API), then reads the device back.
+pub fn install_package(
+    inf: PathBuf,
+    device: DeviceInstanceId,
+    kind: PackageKind,
+) -> BoxFuture<'static, Result<PackageInstall, Failure>> {
+    #[cfg(windows)]
+    return crate::on_mta_thread("install-package", move || {
+        let reboot = match kind {
+            PackageKind::FunctionDriver => crate::package::install_on_device(&inf, &device)?.0,
+            PackageKind::Extension => crate::package::install_extension(&inf)?,
+        };
+        Ok(PackageInstall {
+            reboot_required: reboot,
+            device_after: crate::privileged::read_device(&device)?,
+        })
+    });
+    #[cfg(not(windows))]
+    {
+        drop((inf, device, kind));
+        crate::needs_windows()
+    }
+}
+
+/// Removes a third-party package (`oemNN.inf`) from the devices that use it
+/// and from the driver store (`DiUninstallDriverW`): how an extension
+/// driver Detent added is undone. Returns whether a restart is needed.
+pub fn uninstall_package(published_inf: String) -> BoxFuture<'static, Result<bool, Failure>> {
+    #[cfg(windows)]
+    return crate::on_mta_thread("uninstall-package", move || {
+        crate::package::uninstall_package(&published_inf)
+    });
+    #[cfg(not(windows))]
+    {
+        drop(published_inf);
         crate::needs_windows()
     }
 }

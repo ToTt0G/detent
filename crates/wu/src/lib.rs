@@ -10,6 +10,7 @@
 //! | [`helper`] | install a WUA update by id, `DiRollbackDriver`, read back the bound driver, restore point, hide an update | **yes** (except reads) |
 //! | [`diag`] | raw records for `wu-probe` and test fixtures | no |
 //! | [`parse`] | all pure decoding and mapping, unit-tested on any OS | – |
+//! | [`inf`] | a small INF reader: `[Version]`, source files, extension ids | – |
 //!
 //! ## Threads and COM
 //!
@@ -44,6 +45,7 @@
 
 pub mod diag;
 pub mod helper;
+pub mod inf;
 pub mod parse;
 mod source;
 
@@ -51,6 +53,8 @@ mod source;
 mod com;
 #[cfg(windows)]
 mod inventory;
+#[cfg(windows)]
+mod package;
 #[cfg(windows)]
 mod privileged;
 #[cfg(windows)]

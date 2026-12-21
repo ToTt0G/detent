@@ -376,6 +376,25 @@ pub struct RawDevice {
     pub signer_score: Option<u32>,
     /// `CM_PROB_*` if CfgMgr reports `DN_HAS_PROBLEM`.
     pub problem_code: Option<u32>,
+    /// Extension INFs applied to the device
+    /// (`DEVPKEY_Device_ExtendedConfigurationIds`), read from `%windir%\INF`.
+    pub extensions: Vec<RawExtension>,
+}
+
+/// One extension INF applied to a device, as read from the INF itself.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RawExtension {
+    /// Published name, e.g. `oem77.inf`.
+    pub inf_name: String,
+    /// `[Version] Provider`.
+    pub provider: Option<String>,
+    /// `DriverVer` date as written (`MM/DD/YYYY`).
+    pub date: Option<String>,
+    /// `DriverVer` version.
+    pub version: Option<String>,
+    /// `SetupVerifyInfFileW` signer score.
+    pub signer_score: Option<u32>,
 }
 
 /// Why a raw device was left out of the inventory.
@@ -429,7 +448,23 @@ pub fn device_from_raw(raw: &RawDevice) -> Result<Device, SkippedDevice> {
             .map(UntrustedText::new),
         installed: None,
         problem_code: raw.problem_code.filter(|&p| p != 0),
-        extensions: Vec::new(),
+        extensions: raw
+            .extensions
+            .iter()
+            .filter(|e| !e.inf_name.is_empty())
+            .map(|e| InstalledDriver {
+                inf_name: e.inf_name.to_ascii_lowercase(),
+                provider: e.provider.clone().unwrap_or_default(),
+                version: e.version.as_deref().and_then(|v| v.trim().parse().ok()),
+                date: e.date.as_deref().and_then(|d| DriverDate::parse(d).ok()),
+                signer: if is_oem_inf(&e.inf_name) {
+                    e.signer_score.map_or(SignerClass::Unknown, signer_from_score)
+                } else {
+                    SignerClass::Inbox
+                },
+                match_rank: None,
+            })
+            .collect(),
     };
     device.installed = raw
         .inf_name
@@ -457,6 +492,29 @@ pub fn device_from_raw(raw: &RawDevice) -> Result<Device, SkippedDevice> {
             }
         });
     Ok(device)
+}
+
+/// `szOID_WHQL_CRYPTO`: Windows Hardware Driver Verification (WHQL).
+pub const OID_WHQL: &str = "1.3.6.1.4.1.311.10.3.5";
+/// `szOID_ATTEST_WHQL_CRYPTO`: Windows Hardware Driver Attested Verification.
+pub const OID_ATTESTED: &str = "1.3.6.1.4.1.311.10.3.5.1";
+/// `szOID_NT5_CRYPTO`: Windows System Component Verification (inbox).
+pub const OID_WINDOWS: &str = "1.3.6.1.4.1.311.10.3.6";
+
+/// The signer class the EKU OIDs of the certificate that signed a driver
+/// catalog name. `Unknown` when it names none of Microsoft's driver EKUs.
+#[must_use]
+pub fn signer_from_ekus(oids: &[String]) -> SignerClass {
+    let has = |o: &str| oids.iter().any(|x| x == o);
+    if has(OID_WINDOWS) {
+        SignerClass::Inbox
+    } else if has(OID_WHQL) {
+        SignerClass::Whql
+    } else if has(OID_ATTESTED) {
+        SignerClass::Attestation
+    } else {
+        SignerClass::Unknown
+    }
 }
 
 /// `InstallationRebootBehavior` values.
@@ -864,6 +922,22 @@ mod tests {
         assert_eq!(
             restore_point_description("Detent\n: 3 drivers"),
             "Detent: 3 drivers"
+        );
+    }
+
+    #[test]
+    fn signer_classes_from_certificate_ekus() {
+        let v = |o: &[&str]| o.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        assert_eq!(
+            signer_from_ekus(&v(&["1.3.6.1.5.5.7.3.3", OID_WHQL])),
+            SignerClass::Whql
+        );
+        assert_eq!(signer_from_ekus(&v(&[OID_ATTESTED])), SignerClass::Attestation);
+        assert_eq!(signer_from_ekus(&v(&[OID_WINDOWS, OID_WHQL])), SignerClass::Inbox);
+        assert_eq!(
+            signer_from_ekus(&v(&["1.3.6.1.5.5.7.3.3"])),
+            SignerClass::Unknown,
+            "plain code signing is not a driver signature"
         );
     }
 }

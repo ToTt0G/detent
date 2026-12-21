@@ -1,0 +1,440 @@
+//! Driver packages the helper downloaded and extracted itself (Microsoft
+//! Update Catalog, NVIDIA, driver packs): signature checks and installs
+//! (Windows only; public wrappers in [`crate::helper`]).
+//!
+//! # Signature ([`verify_signature`])
+//!
+//! `WinVerifyTrust` with the **driver** policy (`DRIVER_ACTION_VERIFY`) on
+//! the package's own `.cat` *for every member*: the INF and every file its
+//! `[SourceDisksFiles]` name. For each file we hash it the way the catalog
+//! does (`CryptCATAdminCalcHashFromFileHandle2`, SHA-256 first, then SHA-1
+//! for older catalogs) and ask WinVerifyTrust to check that the hash is a
+//! member of that catalog *and* that the catalog carries a valid Microsoft
+//! driver signature for this Windows version (`DRIVER_VER_INFO` with the
+//! running OS version and build). The signer class is then computed from
+//! the signer certificate Windows returns (its EKUs: WHQL, attestation, or
+//! Windows component), never taken from the candidate.
+//!
+//! # Install ([`install_on_device`], [`install_extension`])
+//!
+//! - **Function driver for one device** (the device Detent listed):
+//!   `SetupCopyOEMInfW` stages the package into the driver store (Windows
+//!   validates the signature again and assigns `oemNN.inf`), then the
+//!   published INF's driver node for *that* device is built
+//!   (`DI_ENUMSINGLEINF`) and installed with `DiInstallDevice`. We do not use
+//!   `UpdateDriverForPlugAndPlayDevicesW`: it updates *every* device with the
+//!   hardware id (including identical devices the user skipped) and silently
+//!   does nothing when Windows ranks the current driver higher.
+//! - **Extension INF** (`Class=Extension`): `DiInstallDriverW` adds the
+//!   package to the store and lets PnP apply it to the devices it matches.
+//!   An extension is never selected as a device's driver node, so
+//!   `DiInstallDevice` cannot apply it; extensions are additive and only
+//!   apply where their hardware ids match (the helper has checked the
+//!   device is one of them).
+//!
+//! Undo: a function driver goes back with `DiRollbackDriver`
+//! (`privileged::rollback_driver`); an extension is removed with
+//! [`uninstall_package`] (`DiUninstallDriverW` on its published INF), after
+//! which PnP re-evaluates the device without it.
+
+use std::{os::windows::io::AsRawHandle, path::Path};
+
+use detent_core::{
+    device::SignerClass,
+    ids::DeviceInstanceId,
+    source::{Failure, FailureKind},
+};
+use windows::{
+    Win32::{
+        Devices::DeviceAndDriverInstallation::{
+            DIIDFLAG_NOFINISHINSTALLUI, DiInstallDevice, DiInstallDriverW, DiUninstallDriverW,
+            DI_ENUMSINGLEINF, DI_QUIETINSTALL, SP_COPY_STYLE, SP_DEVINSTALL_PARAMS_W,
+            SP_DRVINFO_DATA_V2_W, SPDIT_COMPATDRIVER, SPOST_PATH, SetupCopyOEMInfW,
+            SetupDiBuildDriverInfoList, SetupDiGetDeviceInstallParamsW,
+            SetupDiGetSelectedDriverW, SetupDiSelectBestCompatDrv,
+            SetupDiSetDeviceInstallParamsW, DIINSTALLDRIVER_FLAGS, DIUNINSTALLDRIVER_FLAGS,
+        },
+        Foundation::{HANDLE, HWND},
+        Security::{
+            Cryptography::{
+                CERT_CONTEXT, CTL_USAGE, CertFreeCertificateContext, CertGetEnhancedKeyUsage,
+                Catalog::{
+                    CryptCATAdminAcquireContext2, CryptCATAdminCalcHashFromFileHandle2,
+                    CryptCATAdminReleaseContext,
+                },
+            },
+            WinTrust::{
+                DRIVER_ACTION_VERIFY, DRIVER_VER_INFO, DRIVER_VER_MAJORMINOR,
+                WINTRUST_CATALOG_INFO, WINTRUST_DATA, WINTRUST_DATA_0, WTD_CHOICE_CATALOG,
+                WTD_REVOKE_NONE, WTD_STATEACTION_CLOSE, WTD_STATEACTION_VERIFY, WTD_UI_NONE,
+                WinVerifyTrust,
+            },
+        },
+        System::SystemInformation::{GetVersionExW, OSVERSIONINFOW},
+    },
+    core::{BOOL, HSTRING, PCWSTR},
+};
+
+use crate::{com::failure, inventory::DevInfoSet};
+
+fn verification(msg: impl Into<String>) -> Failure {
+    Failure::new(FailureKind::Verification, msg, false)
+}
+
+/// Running OS major/minor/build (kernel's view, not the manifest's).
+fn os_version() -> (u32, u32, u32) {
+    let mut v = OSVERSIONINFOW {
+        dwOSVersionInfoSize: u32::try_from(size_of::<OSVERSIONINFOW>()).unwrap_or(0),
+        ..Default::default()
+    };
+    // RtlGetVersion would ignore manifests; the helper's manifest declares
+    // Windows 10/11 support, so GetVersionExW reports the real 10.0.build.
+    // SAFETY: `v` is initialized with its size and outlives the call.
+    #[allow(deprecated)]
+    let ok = unsafe { GetVersionExW(&raw mut v) }.is_ok();
+    if ok {
+        (v.dwMajorVersion, v.dwMinorVersion, v.dwBuildNumber)
+    } else {
+        (10, 0, 0)
+    }
+}
+
+/// An open `CryptCATAdmin` context for one hash algorithm.
+struct CatAdmin(isize);
+
+impl Drop for CatAdmin {
+    fn drop(&mut self) {
+        // SAFETY: acquired by CryptCATAdminAcquireContext2, released once.
+        let _ = unsafe { CryptCATAdminReleaseContext(self.0, 0) };
+    }
+}
+
+impl CatAdmin {
+    fn new(alg: &str) -> Result<Self, Failure> {
+        let mut h = 0isize;
+        let alg = HSTRING::from(alg);
+        let subsystem = DRIVER_ACTION_VERIFY;
+        // SAFETY: valid out-pointer and GUID; the algorithm name outlives the call.
+        unsafe {
+            CryptCATAdminAcquireContext2(
+                &raw mut h,
+                Some(&raw const subsystem),
+                &alg,
+                None,
+                None,
+            )
+        }
+        .map_err(failure("preparing the signature check"))?;
+        Ok(Self(h))
+    }
+
+    fn hash(&self, file: &std::fs::File) -> Result<Vec<u8>, Failure> {
+        let handle = HANDLE(file.as_raw_handle());
+        let mut len = 0u32;
+        // SAFETY: size query on an open file handle.
+        let _ = unsafe { CryptCATAdminCalcHashFromFileHandle2(self.0, handle, &raw mut len, None, None) };
+        if len == 0 || len > 64 {
+            return Err(verification("could not hash a package file"));
+        }
+        let mut buf = vec![0u8; len as usize];
+        // SAFETY: the buffer has the size Windows asked for.
+        unsafe {
+            CryptCATAdminCalcHashFromFileHandle2(
+                self.0,
+                handle,
+                &raw mut len,
+                Some(buf.as_mut_ptr()),
+                None,
+            )
+        }
+        .map_err(failure("hashing a package file"))?;
+        buf.truncate(len as usize);
+        Ok(buf)
+    }
+}
+
+fn hex_upper(b: &[u8]) -> String {
+    use std::fmt::Write as _;
+    b.iter().fold(String::with_capacity(b.len() * 2), |mut s, x| {
+        let _ = write!(s, "{x:02X}");
+        s
+    })
+}
+
+/// The EKU OIDs of a certificate.
+fn ekus(cert: *const CERT_CONTEXT) -> Vec<String> {
+    let mut len = 0u32;
+    // SAFETY: size query; `cert` comes from WinVerifyTrust and is live.
+    if unsafe { CertGetEnhancedKeyUsage(cert, 0, None, &raw mut len) }.is_err() || len == 0 {
+        return Vec::new();
+    }
+    // Aligned buffer for a CTL_USAGE followed by its OID pointers/strings.
+    let words = (len as usize).div_ceil(size_of::<usize>());
+    let mut buf = vec![0usize; words];
+    let usage = buf.as_mut_ptr().cast::<CTL_USAGE>();
+    // SAFETY: the buffer holds `len` bytes, suitably aligned.
+    if unsafe { CertGetEnhancedKeyUsage(cert, 0, Some(usage), &raw mut len) }.is_err() {
+        return Vec::new();
+    }
+    // SAFETY: Windows filled a CTL_USAGE whose pointers point into `buf`.
+    let usage = unsafe { &*usage };
+    (0..usage.cUsageIdentifier as usize)
+        .filter_map(|i| {
+            // SAFETY: `i` < cUsageIdentifier; each entry is a NUL-terminated ANSI OID.
+            let p = unsafe { *usage.rgpszUsageIdentifier.add(i) };
+            // SAFETY: as above.
+            unsafe { p.to_string() }.ok()
+        })
+        .collect()
+}
+
+/// Checks that `member` hashes into `catalog` and that the catalog has a
+/// valid Microsoft driver signature for this OS. Returns the signer class
+/// from the signer certificate.
+fn verify_member(catalog: &Path, member: &Path) -> Result<SignerClass, Failure> {
+    let file = std::fs::File::open(member).map_err(|e| {
+        verification(format!("{} could not be read: {e}", member.display()))
+    })?;
+    let name = member
+        .file_name()
+        .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+    let (major, minor, build) = os_version();
+    let cat = HSTRING::from(catalog.as_os_str());
+    let path = HSTRING::from(member.as_os_str());
+    let mut last = 0i32;
+    for alg in ["SHA256", "SHA1"] {
+        let admin = CatAdmin::new(alg)?;
+        let mut hash = admin.hash(&file)?;
+        let tag = HSTRING::from(hex_upper(&hash));
+        let mut cat_info = WINTRUST_CATALOG_INFO {
+            cbStruct: u32::try_from(size_of::<WINTRUST_CATALOG_INFO>()).unwrap_or(0),
+            pcwszCatalogFilePath: PCWSTR(cat.as_ptr()),
+            pcwszMemberTag: PCWSTR(tag.as_ptr()),
+            pcwszMemberFilePath: PCWSTR(path.as_ptr()),
+            hMemberFile: HANDLE(file.as_raw_handle()),
+            pbCalculatedFileHash: hash.as_mut_ptr(),
+            cbCalculatedFileHash: u32::try_from(hash.len()).unwrap_or(0),
+            hCatAdmin: admin.0,
+            ..Default::default()
+        };
+        let mut ver = DRIVER_VER_INFO {
+            cbStruct: u32::try_from(size_of::<DRIVER_VER_INFO>()).unwrap_or(0),
+            dwPlatform: 2, // VER_PLATFORM_WIN32_NT
+            dwVersion: 2,  // OS version and build range below are set
+            sOSVersionLow: DRIVER_VER_MAJORMINOR {
+                dwMajor: major,
+                dwMinor: minor,
+            },
+            sOSVersionHigh: DRIVER_VER_MAJORMINOR {
+                dwMajor: major,
+                dwMinor: minor,
+            },
+            dwBuildNumberLow: build,
+            dwBuildNumberHigh: build,
+            ..Default::default()
+        };
+        let mut data = WINTRUST_DATA {
+            cbStruct: u32::try_from(size_of::<WINTRUST_DATA>()).unwrap_or(0),
+            pPolicyCallbackData: (&raw mut ver).cast(),
+            dwUIChoice: WTD_UI_NONE,
+            fdwRevocationChecks: WTD_REVOKE_NONE,
+            dwUnionChoice: WTD_CHOICE_CATALOG,
+            Anonymous: WINTRUST_DATA_0 {
+                pCatalog: &raw mut cat_info,
+            },
+            dwStateAction: WTD_STATEACTION_VERIFY,
+            ..Default::default()
+        };
+        let mut action = DRIVER_ACTION_VERIFY;
+        // SAFETY: every pointer in `data` (catalog info, strings, hash,
+        // version info) lives until after the CLOSE call below.
+        let status = unsafe {
+            WinVerifyTrust(HWND::default(), &raw mut action, (&raw mut data).cast())
+        };
+        let signer = if status == 0 && !ver.pcSignerCertContext.is_null() {
+            Some(crate::parse::signer_from_ekus(&ekus(ver.pcSignerCertContext)))
+        } else {
+            None
+        };
+        if !ver.pcSignerCertContext.is_null() {
+            // SAFETY: WinVerifyTrust handed us this reference.
+            let _ = unsafe { CertFreeCertificateContext(Some(ver.pcSignerCertContext)) };
+        }
+        data.dwStateAction = WTD_STATEACTION_CLOSE;
+        // SAFETY: closes the state opened by the VERIFY call above.
+        let _ = unsafe {
+            WinVerifyTrust(HWND::default(), &raw mut action, (&raw mut data).cast())
+        };
+        if status == 0 {
+            return Ok(signer.unwrap_or(SignerClass::Unknown));
+        }
+        last = status;
+    }
+    let code = u32::from_ne_bytes(last.to_ne_bytes());
+    Err(verification(match code {
+        // TRUST_E_NOSIGNATURE, CRYPT_E_NOT_FOUND-like "not a member" results.
+        0x800B_0100 | 0x8009_2004 | 0x800B_0003 => format!(
+            "{name} is not covered by the package's signed catalog (0x{code:08X})"
+        ),
+        0x800B_0109 => format!(
+            "the package's catalog is not signed by Microsoft for drivers (0x{code:08X})"
+        ),
+        0xE000_0244 | 0x800B_0101 => format!(
+            "the package's signature is not valid for this Windows version (0x{code:08X})"
+        ),
+        _ => format!("{name}: the driver signature check failed (0x{code:08X})"),
+    }))
+}
+
+/// Verifies every member against `catalog` (see the module docs). All
+/// members must pass, and they must all name the same signer class.
+pub(crate) fn verify_signature(catalog: &Path, members: &[std::path::PathBuf]) -> Result<SignerClass, Failure> {
+    if members.is_empty() {
+        return Err(verification("the package names no files to check"));
+    }
+    let mut class: Option<SignerClass> = None;
+    for m in members {
+        let c = verify_member(catalog, m)?;
+        match class {
+            None => class = Some(c),
+            Some(prev) if prev == c => {}
+            Some(_) => {
+                return Err(verification(
+                    "the package's files carry different signatures",
+                ));
+            }
+        }
+    }
+    Ok(class.unwrap_or(SignerClass::Unknown))
+}
+
+/// Stages `inf` into the driver store. Returns the published INF's full
+/// path (`C:\Windows\INF\oemNN.inf`).
+fn stage(inf: &Path) -> Result<String, Failure> {
+    let src = HSTRING::from(inf.as_os_str());
+    let mut dest = [0u16; 520];
+    let mut needed = 0u32;
+    // SAFETY: `src` and `dest` outlive the call; no media location.
+    unsafe {
+        SetupCopyOEMInfW(
+            &src,
+            PCWSTR::null(),
+            SPOST_PATH,
+            SP_COPY_STYLE(0),
+            Some(&mut dest),
+            Some(&raw mut needed),
+            None,
+        )
+    }
+    .map_err(failure("adding the driver to Windows' driver store"))?;
+    let n = dest.iter().position(|&c| c == 0).unwrap_or(dest.len());
+    Ok(String::from_utf16_lossy(&dest[..n]))
+}
+
+/// Installs the function driver in `inf` on exactly `device` (see the
+/// module docs). Returns whether Windows asked for a restart and the
+/// published INF name.
+pub(crate) fn install_on_device(
+    inf: &Path,
+    device: &DeviceInstanceId,
+) -> Result<(bool, String), Failure> {
+    let published = stage(inf)?;
+    let set = DevInfoSet::empty()?;
+    let mut data = set
+        .open(device)?
+        .ok_or_else(|| Failure::new(FailureKind::Policy, "the device is not present", false))?;
+    let f = failure("choosing the new driver for the device");
+    let mut params = SP_DEVINSTALL_PARAMS_W {
+        cbSize: u32::try_from(size_of::<SP_DEVINSTALL_PARAMS_W>()).unwrap_or(0),
+        ..Default::default()
+    };
+    // SAFETY: valid set and element; `params` has cbSize.
+    unsafe { SetupDiGetDeviceInstallParamsW(set.0, Some(&raw const data), &raw mut params) }
+        .map_err(&f)?;
+    let wide: Vec<u16> = published.encode_utf16().collect();
+    if wide.len() >= params.DriverPath.len() {
+        return Err(Failure::new(FailureKind::Install, "driver path too long", false));
+    }
+    params.DriverPath = [0; 260];
+    params.DriverPath[..wide.len()].copy_from_slice(&wide);
+    params.Flags |= DI_ENUMSINGLEINF | DI_QUIETINSTALL;
+    // SAFETY: as above.
+    unsafe { SetupDiSetDeviceInstallParamsW(set.0, Some(&raw const data), &raw const params) }
+        .map_err(&f)?;
+    // SAFETY: builds the driver list from that one INF for this device.
+    unsafe { SetupDiBuildDriverInfoList(set.0, Some(&raw mut data), SPDIT_COMPATDRIVER) }
+        .map_err(&f)?;
+    // SAFETY: picks the best node from the list just built.
+    unsafe { SetupDiSelectBestCompatDrv(set.0, Some(&raw mut data)) }.map_err(|_| {
+        Failure::new(
+            FailureKind::Install,
+            "the new driver does not match this device",
+            false,
+        )
+    })?;
+    let mut drv = SP_DRVINFO_DATA_V2_W {
+        cbSize: u32::try_from(size_of::<SP_DRVINFO_DATA_V2_W>()).unwrap_or(0),
+        ..Default::default()
+    };
+    // SAFETY: a driver was selected above; `drv` has cbSize.
+    unsafe { SetupDiGetSelectedDriverW(set.0, Some(&raw const data), &raw mut drv) }.map_err(&f)?;
+    let mut reboot = BOOL(0);
+    // SAFETY: valid set, element and driver node; no window; quiet.
+    unsafe {
+        DiInstallDevice(
+            None,
+            set.0,
+            &raw const data,
+            Some(&raw const drv),
+            DIIDFLAG_NOFINISHINSTALLUI,
+            Some(&raw mut reboot),
+        )
+    }
+    .map_err(failure("installing the driver"))?;
+    let name = Path::new(&published)
+        .file_name()
+        .map_or(published.clone(), |n| n.to_string_lossy().into_owned());
+    Ok((reboot.as_bool(), name.to_ascii_lowercase()))
+}
+
+/// Adds the extension INF to the store and lets PnP apply it. Returns
+/// whether Windows asked for a restart.
+pub(crate) fn install_extension(inf: &Path) -> Result<bool, Failure> {
+    let path = HSTRING::from(inf.as_os_str());
+    let mut reboot = BOOL(0);
+    // SAFETY: the path outlives the call; no window.
+    unsafe { DiInstallDriverW(None, &path, DIINSTALLDRIVER_FLAGS(0), Some(&raw mut reboot)) }
+        .map_err(failure("installing the extension driver"))?;
+    Ok(reboot.as_bool())
+}
+
+/// Removes a published package (`oemNN.inf`) from the devices using it and
+/// from the driver store.
+pub(crate) fn uninstall_package(published: &str) -> Result<bool, Failure> {
+    let ok = published.len() > 7
+        && published.to_ascii_lowercase().starts_with("oem")
+        && published.to_ascii_lowercase().ends_with(".inf")
+        && published[3..published.len() - 4].bytes().all(|b| b.is_ascii_digit());
+    if !ok {
+        return Err(Failure::new(
+            FailureKind::Policy,
+            "only third-party (oemNN.inf) packages can be removed",
+            false,
+        ));
+    }
+    let mut buf = [0u16; 512];
+    // SAFETY: the buffer is live; its length is passed by the wrapper.
+    let n = unsafe {
+        windows::Win32::System::SystemInformation::GetSystemWindowsDirectoryW(Some(&mut buf))
+    } as usize;
+    if n == 0 || n >= buf.len() {
+        return Err(Failure::new(FailureKind::Other, "no Windows folder", false));
+    }
+    let full = format!("{}\\INF\\{published}", String::from_utf16_lossy(&buf[..n]));
+    let path = HSTRING::from(full);
+    let mut reboot = BOOL(0);
+    // SAFETY: as above.
+    unsafe { DiUninstallDriverW(None, &path, DIUNINSTALLDRIVER_FLAGS(0), Some(&raw mut reboot)) }
+        .map_err(failure("removing the driver package"))?;
+    Ok(reboot.as_bool())
+}

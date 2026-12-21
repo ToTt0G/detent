@@ -1,0 +1,468 @@
+//! A small, defensive INF reader for what the helper and the inventory need
+//! from an INF they did not index themselves:
+//!
+//! - [`version_info`]: `[Version]`'s `Provider`, `DriverVer`, `Class`,
+//!   `ClassGuid` and `CatalogFile*` (with `%strkey%` substitution from
+//!   `[Strings]`), e.g. for an extension INF already in `%windir%\INF`;
+//! - [`source_files`]: every file the package's `[SourceDisksFiles]`
+//!   sections name for x64, with its folder from `[SourceDisksNames]`, so
+//!   the helper can check each one hashes into the signed catalog;
+//! - [`extension_infs`]: the INF names in a device's
+//!   `DEVPKEY_Device_ExtendedConfigurationIds`.
+//!
+//! Pure functions over bytes; unit-tested on any OS. INF files are untrusted
+//! input: sizes are capped, unknown syntax is skipped, nothing is executed.
+
+use detent_core::{
+    device::EXTENSION_CLASS_GUID,
+    ids::ClassGuid,
+    version::{DriverDate, DriverVersion},
+};
+
+/// Largest INF we read (real ones are well under 2 MiB).
+pub const MAX_INF_BYTES: usize = 8 * 1024 * 1024;
+/// Most files [`source_files`] returns.
+pub const MAX_SOURCE_FILES: usize = 20_000;
+
+/// INF bytes as text: UTF-16LE with a BOM, UTF-8 (BOM optional), otherwise
+/// Latin-1 (the ANSI code page; only display strings are non-ASCII).
+#[must_use]
+pub fn decode(bytes: &[u8]) -> String {
+    let bytes = &bytes[..bytes.len().min(MAX_INF_BYTES)];
+    if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+        let units: Vec<u16> = rest
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
+            .collect();
+        return String::from_utf16_lossy(&units);
+    }
+    let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    match std::str::from_utf8(bytes) {
+        Ok(s) => s.to_owned(),
+        Err(_) => bytes.iter().map(|&b| char::from(b)).collect(),
+    }
+}
+
+/// One `key = value` (or bare) line of a section.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Line {
+    /// The key (before `=`), unquoted and trimmed; `None` for a bare line.
+    pub key: Option<String>,
+    /// The comma-separated values, unquoted and trimmed.
+    pub values: Vec<String>,
+}
+
+/// Parsed sections, in file order; names keep their case (compare with
+/// [`Inf::section`], which ignores it).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Inf {
+    sections: Vec<(String, Vec<Line>)>,
+}
+
+/// Splits on `sep` outside double quotes, dropping a `;` comment outside quotes.
+fn split_unquoted(s: &str, sep: char) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut quoted = false;
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' if quoted && chars.peek() == Some(&'"') => {
+                cur.push('"');
+                chars.next();
+            }
+            '"' => quoted = !quoted,
+            ';' if !quoted => break,
+            c if c == sep && !quoted => out.push(std::mem::take(&mut cur).trim().to_owned()),
+            c => cur.push(c),
+        }
+    }
+    out.push(cur.trim().to_owned());
+    out
+}
+
+/// Where the first `=` outside quotes is.
+fn eq_outside_quotes(s: &str) -> Option<usize> {
+    let mut quoted = false;
+    for (i, c) in s.char_indices() {
+        match c {
+            '"' => quoted = !quoted,
+            ';' if !quoted => return None,
+            '=' if !quoted => return Some(i),
+            _ => {}
+        }
+    }
+    None
+}
+
+impl Inf {
+    /// Parses INF text. Line continuations (`\` at the end) are joined.
+    #[must_use]
+    pub fn parse(text: &str) -> Self {
+        let mut sections: Vec<(String, Vec<Line>)> = Vec::new();
+        let mut pending = String::new();
+        for raw in text.lines() {
+            let raw = raw.trim_end_matches('\r');
+            if let Some(stripped) = raw.trim_end().strip_suffix('\\') {
+                pending.push_str(stripped);
+                continue;
+            }
+            pending.push_str(raw);
+            let line = std::mem::take(&mut pending);
+            let t = line.trim();
+            if t.is_empty() || t.starts_with(';') {
+                continue;
+            }
+            if let Some(rest) = t.strip_prefix('[') {
+                if let Some(end) = rest.find(']') {
+                    sections.push((rest[..end].trim().to_owned(), Vec::new()));
+                }
+                continue;
+            }
+            let Some((_, lines)) = sections.last_mut() else {
+                continue;
+            };
+            let (key, value) = match eq_outside_quotes(t) {
+                Some(i) => (
+                    split_unquoted(&t[..i], '\u{0}').into_iter().next(),
+                    &t[i + 1..],
+                ),
+                None => (None, t),
+            };
+            lines.push(Line {
+                key: key.filter(|k| !k.is_empty()),
+                values: split_unquoted(value, ','),
+            });
+        }
+        Self { sections }
+    }
+
+    /// The lines of every section named `name` (case-insensitive; INF
+    /// sections with the same name merge).
+    pub fn section<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a Line> + 'a {
+        self.sections
+            .iter()
+            .filter(move |(n, _)| n.eq_ignore_ascii_case(name))
+            .flat_map(|(_, l)| l.iter())
+    }
+
+    /// The first value of `key` in `section`, `%strkey%` substituted.
+    #[must_use]
+    pub fn value(&self, section: &str, key: &str) -> Option<String> {
+        self.section(section)
+            .find(|l| l.key.as_deref().is_some_and(|k| k.eq_ignore_ascii_case(key)))
+            .and_then(|l| l.values.first())
+            .map(|v| self.substitute(v))
+    }
+
+    /// All values of `key` in `section`, substituted.
+    #[must_use]
+    pub fn values(&self, section: &str, key: &str) -> Option<Vec<String>> {
+        self.section(section)
+            .find(|l| l.key.as_deref().is_some_and(|k| k.eq_ignore_ascii_case(key)))
+            .map(|l| l.values.iter().map(|v| self.substitute(v)).collect())
+    }
+
+    /// Replaces `%key%` tokens with their `[Strings]` value (any
+    /// `[Strings.<lang>]` too, the undecorated section first). `%%` is a
+    /// literal `%`. Unknown keys stay as they are.
+    #[must_use]
+    pub fn substitute(&self, s: &str) -> String {
+        let mut out = String::new();
+        let mut rest = s;
+        while let Some(start) = rest.find('%') {
+            out.push_str(&rest[..start]);
+            let after = &rest[start + 1..];
+            let Some(end) = after.find('%') else {
+                out.push_str(&rest[start..]);
+                return out;
+            };
+            let key = &after[..end];
+            if key.is_empty() {
+                out.push('%');
+            } else if let Some(v) = self.string(key) {
+                out.push_str(&v);
+            } else {
+                out.push('%');
+                out.push_str(key);
+                out.push('%');
+            }
+            rest = &after[end + 1..];
+        }
+        out.push_str(rest);
+        out
+    }
+
+    fn string(&self, key: &str) -> Option<String> {
+        let find = |exact: bool| {
+            self.sections
+                .iter()
+                .filter(|(n, _)| {
+                    let n = n.to_ascii_lowercase();
+                    if exact {
+                        n == "strings"
+                    } else {
+                        n.starts_with("strings.")
+                    }
+                })
+                .flat_map(|(_, l)| l.iter())
+                .find(|l| l.key.as_deref().is_some_and(|k| k.eq_ignore_ascii_case(key)))
+                .and_then(|l| l.values.first().cloned())
+        };
+        find(true).or_else(|| find(false))
+    }
+}
+
+/// What `[Version]` says.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct VersionInfo {
+    /// `Provider`.
+    pub provider: Option<String>,
+    /// `DriverVer` date.
+    pub date: Option<DriverDate>,
+    /// `DriverVer` version.
+    pub version: Option<DriverVersion>,
+    /// `Class`.
+    pub class: Option<String>,
+    /// `ClassGuid`.
+    pub class_guid: Option<ClassGuid>,
+    /// `CatalogFile.NTamd64`, else `CatalogFile.NT`, else `CatalogFile`.
+    pub catalog: Option<String>,
+}
+
+impl VersionInfo {
+    /// `Class=Extension` (by GUID, or by name when the GUID is missing).
+    #[must_use]
+    pub fn is_extension(&self) -> bool {
+        match &self.class_guid {
+            Some(g) => g.as_str() == EXTENSION_CLASS_GUID,
+            None => self
+                .class
+                .as_deref()
+                .is_some_and(|c| c.eq_ignore_ascii_case("Extension")),
+        }
+    }
+}
+
+/// Reads `[Version]`.
+#[must_use]
+pub fn version_info(inf: &Inf) -> VersionInfo {
+    let get = |k: &str| {
+        inf.value("Version", k)
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty())
+    };
+    let driver_ver = inf.values("Version", "DriverVer").unwrap_or_default();
+    let date = driver_ver
+        .first()
+        .and_then(|d| DriverDate::parse(d.trim()).ok());
+    let version = driver_ver.get(1).and_then(|v| v.trim().parse().ok());
+    VersionInfo {
+        provider: get("Provider"),
+        date,
+        version,
+        class: get("Class"),
+        class_guid: get("ClassGuid").and_then(|g| ClassGuid::new(g).ok()),
+        catalog: get("CatalogFile.NTamd64")
+            .or_else(|| get("CatalogFile.NT"))
+            .or_else(|| get("CatalogFile")),
+    }
+}
+
+/// `a\b\..\c` style folder text → safe relative components, or `None` if it
+/// tries to leave the package (`..`, a drive, a root).
+fn safe_components(s: &str) -> Option<Vec<String>> {
+    let mut out = Vec::new();
+    for part in s.split(['\\', '/']) {
+        let part = part.trim();
+        match part {
+            "" | "." => {}
+            ".." => return None,
+            p if p.contains(':') => return None,
+            p => out.push(p.to_owned()),
+        }
+    }
+    Some(out)
+}
+
+/// The files `[SourceDisksFiles]` and `[SourceDisksFiles.amd64]` name, as
+/// package-relative paths (components), joined with their disk's folder
+/// from `[SourceDisksNames(.amd64)]` and the optional subdirectory. Entries
+/// that would leave the package are an error (`Err(name)`): a signed
+/// package never needs them.
+pub fn source_files(inf: &Inf) -> Result<Vec<Vec<String>>, String> {
+    let disk_path = |id: &str| -> Option<String> {
+        ["SourceDisksNames.amd64", "SourceDisksNames"]
+            .iter()
+            .find_map(|sec| {
+                inf.section(sec)
+                    .find(|l| l.key.as_deref().is_some_and(|k| k.trim() == id))
+                    .map(|l| l.values.get(3).map(|p| inf.substitute(p)).unwrap_or_default())
+            })
+    };
+    let mut out: Vec<Vec<String>> = Vec::new();
+    for sec in ["SourceDisksFiles", "SourceDisksFiles.amd64"] {
+        for l in inf.section(sec) {
+            let Some(name) = l.key.as_deref().map(|k| inf.substitute(k)) else {
+                continue;
+            };
+            let disk = l.values.first().map_or("", |s| s.as_str()).trim();
+            let sub = l.values.get(1).map(|s| inf.substitute(s)).unwrap_or_default();
+            let folder = disk_path(disk).unwrap_or_default();
+            let mut path = safe_components(&folder).ok_or_else(|| name.clone())?;
+            path.extend(safe_components(&sub).ok_or_else(|| name.clone())?);
+            let file = safe_components(&name).ok_or_else(|| name.clone())?;
+            if file.is_empty() {
+                continue;
+            }
+            path.extend(file);
+            if !out.iter().any(|p| {
+                p.len() == path.len()
+                    && p.iter().zip(&path).all(|(a, b)| a.eq_ignore_ascii_case(b))
+            }) {
+                out.push(path);
+            }
+            if out.len() >= MAX_SOURCE_FILES {
+                return Ok(out);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The INF names (e.g. `oem77.inf`) in `DEVPKEY_Device_ExtendedConfigurationIds`
+/// entries, lower case, without duplicates. Entries look like
+/// `oem77.inf:<hash>:<section>:<version>:<hardware id>`; only a leading plain
+/// file name ending in `.inf` is accepted.
+#[must_use]
+pub fn extension_infs(config_ids: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for id in config_ids {
+        let name = id.split(':').next().unwrap_or("").trim();
+        let ok = name.len() > 4
+            && name.len() <= 64
+            && name.to_ascii_lowercase().ends_with(".inf")
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b));
+        let name = name.to_ascii_lowercase();
+        if ok && !out.contains(&name) {
+            out.push(name);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    const EXT: &str = r#"
+; SteelSeries extension (shape of the real one)
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = Extension
+ClassGuid   = {e2f84ce7-8efa-411c-aa69-97454ca4cb57}
+ExtensionId = {6ac8c8b5-1f4c-4f4a-a2c2-1d1b8b0f2a11}
+Provider    = %ProviderName%
+DriverVer   = 05/02/2023,1.0.19.0 ; trailing comment
+CatalogFile = ssext.cat
+CatalogFile.NTamd64 = ssext64.cat
+PnpLockdown = 1
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+2 = %DiskName%,,,\x64
+
+[SourceDisksFiles]
+ssext.dll = 2
+readme.txt = 1,docs
+
+[SourceDisksFiles.amd64]
+ssext.dll = 2
+"quoted name.sys" = 1
+
+[Strings]
+ProviderName = "SteelSeries ApS"
+DiskName = "SteelSeries ""Disk"""
+"#;
+
+    #[test]
+    fn reads_version_with_strings() {
+        let inf = Inf::parse(EXT);
+        let v = version_info(&inf);
+        assert_eq!(v.provider.as_deref(), Some("SteelSeries ApS"));
+        assert_eq!(v.version.unwrap().to_string(), "1.0.19.0");
+        assert_eq!(v.date.unwrap().to_string(), "2023-05-02");
+        assert!(v.is_extension());
+        assert_eq!(v.catalog.as_deref(), Some("ssext64.cat"));
+        assert_eq!(
+            inf.value("Strings", "DiskName").as_deref(),
+            Some("SteelSeries \"Disk\"")
+        );
+    }
+
+    #[test]
+    fn lists_source_files_with_folders() {
+        let inf = Inf::parse(EXT);
+        let files = source_files(&inf).unwrap();
+        let joined: Vec<String> = files.iter().map(|p| p.join("\\")).collect();
+        assert_eq!(
+            joined,
+            vec!["x64\\ssext.dll", "docs\\readme.txt", "quoted name.sys"]
+        );
+    }
+
+    #[test]
+    fn source_files_may_not_leave_the_package() {
+        let inf = Inf::parse("[SourceDisksNames]\n1=d,,,..\\..\n[SourceDisksFiles]\nevil.sys=1\n");
+        assert_eq!(source_files(&inf), Err("evil.sys".into()));
+        let inf = Inf::parse("[SourceDisksFiles]\nC:\\evil.sys=1\n");
+        assert!(source_files(&inf).is_err());
+    }
+
+    #[test]
+    fn utf16_and_latin1_decode() {
+        let mut b = vec![0xFF, 0xFE];
+        for u in "[Version]\r\nProvider=Ä\r\n".encode_utf16() {
+            b.extend_from_slice(&u.to_le_bytes());
+        }
+        let inf = Inf::parse(&decode(&b));
+        assert_eq!(inf.value("version", "provider").as_deref(), Some("Ä"));
+        assert_eq!(decode(&[b'a', 0xC4]), "aÄ");
+    }
+
+    #[test]
+    fn function_driver_is_not_an_extension() {
+        let inf = Inf::parse(
+            "[Version]\nClass=Display\nClassGuid={4d36e968-e325-11ce-bfc1-08002be10318}\n",
+        );
+        assert!(!version_info(&inf).is_extension());
+        let by_name = Inf::parse("[Version]\nClass=Extension\n");
+        assert!(version_info(&by_name).is_extension());
+    }
+
+    #[test]
+    fn continuation_lines_join() {
+        let inf = Inf::parse("[Version]\nDriverVer = 01/02/2024,\\\n 3.4.5.6\n");
+        assert_eq!(
+            version_info(&inf).version.unwrap().to_string(),
+            "3.4.5.6"
+        );
+    }
+
+    #[test]
+    fn extension_config_ids() {
+        let ids = vec![
+            r"oem77.inf:3a1c9f0e8b2d4c11:SteelSeries_Install:1.0.19.0:USB\VID_1038&PID_1702".into(),
+            r"OEM77.INF:x".into(),
+            r"..\evil.inf:x".into(),
+            "nonsense".into(),
+            r"usb.inf:abc".into(),
+        ];
+        assert_eq!(extension_infs(&ids), vec!["oem77.inf", "usb.inf"]);
+    }
+}
