@@ -83,7 +83,10 @@ database).
   HP, Lenovo and ASUS keep this model's list for a day; SDIO checks its
   torrent at most every 20 hours, conditionally, and keeps the pack
   indexes (about 28 MB) only while the release is unchanged. Packages are
-  not cached.
+  not cached. Before the first scan of a run, leftovers of an interrupted
+  download (`tmp\`, SDIO's `packs\`) untouched for an hour are removed,
+  and the whole cache is capped at 256 MB: above it, idle upstream folders
+  go, largest first, and are read again next time.
 - **SDIO on a PC** matches in memory, one pack index at a time, against
   this PC's ids only. A pack (hundreds of MB) is downloaded only to install
   a driver from it: from SDIO's web seed over HTTPS when it has the pack,

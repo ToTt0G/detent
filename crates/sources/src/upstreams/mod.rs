@@ -33,9 +33,11 @@
 //!   this before the install request.
 //!
 //! The cache (`%LOCALAPPDATA%\Detent\upstreams`) is the person's own: the
-//! helper never reads it.
+//! helper never reads it. It stays small (about 30 MB): packs are deleted
+//! once sliced, and [`tidy`] removes leftovers and caps it at 256 MB.
 
 pub mod prepare;
+pub mod tidy;
 
 use std::{
     collections::{HashMap, HashSet},
@@ -387,6 +389,8 @@ pub struct LocalUpstreams {
     runtime: OnceLock<Result<Arc<tokio::runtime::Runtime>, String>>,
     /// The offers behind the last scan's candidates, by offer id.
     offers: Mutex<HashMap<String, IndexedOffer>>,
+    /// [`tidy::tidy`] runs before the first scan.
+    tidied: std::sync::Once,
 }
 
 impl std::fmt::Debug for LocalUpstreams {
@@ -432,6 +436,7 @@ impl LocalUpstreams {
             system: None,
             runtime: OnceLock::new(),
             offers: Mutex::new(HashMap::new()),
+            tidied: std::sync::Once::new(),
         }
     }
 
@@ -508,6 +513,8 @@ impl LocalUpstreams {
                 return stream::iter(all).boxed();
             }
         };
+        self.tidied
+            .call_once(|| tidy::tidy(&self.cache, &self.intake));
         let inv = Arc::new(self.inventory(devices));
         let ids = Arc::new(wanted_ids(&inv));
         let (tx, rx) = mpsc::unbounded();
