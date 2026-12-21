@@ -1,6 +1,6 @@
-# Steady: plan v2 (after architecture review)
+# Detent: plan v2 (after architecture review)
 
-*Codename only; the real name is still open. v2 includes every critical and important finding from [REVIEW.md](REVIEW.md); "→ R:C1" marks which finding drove a change.*
+*The product is **Detent** (codename during planning: "Steady"). v2 includes every critical and important finding from [REVIEW.md](REVIEW.md); "→ R:C1" marks which finding drove a change.*
 
 A free, open-source Windows driver updater: scan, one click, done, with Undo. Advanced options are hidden. **Drivers never change unless the user clicks.** The app keeps itself updated.
 
@@ -10,30 +10,34 @@ A free, open-source Windows driver updater: scan, one click, done, with Undo. Ad
 |---|---|---|
 | Platform | Windows 10 22H2+ / 11, x64. ARM64 is built in CI but not supported until tested. **No Linux.** | SDIO and its packs are Windows-only. On Linux, drivers ship with the kernel and firmware comes from `fwupd`. |
 | Language | **Rust** everywhere | Native speed, one toolchain, Microsoft's `windows-rs` for every Windows API. Go was weighed (sdigo is the best argument for it), but Rust's Windows interop and UI options win. |
-| UI | **GPUI + gpui-kit**. **Fallback: Slint** (not Tauri). | GPUI is fast and native, and falls back to software rendering on PCs with no GPU driver (checked in the source). Slint replaces Tauri as the fallback because Tauri needs WebView2, which can be missing and can't be downloaded without a network driver → R:I2 |
+| UI | **GPUI 0.3** (custom-drawn; gpui-kit/gpui-component 1.0 cross-builds but isn't used yet). **Fallback: Slint** (not Tauri). | Cross-build from Linux proven (shaders compiled with Microsoft's fxc.exe under Wine; see BUILDING.md). GPUI is fast and native, and falls back to software rendering on PCs with no GPU driver (checked in the source). Slint replaces Tauri as the fallback because Tauri needs WebView2, which can be missing and can't be downloaded without a network driver → R:I2 |
 | UI independence | All state and logic live in a UI-agnostic `core` crate; the UI only renders | Swapping the UI costs days, not weeks → R:I2 |
 | Licence | GPL-3.0-or-later (GPL-3.0-only if SDIO's headers say "v3 only"). DCO for contributions. | Lets us port SDIO's logic; all dependencies are compatible → R:minor |
 | App updates | Velopack, **plus our own authenticity check**: a minisign signature over the release feed (key held outside GitHub) **and** the Authenticode publisher identity pinned before anything is applied | Velopack alone only checks a checksum from the same feed → R:C5 |
 | Install location | **Per-machine, Program Files** (Velopack MSI `PerMachine`) | Never elevate code from a user-writable folder → R:C3 |
 | Signing | Check Artifact Signing eligibility **now**. Fallbacks: SignPath Foundation (free for OSS), an OV certificate, or the Microsoft Store. | Microsoft lists individual eligibility for the USA and Canada only, and signing does **not** remove SmartScreen warnings at first: reputation builds over weeks → R:I1 |
-| Agents | `steady` CLI with `--json` + `steady mcp` (official `rmcp` SDK) | Read-only by default; every install is confirmed in a window the helper draws itself → R:I7 |
+| Agents | `detent` CLI with `--json` + `detent mcp` (official `rmcp` SDK) | Read-only by default; every install is confirmed in a window the helper draws itself → R:I7 |
 
 ## 2. Reuse: well-made code by experienced human developers first
 
 | Use directly | Reference only | Avoid |
 |---|---|---|
-| `windows-rs` (Microsoft), `gpui`/`gpui-kit`, `velopack`, `minisign-verify`, `rmcp`, `clap`, `tokio`, `reqwest`, `serde`, `sevenz-rust2`, `tracing` | SDIO C++ (Glenn Delahoy): index format, ranking, pack layout; the matcher port is the biggest work item. UniGetUI Drivers (MIT): Windows Update edge cases. DriverStore Explorer (GPL-2.0): no code copied. | SDI Modern; sdigo's code (its format docs are a cross-check only) |
+| `windows-rs` (Microsoft), `gpui`, `velopack`, `minisign-verify`, `rmcp`, `clap`, `tokio`, `reqwest`, `serde`, `sevenz-rust2`, `tracing` | SDIO C++ (Glenn Delahoy): index format, ranking, pack layout; the matcher port is the biggest work item. UniGetUI Drivers (MIT): Windows Update edge cases. DriverStore Explorer (GPL-2.0): no code copied. | SDI Modern; sdigo's code (its format docs are a cross-check only) |
 
 ## 3. Architecture
 
 ```
-crates/core      state machine, inventory, policy, journal, blocklist      (no UI, no admin)
-crates/wu        Windows Update source (WUA COM)
-crates/sdio      SDIO index reader + matcher + pack fetcher
-crates/helper    steady-helper.exe: the ONLY elevated code; enforces policy
-crates/cli       steady.exe (scan | updates | install | undo | mcp)
-crates/app       Steady.exe, GPUI
+crates/core      detent-core: domain, policy, batch + skip set, pipeline scheduler, ETA,
+                 journal, Source/Installer/BatchRunner seams, fakes     (no UI, no admin, no Windows APIs)
+crates/wu        detent-wu: Windows Update source (WUA COM), inventory (SetupAPI/CfgMgr), rollback
+crates/sdio      detent-sdio: SDIO index reader + matcher for packs on disk
+crates/ipc       detent-ipc: helper protocol (requests below), handshake, framing
+crates/helper    detent-helper.exe: the ONLY elevated code; enforces policy
+crates/cli       detent.exe (scan | updates | install | undo | history | mcp)
+crates/app       detent-app.exe, GPUI  (not Detent.exe: NTFS is case-insensitive)
+xtask            cargo xtask build-windows | dist | icons
 ```
+Who works on what: [WORKPLAN.md](WORKPLAN.md).
 
 ### Elevated helper: where policy is enforced, not the UI → R:C3, R:I7
 - Lives in Program Files and starts through UAC once per session (one prompt per session, prompted **before** downloads, because WUA downloads need admin too).
@@ -43,7 +47,7 @@ crates/app       Steady.exe, GPUI
   - roll back device Y;
   - create a restore point.
 - No paths, no hashes from the caller, no shell commands.
-- **Files:** it copies them into an admin-only staging folder, verifies them there, and installs from there. `%ProgramData%\Steady` ACLs are locked down.
+- **Files:** it copies them into an admin-only staging folder, verifies them there, and installs from there. `%ProgramData%\Detent` ACLs are locked down.
 - **Its own confirmation window** lists the exact drivers before any install. A non-elevated process can't click it, and that's what makes the CLI and MCP safe.
 - **Installs run inside the helper**, so a UI crash (e.g. while the GPU driver swaps under the renderer) can't interrupt them. The UI re-attaches to the journal on restart.
 - **Before anything else** (helper code, request list, staging rules): write the threat model first. UAC is not a security boundary; standard user to admin is.
@@ -67,6 +71,18 @@ Further rules:
 - Candidates are checked against Microsoft's vulnerable-driver blocklist **and our own signed, remotely updated blocklist** of bad driver/device pairs → R:I4, R:I9
 - **After install:** read back what Windows actually bound. On the next scan, if Windows Update put the old driver back, say so, and offer (per item, never silently) to hide that one update (`IUpdate::IsHidden`). The global Windows Update driver policy is never changed → R:C4
 
+### Batch pipeline: parallel downloads, one install at a time
+The scheduler (`detent_core::pipeline`) is a pure state machine; the helper runs it with real sources (`LocalRunner`), the app runs the same code over fakes.
+- **Downloads run in parallel** (default 4, capped at 6). **Installs run strictly one at a time.** Install #1 starts as soon as its download is verified while the others keep downloading.
+- Normal drivers install in plan order among those that are ready (a 2 MB driver doesn't wait for a 900 MB one). **Network drivers install only after every download has finished**, then boot-critical storage, last.
+- A restore point is created alongside the downloads; installs wait for it.
+- **Failures don't stop the run.** A failed item waits for the user's Retry; after a second failure the offer becomes Skip (an ordinary skip). The CLI can retry once automatically.
+- Work can change while running: "Add n" enqueues, skipping dequeues (aborting its download) until its install starts. Cancel aborts downloads and lets the running install finish.
+- **ETA:** remaining bytes over measured throughput, pipelined with typical install seconds per category; coarse text (`<1 min`, `~N min`, `~N h`); **never rises unless work was added**.
+
+### Skip set
+One set of skipped drivers, shared by the dial and the list (SPEC §6). "Update all" = offered **minus the skip set** (by driver or by whole category), and never firmware. An explicit pick includes a skipped driver. Cleared by a new scan, never persisted; separate from the permanent "Ignored" list in Settings.
+
 ### Preflight (every batch)
 Pending reboot, battery/AC, BitLocker status (warn before firmware or storage), disk space, metered connection, Remote Desktop session, single instance, Windows Update service state → R:minor
 
@@ -88,7 +104,7 @@ The local device list appears **instantly**; results **stream in** per source, a
 
 ## 5. CLI and MCP
 ```
-steady scan --json | steady updates --json | steady install <id>... | steady undo | steady mcp [--allow-install]
+detent scan --json | detent updates --json | detent install <id>... | detent undo | detent history | detent mcp [--allow-install]
 ```
 - **The JSON is a public contract:** versioned schema, golden-file tests.
 - **MCP tools:**
