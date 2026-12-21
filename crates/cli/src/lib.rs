@@ -65,7 +65,7 @@ impl std::fmt::Debug for Io<'_> {
 pub fn backend_for(cli: &Cli) -> Arc<dyn Backend> {
     match cli.fake {
         Some(set) => Arc::new(FakeBackend::new(set, cli.fake_timing)),
-        None => Arc::new(SystemBackend),
+        None => Arc::new(SystemBackend::new(cli.test_helper)),
     }
 }
 
@@ -83,7 +83,9 @@ pub fn run(cli: &Cli, backend: &dyn Backend, io: &mut Io<'_>) -> Exit {
     match result {
         Ok(exit) => exit,
         Err(e) => {
-            report_error(cli.json, &label, &e, io);
+            // `install --json` is JSON lines: its error is one line too.
+            let lines = matches!(cli.command, Command::Install(_));
+            report_error(cli.json, lines, &label, &e, io);
             e.exit
         }
     }
@@ -91,14 +93,14 @@ pub fn run(cli: &Cli, backend: &dyn Backend, io: &mut Io<'_>) -> Exit {
 
 /// Prints a failure: a JSON `error` document on stdout with `--json`, else
 /// one line on stderr.
-fn report_error(json: bool, label: &str, e: &CliError, io: &mut Io<'_>) {
+fn report_error(json: bool, compact: bool, label: &str, e: &CliError, io: &mut Io<'_>) {
     if json {
         let data = ErrorData {
             error: e.exit,
             exit_code: e.exit.code(),
             message: e.message.clone(),
         };
-        let _ = print_doc(io.out, label, data, true);
+        let _ = print_doc(io.out, label, data, !compact);
     } else {
         let _ = writeln!(io.err, "detent: {}", human::clean(&e.message));
     }

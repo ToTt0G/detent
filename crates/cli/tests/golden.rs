@@ -133,6 +133,9 @@ fn error_json_unknown_id() {
         &["install", "wu:0000:1", "--json", "--fake"],
         Exit::NotFound,
     );
+    // install --json is JSON lines, errors included.
+    let (_, out, _) = detent(&["install", "wu:0000:1", "--json", "--fake"]);
+    assert_eq!(out.lines().count(), 1, "{out}");
 }
 
 #[test]

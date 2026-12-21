@@ -7,8 +7,9 @@
 //!   an in-memory journal, nothing touches the system; and
 //! - [`SystemBackend`]: this Windows PC. Devices come from `detent-wu`'s
 //!   `DeviceInventory`, updates from its `WindowsUpdateSource`, history from
-//!   the journal the helper writes, and installs/rollbacks must go through the
-//!   elevated helper (whose own window asks the person to confirm).
+//!   the journal the helper writes, and installs/rollbacks go through the
+//!   elevated helper via `detent-ipc`'s `HelperClient` (whose own window asks
+//!   the person to confirm).
 //!
 //! The CLI is never elevated and never installs anything itself.
 
@@ -30,6 +31,8 @@ use detent_core::{
 use detent_ipc::ClientKind;
 use futures::{FutureExt, StreamExt, channel::mpsc, future::BoxFuture};
 
+#[cfg(windows)]
+use crate::error::Exit;
 use crate::{
     args::{FakeSet, FakeTiming},
     error::CliError,
@@ -333,14 +336,56 @@ fn batch_record(
 
 /// This PC.
 #[derive(Debug, Default)]
-pub struct SystemBackend;
+pub struct SystemBackend {
+    /// Talk to the helper's `--fake --test-unelevated` mode (its own pipe,
+    /// started without UAC, fake installs) instead of the real helper.
+    /// Devices and updates still come from this PC. A testing aid.
+    pub test_helper: bool,
+}
 
-/// Why installs and rollbacks can't run from this build yet. The seam is
-/// `detent-ipc`'s helper client (`crates/ipc/src/client.rs`), which
-/// implements `BatchRunner` and sends `Request::Rollback`.
+impl SystemBackend {
+    /// The real helper, or its test mode.
+    #[must_use]
+    pub fn new(test_helper: bool) -> Self {
+        Self { test_helper }
+    }
+
+    /// A connection to the elevated helper (`detent-helper.exe` next to
+    /// this exe). Cheap: nothing connects until a batch or rollback starts;
+    /// then the helper starts with the session's one UAC prompt if needed.
+    #[cfg(windows)]
+    fn helper(&self, client: ClientKind) -> Result<detent_ipc::client::HelperClient, CliError> {
+        use detent_ipc::client::{HelperClient, PipeConnector};
+        let connector = if self.test_helper {
+            PipeConnector::test_unelevated()
+        } else {
+            PipeConnector::new()
+        }
+        .map_err(|e| CliError::unavailable(format!("Can't reach Detent's helper: {e}")))?;
+        Ok(HelperClient::new(Arc::new(connector), client))
+    }
+}
+
+/// Maps a helper-client error to the CLI's exit codes.
 #[cfg(windows)]
-const HELPER_NOT_CONNECTED: &str = "Installing and undoing need detent-helper, and this build of \
-     detent can't talk to it yet. Use the Detent app, or try the CLI with --fake";
+fn helper_error(e: &detent_ipc::client::ClientError) -> CliError {
+    use detent_ipc::{ErrorCode, IpcError, client::ClientError as E};
+    let message = e.to_string();
+    let exit = match e {
+        E::ElevationDeclined
+        | E::Helper(IpcError {
+            code: ErrorCode::Declined,
+            ..
+        }) => Exit::Declined,
+        E::NotRunning | E::Launch(_) => Exit::Unavailable,
+        E::Helper(IpcError {
+            code: ErrorCode::NotFound,
+            ..
+        }) => Exit::NotFound,
+        _ => Exit::Error,
+    };
+    CliError { exit, message }
+}
 
 impl Backend for SystemBackend {
     fn label(&self) -> String {
@@ -369,8 +414,14 @@ impl Backend for SystemBackend {
         Err(not_windows())
     }
 
+    #[cfg(windows)]
+    fn runner(&self, client: ClientKind) -> Result<Arc<dyn BatchRunner>, CliError> {
+        Ok(Arc::new(self.helper(client)?))
+    }
+
+    #[cfg(not(windows))]
     fn runner(&self, _client: ClientKind) -> Result<Arc<dyn BatchRunner>, CliError> {
-        Err(no_helper())
+        Err(not_windows())
     }
 
     fn journal(&self) -> Result<Journal, CliError> {
@@ -387,24 +438,38 @@ impl Backend for SystemBackend {
         }
     }
 
+    #[cfg(windows)]
+    fn rollback<'a>(
+        &'a self,
+        target: &'a UndoTarget,
+        client: ClientKind,
+    ) -> BoxFuture<'a, Result<RollbackOutcome, CliError>> {
+        // The client blocks (and the helper waits for its confirmation
+        // window): run it on its own thread, resolve a future when done.
+        let helper = match self.helper(client) {
+            Ok(h) => h,
+            Err(e) => return futures::future::ready(Err(e)).boxed(),
+        };
+        let device = target.device.clone();
+        let (tx, rx) = futures::channel::oneshot::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(helper.rollback(device).map_err(|e| helper_error(&e)));
+        });
+        async move {
+            rx.await
+                .unwrap_or_else(|_| Err(CliError::error("The rollback stopped unexpectedly")))
+        }
+        .boxed()
+    }
+
+    #[cfg(not(windows))]
     fn rollback<'a>(
         &'a self,
         _target: &'a UndoTarget,
         _client: ClientKind,
     ) -> BoxFuture<'a, Result<RollbackOutcome, CliError>> {
-        futures::future::ready(Err(no_helper())).boxed()
+        futures::future::ready(Err(not_windows())).boxed()
     }
-}
-
-/// Why installs and rollbacks fail on this system.
-#[cfg(windows)]
-fn no_helper() -> CliError {
-    CliError::unavailable(HELPER_NOT_CONNECTED)
-}
-
-#[cfg(not(windows))]
-fn no_helper() -> CliError {
-    not_windows()
 }
 
 #[cfg(not(windows))]
@@ -467,7 +532,7 @@ mod tests {
     #[cfg(not(windows))]
     #[test]
     fn system_backend_says_why_off_windows() {
-        let b = SystemBackend;
+        let b = SystemBackend::default();
         assert_eq!(b.label(), "windows");
         for e in [
             b.inventory().err(),

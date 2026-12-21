@@ -473,9 +473,8 @@ pub async fn undo(
     }
     let mut items = Vec::new();
     for t in &targets {
-        let r = backend.rollback(t, client).await;
-        items.push(match r {
-            Ok(out) => UndoItemJson {
+        match backend.rollback(t, client).await {
+            Ok(out) => items.push(UndoItemJson {
                 device_id: t.device.to_string(),
                 device_name: t.device_name.to_string(),
                 succeeded: true,
@@ -483,11 +482,25 @@ pub async fn undo(
                 driver: out.bound_after.as_ref().map(Into::into),
                 message: None,
                 reboot_required: out.reboot_required,
-            },
-            // The helper isn't reachable at all: report that, don't list
-            // every device as failed.
-            Err(e) if e.exit == Exit::Unavailable => return Err(e),
-            Err(e) => UndoItemJson {
+            }),
+            // The helper isn't reachable, or the person said no: don't go on
+            // asking for every remaining device.
+            Err(e) if matches!(e.exit, Exit::Unavailable | Exit::Declined) => {
+                if items.is_empty() {
+                    return Err(e);
+                }
+                items.push(UndoItemJson {
+                    device_id: t.device.to_string(),
+                    device_name: t.device_name.to_string(),
+                    succeeded: false,
+                    method: None,
+                    driver: None,
+                    message: Some(e.message),
+                    reboot_required: false,
+                });
+                break;
+            }
+            Err(e) => items.push(UndoItemJson {
                 device_id: t.device.to_string(),
                 device_name: t.device_name.to_string(),
                 succeeded: false,
@@ -495,8 +508,8 @@ pub async fn undo(
                 driver: None,
                 message: Some(e.message),
                 reboot_required: false,
-            },
-        });
+            }),
+        }
     }
     let exit = if items.iter().all(|i| i.succeeded) {
         Exit::Ok

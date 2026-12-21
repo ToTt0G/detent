@@ -38,6 +38,12 @@ pub struct Cli {
     #[arg(long, global = true, value_enum, default_value_t = FakeTiming::Demo, hide = true)]
     pub fake_timing: FakeTiming,
 
+    /// Install through the helper's `--fake --test-unelevated` mode (its
+    /// own pipe, no UAC, fake installs) instead of the real helper. Devices
+    /// and updates still come from this PC (testing aid).
+    #[arg(long, global = true, hide = true, conflicts_with = "fake")]
+    pub test_helper: bool,
+
     #[command(subcommand)]
     pub command: Command,
 }
