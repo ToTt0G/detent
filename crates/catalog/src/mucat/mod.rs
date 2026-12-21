@@ -594,7 +594,16 @@ impl Inner {
                 if cancel.load(Ordering::Relaxed) {
                     return Err(SourceError::Cancelled);
                 }
-                let det = self.details(&row.update_id, Some(state))?;
+                // One update whose details page is missing or broken (404,
+                // 500) is skipped; it does not take the source down for every
+                // other device. Network failures still do.
+                let det = match self.details(&row.update_id, Some(state)) {
+                    Ok(det) => det,
+                    Err(SourceError::Http { status, .. }) if status != 429 && status != 503 => {
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                };
                 if !det
                     .architectures
                     .iter()

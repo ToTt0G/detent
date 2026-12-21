@@ -35,7 +35,10 @@ pub enum SourceError {
         message: String,
     },
     /// A URL outside the allow-list, or not HTTPS.
-    #[error("refused to download from {0}: not an allowed HTTPS host")]
+    #[error(
+        "refused to download from {}: not an allowed HTTPS host",
+        short_url(.0)
+    )]
     NotAllowed(String),
     /// A response or file is larger than we accept.
     #[error("{what} is larger than {limit} bytes")]
@@ -120,4 +123,13 @@ impl From<detent_sdio::error::PackError> for SourceError {
     fn from(e: detent_sdio::error::PackError) -> Self {
         Self::Verification(e.to_string())
     }
+}
+
+/// A server-supplied URL for a message: escaped, at most 200 characters.
+fn short_url(u: &str) -> String {
+    let mut s: String = u.chars().take(200).flat_map(char::escape_debug).collect();
+    if u.chars().nth(200).is_some() {
+        s.push('…');
+    }
+    s
 }

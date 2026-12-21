@@ -55,6 +55,9 @@ pub struct Request {
     pub range_from: Option<u64>,
     /// `If-Range` validator for a resumed download.
     pub if_range: Option<String>,
+    /// A package download (a long body allowed); otherwise a page or API
+    /// answer, which must arrive within minutes.
+    pub download: bool,
 }
 
 impl Request {
@@ -67,6 +70,7 @@ impl Request {
             form: None,
             range_from: None,
             if_range: None,
+            download: false,
         }
     }
 }
@@ -110,7 +114,10 @@ pub trait Transport: Send + Sync + fmt::Debug {
 /// as in `detent-update`.
 #[derive(Debug, Clone)]
 pub struct UreqTransport {
+    /// Pages and API answers.
     agent: ureq::Agent,
+    /// Package downloads.
+    download: ureq::Agent,
 }
 
 impl Default for UreqTransport {
@@ -122,31 +129,42 @@ impl Default for UreqTransport {
             .root_certs(ureq::tls::RootCerts::PlatformVerifier)
             .unversioned_rustls_crypto_provider(Arc::new(rustls::crypto::ring::default_provider()))
             .build();
-        let agent = ureq::Agent::config_builder()
-            .tls_config(tls)
-            .https_only(true)
-            .max_redirects(0)
-            .http_status_as_error(false)
-            .timeout_connect(Some(Duration::from_secs(20)))
-            .timeout_recv_response(Some(Duration::from_secs(60)))
-            // A body that stalls for this long is a broken transfer; a
-            // slow-but-moving one is fine.
-            .timeout_recv_body(Some(Duration::from_secs(3 * 60 * 60)))
-            .user_agent(crate::USER_AGENT)
-            .build()
-            .into();
-        Self { agent }
+        // ureq's body timeout is a total for the whole body, not a stall
+        // timer: pages get minutes (a trickling answer must not hold a
+        // limiter slot and stall the scan for hours), packages hours.
+        let agent = |body: Duration| -> ureq::Agent {
+            ureq::Agent::config_builder()
+                .tls_config(tls.clone())
+                .https_only(true)
+                .max_redirects(0)
+                .http_status_as_error(false)
+                .timeout_connect(Some(Duration::from_secs(20)))
+                .timeout_recv_response(Some(Duration::from_secs(60)))
+                .timeout_recv_body(Some(body))
+                .user_agent(crate::USER_AGENT)
+                .build()
+                .into()
+        };
+        Self {
+            agent: agent(Duration::from_secs(2 * 60)),
+            download: agent(Duration::from_secs(3 * 60 * 60)),
+        }
     }
 }
 
 impl Transport for UreqTransport {
     fn send(&self, req: &Request) -> Result<Response, String> {
+        let agent = if req.download {
+            &self.download
+        } else {
+            &self.agent
+        };
         let result = match req.method {
             Method::Get | Method::Head => {
                 let mut b = if req.method == Method::Get {
-                    self.agent.get(&req.url)
+                    agent.get(&req.url)
                 } else {
-                    self.agent.head(&req.url)
+                    agent.head(&req.url)
                 };
                 if let Some(from) = req.range_from {
                     b = b.header("Range", format!("bytes={from}-"));
@@ -156,8 +174,7 @@ impl Transport for UreqTransport {
                 }
                 b.call()
             }
-            Method::Post => self
-                .agent
+            Method::Post => agent
                 .post(&req.url)
                 .content_type("application/x-www-form-urlencoded")
                 .send(req.form.as_deref().unwrap_or("")),
@@ -244,7 +261,14 @@ impl AllowList {
 
 /// Resolves a redirect `location` against the request URL `base`.
 fn resolve_location(base: &str, location: &str) -> Option<String> {
-    if location.contains("://") {
+    // Absolute only with a scheme in front (`/x?u=https://…` is a path).
+    let has_scheme = location.split_once("://").is_some_and(|(scheme, _)| {
+        !scheme.is_empty()
+            && scheme
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"+-.".contains(&b))
+    });
+    if has_scheme {
         return Some(location.to_owned());
     }
     let (scheme, rest) = base.split_once("://")?;
@@ -492,6 +516,7 @@ impl Net {
                 .map_or(0, |m| m.len());
             let old_tag = fs::read_to_string(&tag_file).ok().filter(|t| !t.is_empty());
             let mut req = Request::get(url);
+            req.download = true;
             let ranged = resume && have > 0 && have < max && old_tag.is_some();
             if ranged {
                 req.range_from = Some(have);
@@ -763,6 +788,18 @@ pub(crate) mod tests {
             resolve_location("https://a.com/x", "//b.com/c").as_deref(),
             Some("https://b.com/c")
         );
+        // A URL in the query string doesn't make a path absolute.
+        assert_eq!(
+            resolve_location("https://a.com/x", "/go?u=https://b.com/").as_deref(),
+            Some("https://a.com/go?u=https://b.com/")
+        );
+        assert_eq!(
+            resolve_location("https://a.com/x", "https://b.com/c").as_deref(),
+            Some("https://b.com/c")
+        );
+        let e = SourceError::NotAllowed(format!("https://evil/{}\n", "a".repeat(10_000)));
+        let m = e.to_string();
+        assert!(m.len() < 400 && !m.contains('\n'), "{m}");
         assert_eq!(parse_content_range("bytes 100-199/200"), Some(100));
     }
 
