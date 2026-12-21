@@ -146,7 +146,151 @@ install its own malicious or vulnerable driver.
 - One batch at a time; other requests get `Busy`.
 - The helper exits when the app session ends or after an idle timeout.
 
-## 5. Open questions
+## 5. What the helper implements (v0.1)
+
+Where each mitigation lives in code, and what is not done yet. Tested on
+Linux by `cargo test -p detent-helper` (the real server and the real ipc
+client over socket pairs, the fake installer and a scripted confirmation
+window); on Windows by `scripts/win-tests/helper.ps1` (no admin, `--fake
+--test-unelevated`).
+
+### Elevation and start-up (`crates/helper/src/sys/mod.rs`)
+
+- The `requireAdministrator` manifest (from `packaging/winres`) means the
+  helper only runs elevated. The app or CLI starts it with
+  `ShellExecuteExW("runas")`, once per session and **before downloads**
+  (`HelperClient::ensure_running`). If the process is not elevated, it
+  exits with code 3. The only exception is `--fake --test-unelevated`.
+- First thing: `SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32)` (T4).
+- `--test-unelevated` is refused without `--fake`. In fake mode the
+  installer, inventory and sources only change memory. The journal and log
+  go to `%TEMP%\detent-helper-fake`, and `%ProgramData%` is never touched.
+- Idle exit: when nothing is running, nobody is connected or subscribed,
+  and no request has arrived for 5 minutes (`--idle-timeout`).
+- **Not yet:** the helper does not check its own Authenticode signature
+  (waits for signing, T4), and does not check that it runs from Program
+  Files.
+
+### The pipe (`sys/pipe_server.rs`, `detent-ipc/src/pipe.rs`) (T1)
+
+- `\\.\pipe\detent-helper-<session>`, created with
+  `D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x120183;;;<user>)S:(ML;;NW;;;ME)`.
+  `<user>` is the session's interactive user, looked up through
+  `WTSQuerySessionInformation` + `LookupAccountName`, not taken from the
+  helper's own token. This keeps it right when a standard user elevates with
+  an administrator's credentials.
+- The user's mask grants read/write of data and attributes but **not**
+  `FILE_CREATE_PIPE_INSTANCE`, so nobody can add a server instance under our
+  name. The client opens with exactly that mask, plus
+  `SECURITY_IDENTIFICATION` QoS (a fake server cannot impersonate the client).
+- `FILE_FLAG_FIRST_PIPE_INSTANCE`: if the name already exists (a squatter,
+  or another helper), the helper exits with code 5.
+  `PIPE_REJECT_REMOTE_CLIENTS` blocks network clients.
+- Before reading a byte, the helper checks the client's **session** (must
+  be its own). It also checks the client's **image path** (must be in the
+  helper's own directory) when Windows reveals it; when it can't (protected
+  processes), the ACL and the session check still apply. Clients that fail
+  are disconnected and logged.
+- **Accepted risk:** a same-user process could create the pipe name before
+  the helper starts. The helper then refuses to start, and the client
+  reports that the helper could not start. A squatting server gains nothing
+  privileged: the client never sends secrets, and its identification-only
+  QoS rules out impersonation. The client does not yet check that the server
+  process is elevated (`GetNamedPipeServerProcessId` + token): follow-up.
+
+### Requests (`server.rs`, `resolve.rs`, `checked.rs`) (T1, T3, T8)
+
+- The first frame must be `Hello` with the same protocol version. Malformed,
+  oversized (checked from the header) or out-of-order frames get an `Error`
+  frame and close **that connection only**.
+- `Install`: the helper reads the device list itself and **re-runs the
+  sources' scan** (for Windows Update, a fresh WUA search). It keeps only
+  candidates whose ids were requested and runs `policy::evaluate_all` with
+  its **own** options and blocklist. Every item must resolve, or nothing is
+  shown or installed.
+- Preflight runs next (pending reboot, power, BitLocker, free space,
+  metered, Remote Desktop, Windows Update service). Blockers refuse with a
+  message; warnings appear in the confirmation window.
+- `CheckedInstaller` reads the device again and **re-runs
+  `policy::evaluate` right before every install**. A refusal fails that item
+  with `Policy`, and nothing is installed for it.
+- `Install` while a batch runs: ids already in the batch are retried (no new
+  window). New ids are resolved, checked and confirmed in a new window, then
+  added. A second driver for a device already in the batch is refused.
+- `Rollback` is only allowed for a device the **journal** shows Detent
+  changed (an undo target), and it is confirmed in the window. Other devices
+  get `NotFound`.
+- `CreateRestorePoint` needs no confirmation (harmless; Windows limits it to
+  one every 24 hours) and gets `Busy` while anything else runs.
+- One batch or rollback at a time on the whole PC: a `Global\` named
+  mutex. Standard users cannot create global objects, so they cannot squat it.
+- Each event subscriber gets its own writer thread and a bounded queue (4096
+  events). A client that stops reading is dropped; the batch is never held up.
+
+### The confirmation window (`confirm.rs`, `sys/dialog.rs`) (T1, T6)
+
+- A `TaskDialog` drawn by the elevated helper. It lists every driver
+  (device, old → new version, source, "firmware, cannot be undone"), whether
+  a restore point is made, the preflight warnings, and **who asked**
+  ("An AI agent (detent mcp) asked for this" for MCP clients). All text comes
+  from what the helper resolved. Device names are `UntrustedText`, with
+  control and bidi characters stripped.
+- *Cancel* is the default button. **UIPI** stops medium-integrity processes
+  (the app, the CLI, an agent, same-user malware) from sending input or
+  window messages to a high-integrity window, so they cannot press *Install*.
+  The client calls `AllowSetForegroundWindow` for the helper's process so
+  the window can come to the front.
+- **Limits:**
+  - This relies on the normal desktop plus UIPI. An administrator's
+    unfiltered process, or a `uiAccess` application, can still drive the
+    window. Both are already outside our boundary (§2).
+  - In `--test-unelevated` mode the window is medium integrity, and the
+    test script clicks it through UI Automation. That mode installs nothing.
+  - The secure desktop remains an open question (§6).
+
+### Files (`journal_store.rs`, `sys/paths.rs`) (T2, T7)
+
+- `%ProgramData%` comes from `SHGetKnownFolderPath`, never from the
+  environment, which the unelevated caller controls.
+- `%ProgramData%\Detent`: owner Administrators, protected DACL (SYSTEM and
+  Administrators full, Users read). `…\staging`: SYSTEM and Administrators
+  only. If either folder already exists as a link or junction, or has an
+  owner other than SYSTEM, Administrators or TrustedInstaller, it is renamed
+  aside and recreated.
+- The journal is written atomically: a new uniquely named file
+  (`create_new`, so a planted file or hard link is never opened), then
+  renamed over `journal.json`. This happens on every change: batch created
+  at approval, restore-point status, each install's before/after (read
+  back), the end of the batch. Rollbacks are recorded with before/after.
+  The batch's `Finished` event is sent only after the journal is final.
+- A journal that fails to parse is moved aside. A journal from a newer
+  Detent stops the helper from starting, so its record is never overwritten.
+- The journal records items that **reached install** (installed or failed
+  at install). Items cancelled, or failed before install (download or
+  verify), changed nothing and are not recorded.
+- **Not yet:** nothing is staged in `staging` yet. Windows Update installs
+  from WUA's own protected cache. Pack installs refuse ("not available yet")
+  until `detent-sdio`'s `PackSource` copies into `DataDirs::staging` and
+  verifies there.
+
+### Re-attaching (T7)
+
+- Installs run in the helper. If the app dies (e.g. while the GPU driver
+  is replaced), the batch continues. `HelperClient::attach()` re-subscribes
+  and rebuilds the item list from `Status`.
+- An idle batch that nobody watches is closed after 2 minutes. That leaves
+  time to re-attach, and Retry stays possible while someone watches.
+
+### Not yet implemented
+
+- The signed blocklist: the helper's `Blocklist` is empty until it is fetched
+  and verified (T3).
+- Non-interactive approvals for the CLI (T6): every install shows the window.
+- The helper's own policy options: it always uses the defaults (no pack
+  drivers for working devices), whatever the UI's hidden setting says. That
+  is stricter, so a user who enabled the setting gets a `Policy` refusal.
+
+## 6. Open questions
 
 - Exact secure-desktop vs. normal-desktop choice for the confirmation window
   (normal desktop + UIPI is the baseline; secure desktop is stronger but heavier).
