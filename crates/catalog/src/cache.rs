@@ -120,9 +120,16 @@ impl Cache {
         let stamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
-        let tmp = path.with_extension(format!("tmp{}", std::process::id()));
+        // Unique per write: two workers caching the same key at once must
+        // not interleave their bytes in one temporary file.
+        static WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = path.with_extension(format!("tmp{}-{n}", std::process::id()));
         {
-            let mut f = fs::File::create(&tmp)?;
+            let mut f = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp)?;
             write!(f, "{key}\n{stamp}\n")?;
             f.write_all(body.as_bytes())?;
         }

@@ -57,7 +57,20 @@ fn flag(v: Option<&Value>) -> bool {
 
 /// `2026-09-30T00:00:00+0000` or `Wed Sep 30, 2026`.
 fn release_date(s: &str) -> Option<DriverDate> {
-    DriverDate::parse(s.get(..10)?).ok()
+    let s = s.trim();
+    if let Some(d) = s.get(..10).and_then(|d| DriverDate::parse(d).ok()) {
+        return Some(d);
+    }
+    // `Wed Sep 30, 2026`: weekday, month name, day, year.
+    let mut parts = s.split([' ', ',']).filter(|p| !p.is_empty()).skip(1);
+    let month = parts.next()?.to_ascii_lowercase();
+    let day: u8 = parts.next()?.parse().ok()?;
+    let year: u16 = parts.next()?.parse().ok()?;
+    const MONTHS: [&str; 12] = [
+        "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec",
+    ];
+    let m = MONTHS.iter().position(|n| month.starts_with(n))?;
+    DriverDate::new(year, u8::try_from(m + 1).ok()?, day).ok()
 }
 
 /// Parses the lookup answer.
@@ -121,6 +134,27 @@ mod tests {
         assert_eq!(d.id, 42);
         assert!(d.whql && d.dch && !d.studio && !d.beta);
         assert_eq!(d.release_date.unwrap().to_string(), "2026-01-02");
+    }
+
+    #[test]
+    fn release_dates_in_both_spellings() {
+        assert_eq!(
+            release_date("2026-09-30T00:00:00+0000")
+                .unwrap()
+                .to_string(),
+            "2026-09-30"
+        );
+        assert_eq!(
+            release_date("Wed Sep 30, 2026").unwrap().to_string(),
+            "2026-09-30"
+        );
+        assert_eq!(
+            release_date("Tue Feb 3, 2026").unwrap().to_string(),
+            "2026-02-03"
+        );
+        assert_eq!(release_date("Wed Foo 30, 2026"), None);
+        assert_eq!(release_date("Wed Feb 30, 2026"), None);
+        assert_eq!(release_date("ü"), None);
     }
 
     #[test]

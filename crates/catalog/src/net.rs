@@ -480,49 +480,63 @@ impl Net {
     ) -> Result<u64, SourceError> {
         let part = dest.with_extension("part");
         let tag_file = dest.with_extension("etag");
-        let have = fs::symlink_metadata(&part)
-            .ok()
-            .filter(fs::Metadata::is_file)
-            .map_or(0, |m| m.len());
-        let old_tag = fs::read_to_string(&tag_file).ok().filter(|t| !t.is_empty());
-        let mut req = Request::get(url);
-        if have > 0
-            && have < max
-            && let Some(tag) = &old_tag
-        {
-            req.range_from = Some(have);
-            req.if_range = Some(tag.clone());
-        }
-        let (mut resp, _) = self.send(req, allow)?;
-        let (mut file, mut done) = match resp.status {
-            206 if resp.range_start == Some(have) => {
-                let f = fs::OpenOptions::new()
-                    .append(true)
-                    .open(&part)
-                    .map_err(|e| SourceError::io(&part, e))?;
-                (f, have)
+        let discard_partial = || {
+            let _ = fs::remove_file(&part);
+            let _ = fs::remove_file(&tag_file);
+        };
+        let mut resume = true;
+        let (mut resp, mut file, mut done) = loop {
+            let have = fs::symlink_metadata(&part)
+                .ok()
+                .filter(fs::Metadata::is_file)
+                .map_or(0, |m| m.len());
+            let old_tag = fs::read_to_string(&tag_file).ok().filter(|t| !t.is_empty());
+            let mut req = Request::get(url);
+            let ranged = resume && have > 0 && have < max && old_tag.is_some();
+            if ranged {
+                req.range_from = Some(have);
+                req.if_range = old_tag;
             }
-            200 => {
-                let f = fs::File::create(&part).map_err(|e| SourceError::io(&part, e))?;
-                match &resp.etag {
-                    Some(t) => {
-                        fs::write(&tag_file, t).map_err(|e| SourceError::io(&tag_file, e))?;
-                    }
-                    None => {
-                        let _ = fs::remove_file(&tag_file);
-                    }
+            let (resp, _) = self.send(req, allow)?;
+            match resp.status {
+                206 if ranged && resp.range_start == Some(have) => {
+                    let f = fs::OpenOptions::new()
+                        .append(true)
+                        .open(&part)
+                        .map_err(|e| SourceError::io(&part, e))?;
+                    break (resp, f, have);
                 }
-                (f, 0)
-            }
-            status => {
-                return Err(SourceError::Http {
-                    service: allow.service,
-                    status,
-                });
+                200 => {
+                    let f = fs::File::create(&part).map_err(|e| SourceError::io(&part, e))?;
+                    match &resp.etag {
+                        Some(t) => {
+                            fs::write(&tag_file, t).map_err(|e| SourceError::io(&tag_file, e))?;
+                        }
+                        None => {
+                            let _ = fs::remove_file(&tag_file);
+                        }
+                    }
+                    break (resp, f, 0);
+                }
+                // The partial file can't be continued (416 for a complete
+                // or longer one, a 206 from the wrong offset, ...): drop it
+                // and ask for the whole file once.
+                _ if ranged => {
+                    discard_partial();
+                    resume = false;
+                }
+                status => {
+                    return Err(SourceError::Http {
+                        service: allow.service,
+                        status,
+                    });
+                }
             }
         };
-        let total = resp.content_length.map_or(0, |n| n + done);
+        let total = resp.content_length.map_or(0, |n| n.saturating_add(done));
         if total > max {
+            drop(file);
+            discard_partial();
             return Err(SourceError::TooLarge {
                 what: "download",
                 limit: max,
@@ -540,8 +554,10 @@ impl Net {
             if n == 0 {
                 break;
             }
-            done += n as u64;
+            done = done.saturating_add(n as u64);
             if done > max {
+                drop(file);
+                discard_partial();
                 return Err(SourceError::TooLarge {
                     what: "download",
                     limit: max,
@@ -631,6 +647,10 @@ pub(crate) mod tests {
                 .ok_or_else(|| format!("no route for {m} {}", req.url))?;
             let h = |n: &str| headers.iter().find(|(k, _)| k == n).map(|(_, v)| v.clone());
             let (status, body) = match (req.range_from, status) {
+                // Like a real server: a range past the end is 416.
+                (Some(from), 200) if h("etag").is_some() && from >= body.len() as u64 => {
+                    (416, Vec::new())
+                }
                 (Some(from), 200) if h("etag").is_some() => {
                     (206, body[usize::try_from(from).unwrap()..].to_vec())
                 }
@@ -744,6 +764,53 @@ pub(crate) mod tests {
             Some("https://b.com/c")
         );
         assert_eq!(parse_content_range("bytes 100-199/200"), Some(100));
+    }
+
+    #[test]
+    fn a_partial_file_that_cannot_be_resumed_is_dropped_and_fetched_whole() {
+        let dir = crate::extract::tests::temp_dir("net-416");
+        let t = Arc::new(MapTransport::default());
+        let body: Vec<u8> = (0..1000u32).map(|i| (i % 251) as u8).collect();
+        t.routes.lock().unwrap().insert(
+            "GET https://download.windowsupdate.com/f.cab".into(),
+            (200, vec![("etag".into(), "\"v1\"".into())], body.clone()),
+        );
+        let net = Net::new(t.clone());
+        let dest = dir.join("f.cab");
+        // Complete (but never renamed) from an earlier attempt: the server
+        // answers the range with 416.
+        fs::write(dir.join("f.part"), &body).unwrap();
+        fs::write(dir.join("f.etag"), "\"v1\"").unwrap();
+        let n = net
+            .download(
+                "https://download.windowsupdate.com/f.cab",
+                &MS,
+                &dest,
+                10_000,
+                &|_, _| {},
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+        assert_eq!(n, 1000);
+        assert_eq!(fs::read(&dest).unwrap(), body);
+        let reqs = t.requests();
+        assert_eq!(reqs.len(), 2);
+        assert_eq!(reqs[0].range_from, Some(1000));
+        assert_eq!(reqs[1].range_from, None);
+        // Too large: nothing is left behind for a later "resume".
+        let err = net
+            .download(
+                "https://download.windowsupdate.com/f.cab",
+                &MS,
+                &dir.join("g.cab"),
+                999,
+                &|_, _| {},
+                &AtomicBool::new(false),
+            )
+            .unwrap_err();
+        assert!(matches!(err, SourceError::TooLarge { .. }), "{err}");
+        assert!(!dir.join("g.part").exists() && !dir.join("g.etag").exists());
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
