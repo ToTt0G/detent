@@ -360,6 +360,91 @@ fn remove_db_files(path: &Path) {
     }
 }
 
+/// Every offer of `upstreams`' attached index schemas listing any of
+/// `hwids`, each once, by id.
+fn offers_for_hwids(
+    conn: &Connection,
+    upstreams: &[UpstreamKind],
+    hwids: &BTreeSet<String>,
+) -> DbResult<Vec<IndexedOffer>> {
+    let mut out = Vec::new();
+    for &u in upstreams {
+        let s = schema(u);
+        let mut keys = BTreeSet::new();
+        let mut q = conn.prepare_cached(&format!(
+            "SELECT offer_key FROM {s}.offer_hwids WHERE hwid = ?1"
+        ))?;
+        for h in hwids {
+            for k in q.query_map([h], |r| r.get::<_, i64>(0))? {
+                keys.insert(k?);
+            }
+        }
+        let mut json =
+            conn.prepare_cached(&format!("SELECT json FROM {s}.offers WHERE key = ?1"))?;
+        for k in keys {
+            if let Some(j) = json.query_row([k], |r| r.get::<_, String>(0)).optional()? {
+                out.push(Store::decode_offer(&j)?);
+            }
+        }
+    }
+    out.sort_by(|a, b| a.offer_id.cmp(&b.offer_id));
+    Ok(out)
+}
+
+/// Read-only access to a data folder's index files, for tools that must
+/// not change a depot's files, even while it runs (the coverage report,
+/// `tests/coverage.rs`). Each `<data>/index/<upstream>.sqlite` that
+/// exists is attached read-only; missing ones are skipped.
+#[derive(Debug)]
+pub struct IndexReader {
+    conn: Connection,
+    upstreams: Vec<UpstreamKind>,
+}
+
+impl IndexReader {
+    /// Opens `<data>/index/*.sqlite` read-only.
+    pub fn open(data_dir: &Path) -> DbResult<Self> {
+        use rusqlite::OpenFlags;
+        let conn = Connection::open_with_flags(
+            ":memory:",
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_URI,
+        )?;
+        let mut upstreams = Vec::new();
+        for u in ALL_UPSTREAMS {
+            let path = data_dir
+                .join(INDEX_DIR)
+                .join(format!("{}.sqlite", upstream_name(u)));
+            if !path.is_file() {
+                continue;
+            }
+            let path = path
+                .to_str()
+                .ok_or_else(|| DbError::Corrupt(format!("{}: not UTF-8", path.display())))?;
+            // A URI, so `mode=ro` applies; `%`, `?` and `#` are escaped.
+            let uri = format!(
+                "file:{}?mode=ro",
+                path.replace('%', "%25")
+                    .replace('?', "%3f")
+                    .replace('#', "%23")
+            );
+            conn.execute(&format!("ATTACH DATABASE ?1 AS {}", schema(u)), [uri])?;
+            upstreams.push(u);
+        }
+        Ok(Self { conn, upstreams })
+    }
+
+    /// The upstreams with an index file.
+    #[must_use]
+    pub fn upstreams(&self) -> &[UpstreamKind] {
+        &self.upstreams
+    }
+
+    /// Every offer listing any of `hwids` (upper case), each once, by id.
+    pub fn offers_for_hwids(&self, hwids: &BTreeSet<String>) -> DbResult<Vec<IndexedOffer>> {
+        offers_for_hwids(&self.conn, &self.upstreams, hwids)
+    }
+}
+
 impl Store {
     /// Opens (creating if needed) the database at `path`, with its index
     /// files in [`INDEX_DIR`] next to it.
@@ -553,29 +638,7 @@ impl Store {
 
     /// Every offer listing any of `hwids` (upper case), each once, by id.
     pub fn offers_for_hwids(&self, hwids: &BTreeSet<String>) -> DbResult<Vec<IndexedOffer>> {
-        let mut out = Vec::new();
-        for u in ALL_UPSTREAMS {
-            let s = schema(u);
-            let mut keys = BTreeSet::new();
-            let mut q = self.conn.prepare_cached(&format!(
-                "SELECT offer_key FROM {s}.offer_hwids WHERE hwid = ?1"
-            ))?;
-            for h in hwids {
-                for k in q.query_map([h], |r| r.get::<_, i64>(0))? {
-                    keys.insert(k?);
-                }
-            }
-            let mut json = self
-                .conn
-                .prepare_cached(&format!("SELECT json FROM {s}.offers WHERE key = ?1"))?;
-            for k in keys {
-                if let Some(j) = json.query_row([k], |r| r.get::<_, String>(0)).optional()? {
-                    out.push(Self::decode_offer(&j)?);
-                }
-            }
-        }
-        out.sort_by(|a, b| a.offer_id.cmp(&b.offer_id));
-        Ok(out)
+        offers_for_hwids(&self.conn, &ALL_UPSTREAMS, hwids)
     }
 
     /// One offer.
@@ -1129,6 +1192,60 @@ pub(crate) mod tests {
 
     fn ids(s: &[&str]) -> BTreeSet<String> {
         s.iter().map(|x| (*x).to_owned()).collect()
+    }
+
+    #[test]
+    fn index_reader_reads_without_writing() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&dir.path().join("depot.sqlite")).unwrap();
+        store
+            .put_offers(
+                UpstreamKind::Sdio,
+                &[offer(
+                    "sdio:a",
+                    UpstreamKind::Sdio,
+                    &["PCI\\VEN_1&DEV_2"],
+                    "1.0.0.0",
+                )],
+                true,
+            )
+            .unwrap();
+        store
+            .put_offers(
+                UpstreamKind::Intel,
+                &[offer(
+                    "intel:b",
+                    UpstreamKind::Intel,
+                    &["PCI\\VEN_1&DEV_2"],
+                    "2.0.0.0",
+                )],
+                false,
+            )
+            .unwrap();
+        let before = std::fs::read(store.index_path(UpstreamKind::Sdio)).unwrap();
+        let reader = IndexReader::open(dir.path()).unwrap();
+        let found = reader
+            .offers_for_hwids(&ids(&["PCI\\VEN_1&DEV_2", "PCI\\VEN_9"]))
+            .unwrap();
+        let found: Vec<&str> = found.iter().map(|o| o.offer_id.as_str()).collect();
+        assert_eq!(found, ["intel:b", "sdio:a"]);
+        assert!(reader.upstreams().contains(&UpstreamKind::Catalog));
+        // Read-only: a write through the reader's connection fails.
+        assert!(
+            reader
+                .conn
+                .execute("DELETE FROM idx_sdio.offers", [])
+                .is_err()
+        );
+        assert_eq!(
+            std::fs::read(store.index_path(UpstreamKind::Sdio)).unwrap(),
+            before
+        );
+        // A folder without index files reads as empty.
+        let empty = tempfile::tempdir().unwrap();
+        let reader = IndexReader::open(empty.path()).unwrap();
+        assert!(reader.upstreams().is_empty());
+        assert!(reader.offers_for_hwids(&ids(&["X"])).unwrap().is_empty());
     }
 
     #[test]
