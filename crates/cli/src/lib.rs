@@ -1,0 +1,250 @@
+//! # detent-cli
+//!
+//! `detent.exe`, the lightweight Detent for people, scripts and AI agents:
+//!
+//! ```text
+//! detent scan | updates | install <id>… [--all] [--skip <id|category>…] [--category <name>…]
+//!        | undo [<batch>] | history | mcp [--allow-install]
+//! ```
+//!
+//! - [`args`]: the command line (clap).
+//! - [`backend`]: the one seam: this PC (`detent-wu` + the helper) or fake data.
+//! - [`ops`]: what each command does, shared by the CLI and the MCP server.
+//! - [`views`]: the `--json` contract (versioned, JSON Schema in `schema/`).
+//! - [`human`]: output for people.
+//! - [`mcp`]: `detent mcp`, an MCP server on stdio (`rmcp`).
+//!
+//! The CLI never runs elevated and never installs anything itself: installs
+//! and rollbacks are requests to the elevated helper, which shows its own
+//! confirmation window. See docs/CLI.md.
+
+#![cfg_attr(test, allow(clippy::unwrap_used))]
+
+pub mod args;
+pub mod backend;
+pub mod error;
+pub mod human;
+pub mod mcp;
+pub mod ops;
+pub mod time;
+pub mod views;
+
+use std::{io::Write, sync::Arc};
+
+use detent_ipc::ClientKind;
+
+use crate::{
+    args::{Cli, Command},
+    backend::{Backend, FakeBackend, SystemBackend},
+    error::{CliError, Exit},
+    ops::{InstallOptions, Request},
+    views::{DeviceJson, Document, Envelope, ErrorData, InstallEventData, InstallEventJson, ScanData},
+};
+
+/// Where output goes. Progress and errors for people go to `err`; results
+/// (and every JSON document) go to `out`.
+pub struct Io<'a> {
+    pub out: &'a mut dyn Write,
+    pub err: &'a mut dyn Write,
+    /// `err` is a terminal: show a live status line during installs.
+    pub err_is_tty: bool,
+}
+
+impl std::fmt::Debug for Io<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Io")
+            .field("err_is_tty", &self.err_is_tty)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The backend the arguments ask for.
+#[must_use]
+pub fn backend_for(cli: &Cli) -> Arc<dyn Backend> {
+    match cli.fake {
+        Some(set) => Arc::new(FakeBackend::new(set, cli.fake_timing)),
+        None => Arc::new(SystemBackend),
+    }
+}
+
+fn runtime() -> Result<tokio::runtime::Runtime, CliError> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .map_err(|e| CliError::error(format!("Couldn't start: {e}")))
+}
+
+/// Runs one command (not `mcp`, which needs stdio: see [`run_mcp`]).
+pub fn run(cli: &Cli, backend: &dyn Backend, io: &mut Io<'_>) -> Exit {
+    let label = backend.label();
+    let result = runtime().and_then(|rt| rt.block_on(command(cli, backend, io)));
+    match result {
+        Ok(exit) => exit,
+        Err(e) => {
+            report_error(cli.json, &label, &e, io);
+            e.exit
+        }
+    }
+}
+
+/// Prints a failure: a JSON `error` document on stdout with `--json`, else
+/// one line on stderr.
+fn report_error(json: bool, label: &str, e: &CliError, io: &mut Io<'_>) {
+    if json {
+        let data = ErrorData {
+            error: e.exit,
+            exit_code: e.exit.code(),
+            message: e.message.clone(),
+        };
+        let _ = print_doc(io.out, label, data, true);
+    } else {
+        let _ = writeln!(io.err, "detent: {}", human::clean(&e.message));
+    }
+}
+
+fn print_doc<D: Document>(
+    out: &mut dyn Write,
+    label: &str,
+    data: D,
+    pretty: bool,
+) -> Result<(), CliError> {
+    let env = Envelope::new(label, data);
+    let s = if pretty {
+        serde_json::to_string_pretty(&env)
+    } else {
+        serde_json::to_string(&env)
+    }
+    .map_err(|e| CliError::error(format!("Couldn't encode the result: {e}")))?;
+    writeln!(out, "{s}").map_err(|e| CliError::error(format!("Couldn't write output: {e}")))
+}
+
+fn write(out: &mut dyn Write, s: &str) -> Result<(), CliError> {
+    out.write_all(s.as_bytes())
+        .and_then(|()| out.flush())
+        .map_err(|e| CliError::error(format!("Couldn't write output: {e}")))
+}
+
+async fn command(cli: &Cli, backend: &dyn Backend, io: &mut Io<'_>) -> Result<Exit, CliError> {
+    let label = backend.label();
+    match &cli.command {
+        Command::Scan => {
+            let devices = ops::devices(backend).await?;
+            let data = ScanData {
+                devices: devices.iter().map(DeviceJson::from).collect(),
+            };
+            if cli.json {
+                print_doc(io.out, &label, data, true)?;
+            } else {
+                write(io.out, &human::scan(&data))?;
+            }
+            Ok(Exit::Ok)
+        }
+        Command::Updates => {
+            if !cli.json && io.err_is_tty {
+                write(io.err, "Searching for updates…\r")?;
+            }
+            let search = ops::search(backend).await;
+            if !cli.json && io.err_is_tty {
+                write(io.err, "\r\x1b[2K")?;
+            }
+            let data = search?.updates_data();
+            if cli.json {
+                print_doc(io.out, &label, data, true)?;
+            } else {
+                write(io.out, &human::updates(&data))?;
+            }
+            Ok(Exit::Ok)
+        }
+        Command::Install(a) => {
+            let search = ops::search(backend).await?;
+            for w in &search.warnings {
+                if !cli.json {
+                    write(io.err, &format!("Note: {}\n", human::clean(&w.message)))?;
+                }
+            }
+            let plan = ops::plan(
+                &search.evaluation.offered,
+                &Request {
+                    ids: a.ids.clone(),
+                    all: a.all,
+                    categories: a.category.clone(),
+                    skip: a.skip.clone(),
+                },
+            )?;
+            if plan.items.is_empty() {
+                // Not an error: everything asked for was skipped or excluded.
+                if cli.json {
+                    print_doc(io.out, &label, InstallEventData(InstallEventJson::plan(&plan)), false)?;
+                    print_doc(io.out, &label, views::InstallData::empty(), false)?;
+                } else {
+                    write(io.out, "Nothing to install.\n")?;
+                }
+                return Ok(Exit::Ok);
+            }
+            let mut progress = human::Progress::new(io.err_is_tty);
+            let mut io_err = None;
+            let opts = InstallOptions {
+                retry_once: !a.no_retry,
+                client: ClientKind::Cli,
+            };
+            let json = cli.json;
+            let installed = {
+                let out = &mut *io.out;
+                let err = &mut *io.err;
+                ops::install(backend, &plan, opts, |e| {
+                    let r = if json {
+                        print_doc(out, &label, InstallEventData(e), false)
+                    } else {
+                        write(err, &progress.render(&e))
+                    };
+                    if let Err(e) = r {
+                        io_err.get_or_insert(e);
+                    }
+                })
+                .await?
+            };
+            if let Some(e) = io_err {
+                return Err(e);
+            }
+            if json {
+                print_doc(io.out, &label, installed.data, false)?;
+            } else {
+                write(io.err, &progress.finish())?;
+                write(io.out, &human::installed(&installed.data))?;
+            }
+            Ok(installed.exit)
+        }
+        Command::Undo { batch } => {
+            let (data, exit) = ops::undo(backend, *batch, ClientKind::Cli).await?;
+            if cli.json {
+                print_doc(io.out, &label, data, true)?;
+            } else {
+                write(io.out, &human::undone(&data))?;
+            }
+            Ok(exit)
+        }
+        Command::History => {
+            let data = ops::history(backend)?;
+            if cli.json {
+                print_doc(io.out, &label, data, true)?;
+            } else {
+                write(io.out, &human::history(&data))?;
+            }
+            Ok(Exit::Ok)
+        }
+        Command::Mcp { .. } => Err(CliError::usage("mcp runs on stdio; use run_mcp")),
+    }
+}
+
+/// `detent mcp`: serves until the client disconnects. Errors go to stderr
+/// (stdout belongs to the protocol).
+pub fn run_mcp(backend: Arc<dyn Backend>, allow_install: bool, err: &mut dyn Write) -> Exit {
+    let r = runtime().and_then(|rt| rt.block_on(mcp::serve_stdio(backend, allow_install)));
+    match r {
+        Ok(()) => Exit::Ok,
+        Err(e) => {
+            let _ = writeln!(err, "detent: {}", human::clean(&e.message));
+            e.exit
+        }
+    }
+}

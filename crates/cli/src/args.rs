@@ -1,0 +1,243 @@
+//! Command-line arguments (clap derive). Parsing only: no I/O here, so the
+//! whole grammar is unit-tested.
+
+use clap::{Args, Parser, Subcommand, ValueEnum};
+
+/// `detent`: the lightweight Detent for people, scripts and AI agents.
+#[derive(Parser, Debug, Clone, PartialEq, Eq)]
+#[command(
+    name = "detent",
+    version,
+    about = "Free, open-source Windows driver updater",
+    long_about = "Free, open-source Windows driver updater.\n\n\
+        Drivers change only when you confirm in Detent's own window. \
+        Every command except install and undo is read-only.",
+    after_help = "Exit codes: 0 ok, 1 error, 2 usage, 3 some installs failed, \
+        4 declined or cancelled, 5 unknown id, 6 not available here.\n\
+        Docs: docs/CLI.md"
+)]
+pub struct Cli {
+    /// Machine-readable output (a versioned JSON contract, see docs/CLI.md).
+    #[arg(long, global = true)]
+    pub json: bool,
+
+    /// Use fake data instead of this PC: prototype (default), or a number of
+    /// drivers (30, 300, ...). Never touches the system.
+    #[arg(
+        long,
+        global = true,
+        value_name = "SET",
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "prototype",
+        value_parser = parse_fake_set,
+    )]
+    pub fake: Option<FakeSet>,
+
+    /// How fast fake work runs (testing aid).
+    #[arg(long, global = true, value_enum, default_value_t = FakeTiming::Demo, hide = true)]
+    pub fake_timing: FakeTiming,
+
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+/// The fake data set chosen with `--fake[=SET]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FakeSet {
+    /// The design prototype's five drivers plus up-to-date devices.
+    Prototype,
+    /// `n` generated drivers (deterministic).
+    Generated(usize),
+}
+
+impl std::fmt::Display for FakeSet {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Prototype => f.write_str("prototype"),
+            Self::Generated(n) => write!(f, "{n}"),
+        }
+    }
+}
+
+fn parse_fake_set(s: &str) -> Result<FakeSet, String> {
+    if s.eq_ignore_ascii_case("prototype") {
+        return Ok(FakeSet::Prototype);
+    }
+    match s.parse::<usize>() {
+        Ok(n) if (1..=10_000).contains(&n) => Ok(FakeSet::Generated(n)),
+        _ => Err("expected `prototype` or a number of drivers from 1 to 10000".into()),
+    }
+}
+
+/// Fake timing presets (`detent_core::fake::FakeConfig`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum FakeTiming {
+    /// No delays.
+    Instant,
+    /// Four times faster than real.
+    Demo,
+    /// Roughly real time.
+    Realistic,
+}
+
+/// Subcommands.
+#[derive(Subcommand, Debug, Clone, PartialEq, Eq)]
+pub enum Command {
+    /// List this PC's devices and their drivers (read-only, no network).
+    Scan,
+    /// Search for driver updates (read-only).
+    Updates,
+    /// Install updates. Detent's own window asks you to confirm first.
+    Install(InstallArgs),
+    /// Roll back a batch (default: the most recent one that can be undone).
+    Undo {
+        /// History entry number, as `detent history` shows it.
+        batch: Option<u64>,
+    },
+    /// Show what Detent has changed.
+    History,
+    /// Run the MCP server on stdin/stdout (read-only unless --allow-install).
+    Mcp {
+        /// Also offer install_updates and undo_last. Each install still waits
+        /// for a person to confirm in Detent's own window.
+        #[arg(long)]
+        allow_install: bool,
+    },
+}
+
+/// `detent install` arguments.
+#[derive(Args, Debug, Clone, PartialEq, Eq, Default)]
+#[command(group(
+    clap::ArgGroup::new("what").required(true).multiple(true).args(["ids", "all", "category"])
+))]
+pub struct InstallArgs {
+    /// Update ids from `detent updates`.
+    #[arg(value_name = "ID", conflicts_with_all = ["all", "category", "skip"])]
+    pub ids: Vec<String>,
+
+    /// Every offered update except firmware.
+    #[arg(long)]
+    pub all: bool,
+
+    /// Leave out an update id or a whole category (repeatable).
+    #[arg(long, value_name = "ID|CATEGORY")]
+    pub skip: Vec<String>,
+
+    /// Only this category, e.g. display (repeatable; firmware still excluded).
+    #[arg(long, value_name = "NAME")]
+    pub category: Vec<String>,
+
+    /// Don't retry a failed driver automatically (the CLI retries once).
+    #[arg(long)]
+    pub no_retry: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Result<Cli, clap::Error> {
+        Cli::try_parse_from(std::iter::once("detent").chain(args.iter().copied()))
+    }
+
+    #[test]
+    fn verify_clap_definition() {
+        use clap::CommandFactory;
+        Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn read_only_commands() {
+        let c = parse(&["scan", "--json"]).unwrap();
+        assert_eq!(c.command, Command::Scan);
+        assert!(c.json);
+        assert_eq!(c.fake, None);
+        assert_eq!(parse(&["updates"]).unwrap().command, Command::Updates);
+        assert_eq!(parse(&["history"]).unwrap().command, Command::History);
+    }
+
+    #[test]
+    fn fake_flag_forms() {
+        assert_eq!(parse(&["--fake", "scan"]).unwrap().fake, Some(FakeSet::Prototype));
+        assert_eq!(parse(&["scan", "--fake"]).unwrap().fake, Some(FakeSet::Prototype));
+        assert_eq!(
+            parse(&["updates", "--fake=300"]).unwrap().fake,
+            Some(FakeSet::Generated(300))
+        );
+        assert_eq!(
+            parse(&["updates", "--fake=Prototype"]).unwrap().fake,
+            Some(FakeSet::Prototype)
+        );
+        assert!(parse(&["updates", "--fake=0"]).is_err());
+        assert!(parse(&["updates", "--fake=lots"]).is_err());
+        // `--fake 30` must not swallow the subcommand position.
+        assert!(parse(&["--fake", "30", "updates"]).is_err());
+    }
+
+    #[test]
+    fn install_by_ids() {
+        let c = parse(&["install", "wu:a:1", "pack:b"]).unwrap();
+        let Command::Install(a) = c.command else {
+            panic!("not install")
+        };
+        assert_eq!(a.ids, ["wu:a:1", "pack:b"]);
+        assert!(!a.all && a.skip.is_empty() && a.category.is_empty());
+    }
+
+    #[test]
+    fn install_all_with_skips() {
+        let c = parse(&["install", "--all", "--skip", "display", "--skip", "wu:x:1"]).unwrap();
+        let Command::Install(a) = c.command else {
+            panic!("not install")
+        };
+        assert!(a.all);
+        assert_eq!(a.skip, ["display", "wu:x:1"]);
+    }
+
+    #[test]
+    fn install_by_category() {
+        let c = parse(&["install", "--category", "audio", "--no-retry"]).unwrap();
+        let Command::Install(a) = c.command else {
+            panic!("not install")
+        };
+        assert_eq!(a.category, ["audio"]);
+        assert!(a.no_retry);
+    }
+
+    #[test]
+    fn install_needs_something_and_no_mixing() {
+        assert!(parse(&["install"]).is_err());
+        assert!(parse(&["install", "wu:a:1", "--all"]).is_err());
+        assert!(parse(&["install", "wu:a:1", "--skip", "x"]).is_err());
+        assert!(parse(&["install", "--skip", "display"]).is_err());
+    }
+
+    #[test]
+    fn undo_and_mcp() {
+        assert_eq!(parse(&["undo"]).unwrap().command, Command::Undo { batch: None });
+        assert_eq!(
+            parse(&["undo", "7"]).unwrap().command,
+            Command::Undo { batch: Some(7) }
+        );
+        assert!(parse(&["undo", "seven"]).is_err());
+        assert_eq!(
+            parse(&["mcp"]).unwrap().command,
+            Command::Mcp {
+                allow_install: false
+            }
+        );
+        assert_eq!(
+            parse(&["mcp", "--allow-install"]).unwrap().command,
+            Command::Mcp {
+                allow_install: true
+            }
+        );
+    }
+
+    #[test]
+    fn fake_timing_is_hidden_but_parses() {
+        let c = parse(&["--fake-timing", "instant", "updates"]).unwrap();
+        assert_eq!(c.fake_timing, FakeTiming::Instant);
+    }
+}

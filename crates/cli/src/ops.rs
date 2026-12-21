@@ -1,0 +1,703 @@
+//! The operations behind every command and MCP tool, independent of how the
+//! result is printed: list devices, search for updates, plan and run an
+//! install, read history, undo.
+
+use std::{
+    collections::{BTreeSet, HashSet},
+    time::{Duration, Instant},
+};
+
+use detent_core::{
+    CandidateId, Category,
+    batch::{self, BatchPlan, Selection, SkipSet},
+    device::{Device, SourceKind},
+    eta::Eta,
+    ids::EntryId,
+    pipeline::{FailureAction, ItemState},
+    policy::{Blocklist, Evaluation, OfferedUpdate, PolicyOptions, evaluate_all},
+    runner::{BatchEvent, BatchReport, Control},
+};
+use detent_ipc::ClientKind;
+use futures::StreamExt;
+
+use crate::{
+    backend::Backend,
+    error::{CliError, Exit},
+    views::{
+        HistoryData, InstallData, InstallEventJson, InstallSummaryJson, NotOfferedJson,
+        RestorePointJson, ResultItemJson, ResultOutcomeJson, SourceJson, UndoData, UndoItemJson,
+        UpdateJson, UpdatesData, WarningJson,
+    },
+};
+
+/// Every present device.
+pub async fn devices(backend: &dyn Backend) -> Result<Vec<Device>, CliError> {
+    let inv = backend.inventory()?;
+    let mut devices = inv
+        .devices()
+        .await
+        .map_err(|f| CliError::error(format!("Couldn't list devices: {}", f.message)))?;
+    devices.sort_by(|a, b| {
+        (a.category(), a.name.as_str()).cmp(&(b.category(), b.name.as_str()))
+    });
+    Ok(devices)
+}
+
+/// Result of a full search.
+#[derive(Debug, Clone)]
+pub struct Search {
+    pub devices: Vec<Device>,
+    /// Offers sorted by category, then device name.
+    pub evaluation: Evaluation,
+    pub warnings: Vec<WarningJson>,
+}
+
+impl Search {
+    /// The `updates` document.
+    #[must_use]
+    pub fn updates_data(&self) -> UpdatesData {
+        let updates: Vec<UpdateJson> = self
+            .evaluation
+            .offered
+            .iter()
+            .map(UpdateJson::from)
+            .collect();
+        UpdatesData {
+            total_bytes: updates.iter().map(|u| u.size_bytes).sum(),
+            updates,
+            not_offered: self
+                .evaluation
+                .rejected
+                .iter()
+                .map(|(id, r)| NotOfferedJson::new(id, r))
+                .collect(),
+            warnings: self.warnings.clone(),
+        }
+    }
+}
+
+fn source_json(k: SourceKind) -> SourceJson {
+    match k {
+        SourceKind::WindowsUpdate => SourceJson::WindowsUpdate,
+        SourceKind::Pack => SourceJson::Pack,
+    }
+}
+
+/// Lists devices, asks every source (concurrently) and applies policy.
+///
+/// A failing source becomes a warning; if every source fails and nothing was
+/// found, the search fails.
+pub async fn search(backend: &dyn Backend) -> Result<Search, CliError> {
+    let devices = devices(backend).await?;
+    let sources = backend.sources()?;
+    let mut candidates = Vec::new();
+    let mut warnings = Vec::new();
+    let mut failed = HashSet::new();
+    {
+        let streams = sources.iter().map(|s| {
+            let kind = s.kind();
+            s.scan(&devices).map(move |r| (kind, r))
+        });
+        let mut all = futures::stream::select_all(streams);
+        while let Some((kind, r)) = all.next().await {
+            match r {
+                Ok(c) => candidates.push(c),
+                Err(f) => {
+                    failed.insert(kind);
+                    warnings.push(WarningJson {
+                        source: source_json(kind),
+                        message: f.message,
+                    });
+                }
+            }
+        }
+    }
+    if candidates.is_empty() && !sources.is_empty() && failed.len() == sources.len() {
+        let why: Vec<&str> = warnings.iter().map(|w| w.message.as_str()).collect();
+        return Err(CliError::error(format!(
+            "Couldn't search for updates: {}",
+            why.join("; ")
+        )));
+    }
+    let mut evaluation = evaluate_all(
+        &devices,
+        candidates,
+        &Blocklist::default(),
+        PolicyOptions::default(),
+    );
+    evaluation.offered.sort_by(|a, b| {
+        (a.category, a.device_name.as_str()).cmp(&(b.category, b.device_name.as_str()))
+    });
+    Ok(Search {
+        devices,
+        evaluation,
+        warnings,
+    })
+}
+
+/// What to install, as the command line or an MCP call said it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Request {
+    /// Explicit update ids (firmware allowed, skips ignored).
+    pub ids: Vec<String>,
+    /// Every offer except firmware and skips.
+    pub all: bool,
+    /// Restrict to these categories.
+    pub categories: Vec<String>,
+    /// Update ids or category names to leave out.
+    pub skip: Vec<String>,
+}
+
+/// Parses a category name as people type it (`display`, `USB`, `printers`).
+pub fn parse_category(s: &str) -> Option<Category> {
+    Category::ALL
+        .into_iter()
+        .find(|c| c.label().eq_ignore_ascii_case(s.trim()))
+}
+
+fn category_names() -> String {
+    Category::ALL
+        .iter()
+        .map(|c| c.label().to_ascii_lowercase())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Turns a request into a plan over `offers`. Unknown ids or categories are
+/// errors (exit 5 / 2), never silently dropped.
+pub fn plan(offers: &[OfferedUpdate], req: &Request) -> Result<BatchPlan, CliError> {
+    let known = |id: &str| offers.iter().any(|o| o.candidate.id.as_str() == id);
+    if !req.ids.is_empty() {
+        let unknown: Vec<&str> = req
+            .ids
+            .iter()
+            .map(String::as_str)
+            .filter(|id| !known(id))
+            .collect();
+        if !unknown.is_empty() {
+            return Err(CliError::not_found(format!(
+                "No update with id {}. Run `detent updates` to see what's offered",
+                unknown.join(", ")
+            )));
+        }
+        let ids: BTreeSet<CandidateId> = offers
+            .iter()
+            .filter(|o| req.ids.iter().any(|id| id == o.candidate.id.as_str()))
+            .map(|o| o.candidate.id.clone())
+            .collect();
+        return Ok(batch::plan(offers, &Selection::Only(ids), &SkipSet::default()));
+    }
+    if !req.all && req.categories.is_empty() {
+        return Err(CliError::usage(
+            "Say what to install: update ids, --all, or --category",
+        ));
+    }
+    let mut skip = SkipSet::default();
+    if !req.categories.is_empty() {
+        let mut wanted = BTreeSet::new();
+        for name in &req.categories {
+            let c = parse_category(name).ok_or_else(|| {
+                CliError::usage(format!(
+                    "Unknown category {name:?}. Categories: {}",
+                    category_names()
+                ))
+            })?;
+            wanted.insert(c);
+        }
+        skip.categories = Category::ALL
+            .into_iter()
+            .filter(|c| !wanted.contains(c))
+            .collect();
+    }
+    for s in &req.skip {
+        if let Some(c) = parse_category(s) {
+            skip.categories.insert(c);
+        } else if known(s) {
+            if let Ok(id) = CandidateId::new(s.as_str()) {
+                skip.candidates.insert(id);
+            }
+        } else {
+            return Err(CliError::not_found(format!(
+                "--skip {s}: no such update id or category. Categories: {}",
+                category_names()
+            )));
+        }
+    }
+    Ok(batch::plan(offers, &Selection::All, &skip))
+}
+
+/// Install options.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InstallOptions {
+    /// Retry each failed driver once automatically.
+    pub retry_once: bool,
+    /// Who is asking (shown by the helper; MCP installs are always confirmed).
+    pub client: ClientKind,
+}
+
+/// The outcome of [`install`].
+#[derive(Debug, Clone)]
+pub struct Installed {
+    pub data: InstallData,
+    pub exit: Exit,
+}
+
+const PROGRESS_EVERY: Duration = Duration::from_millis(500);
+
+/// Runs `plan` through the backend's runner, reporting events as they come.
+///
+/// The batch finishes on its own: once everything has settled the CLI retries
+/// each retryable failure once (unless disabled), then closes the batch.
+pub async fn install(
+    backend: &dyn Backend,
+    plan: &BatchPlan,
+    opts: InstallOptions,
+    mut on_event: impl FnMut(InstallEventJson),
+) -> Result<Installed, CliError> {
+    let runner = backend.runner(opts.client)?;
+    let journal_before = backend.journal().ok().and_then(|j| j.entries.last().map(|e| e.id));
+    on_event(InstallEventJson::plan(plan));
+
+    let (driver, mut handle) = runner.run(plan.clone());
+    let mut retried: HashSet<CandidateId> = HashSet::new();
+    let mut last_progress: Option<Instant> = None;
+    let mut report: Option<BatchReport> = None;
+    let consume = async {
+        while let Some(ev) = handle.events.next().await {
+            match ev {
+                BatchEvent::Started { .. } => {}
+                BatchEvent::RestorePoint(s) => {
+                    on_event(InstallEventJson::RestorePoint(RestorePointJson::from(&s)));
+                }
+                BatchEvent::Item(v) => on_event(InstallEventJson::item(&v)),
+                BatchEvent::Progress {
+                    downloaded_bytes,
+                    total_bytes,
+                    eta,
+                    ..
+                } => {
+                    let now = Instant::now();
+                    if last_progress.is_none_or(|t| now.duration_since(t) >= PROGRESS_EVERY) {
+                        last_progress = Some(now);
+                        on_event(InstallEventJson::Progress {
+                            downloaded_bytes,
+                            total_bytes,
+                            eta_seconds: match eta {
+                                Eta::Remaining(s) => Some(s),
+                                Eta::Done => Some(0),
+                                Eta::Measuring => None,
+                            },
+                            eta_text: eta.text().to_string(),
+                        });
+                    }
+                }
+                BatchEvent::Rejected { action, error } => {
+                    let id = match &action {
+                        Control::Retry(id) | Control::Dequeue(id) => Some(id.to_string()),
+                        Control::Enqueue(o) => Some(o.candidate.id.to_string()),
+                        Control::Cancel | Control::Close => None,
+                    };
+                    on_event(InstallEventJson::Refused {
+                        id,
+                        reason: error.to_string(),
+                    });
+                }
+                BatchEvent::Idle(r) => {
+                    let mut sent = false;
+                    if opts.retry_once {
+                        for it in &r.items {
+                            let retryable = matches!(
+                                it.state,
+                                ItemState::Failed {
+                                    retryable: true,
+                                    ..
+                                }
+                            ) && it.failure_action == Some(FailureAction::Retry);
+                            if retryable && retried.insert(it.id.clone()) {
+                                on_event(InstallEventJson::Retrying {
+                                    id: it.id.to_string(),
+                                });
+                                let _ = handle.control.unbounded_send(Control::Retry(it.id.clone()));
+                                sent = true;
+                            }
+                        }
+                    }
+                    if !sent {
+                        let _ = handle.control.unbounded_send(Control::Close);
+                    }
+                }
+                BatchEvent::Finished(r) => report = Some(r),
+            }
+        }
+    };
+    futures::join!(driver, consume);
+
+    let report = report.ok_or_else(|| {
+        CliError::error("The install stopped without reporting how it ended")
+    })?;
+    let batch = backend.journal().ok().and_then(|j| {
+        j.entries
+            .iter()
+            .rev()
+            .find(|e| {
+                Some(e.id) > journal_before
+                    && matches!(e.kind, detent_core::journal::EntryKind::Batch(_))
+            })
+            .map(|e| e.id.0)
+    });
+    let data = install_data(plan, &report, batch);
+    let exit = if data.summary.failed > 0 {
+        Exit::PartialFailure
+    } else if data.summary.installed == 0 && data.summary.cancelled > 0 {
+        Exit::Declined
+    } else {
+        Exit::Ok
+    };
+    Ok(Installed { data, exit })
+}
+
+fn install_data(plan: &BatchPlan, report: &BatchReport, batch: Option<u64>) -> InstallData {
+    let items: Vec<ResultItemJson> = report
+        .items
+        .iter()
+        .filter_map(|it| {
+            let o = plan.items.iter().find(|o| o.candidate.id == it.id)?;
+            let (outcome, reboot_required, message) = match &it.state {
+                ItemState::Done { reboot_required } => {
+                    (ResultOutcomeJson::Installed, *reboot_required, None)
+                }
+                ItemState::Failed { message, .. } => {
+                    (ResultOutcomeJson::Failed, false, Some(message.clone()))
+                }
+                _ => (ResultOutcomeJson::Cancelled, false, None),
+            };
+            let bound = report
+                .installed
+                .iter()
+                .find(|(id, _)| id == &it.id)
+                .and_then(|(_, out)| out.bound_after.as_ref())
+                .and_then(|d| d.version);
+            let to = if outcome == ResultOutcomeJson::Installed {
+                bound.or(o.candidate.version)
+            } else {
+                o.candidate.version
+            };
+            Some(ResultItemJson {
+                id: it.id.to_string(),
+                device_id: o.candidate.device.to_string(),
+                device_name: o.device_name.to_string(),
+                outcome,
+                from_version: o.installed_version.map(|v| v.to_string()),
+                to_version: to.map(|v| v.to_string()),
+                reboot_required,
+                message,
+            })
+        })
+        .collect();
+    let count = |k: ResultOutcomeJson| items.iter().filter(|i| i.outcome == k).count();
+    InstallData {
+        batch,
+        summary: InstallSummaryJson {
+            installed: count(ResultOutcomeJson::Installed),
+            failed: count(ResultOutcomeJson::Failed),
+            cancelled: count(ResultOutcomeJson::Cancelled),
+        },
+        reboot_required: items.iter().any(|i| i.reboot_required),
+        restore_point: report.restore_point.as_ref().map(RestorePointJson::from),
+        items,
+    }
+}
+
+/// The history document.
+pub fn history(backend: &dyn Backend) -> Result<HistoryData, CliError> {
+    Ok(HistoryData::new(&backend.journal()?))
+}
+
+/// Rolls back what history entry `entry` changed (default: the most recent
+/// entry with anything left to undo), newest device first.
+pub async fn undo(
+    backend: &dyn Backend,
+    entry: Option<u64>,
+    client: ClientKind,
+) -> Result<(UndoData, Exit), CliError> {
+    let journal = backend.journal()?;
+    let entry = match entry {
+        Some(n) => {
+            let id = EntryId(n);
+            if journal.get(id).is_none() {
+                return Err(CliError::not_found(format!(
+                    "There's no history entry #{n}. Run `detent history`"
+                )));
+            }
+            id
+        }
+        None => journal
+            .last_undoable()
+            .ok_or_else(|| CliError::not_found("Nothing to undo"))?,
+    };
+    let targets = journal.undo_targets(entry);
+    if targets.is_empty() {
+        return Err(CliError::not_found(format!(
+            "Nothing left to undo in #{}",
+            entry.0
+        )));
+    }
+    let mut items = Vec::new();
+    for t in &targets {
+        let r = backend.rollback(t, client).await;
+        items.push(match r {
+            Ok(out) => UndoItemJson {
+                device_id: t.device.to_string(),
+                device_name: t.device_name.to_string(),
+                succeeded: true,
+                method: Some(out.method.into()),
+                driver: out.bound_after.as_ref().map(Into::into),
+                message: None,
+                reboot_required: out.reboot_required,
+            },
+            // The helper isn't reachable at all: report that, don't list
+            // every device as failed.
+            Err(e) if e.exit == Exit::Unavailable => return Err(e),
+            Err(e) => UndoItemJson {
+                device_id: t.device.to_string(),
+                device_name: t.device_name.to_string(),
+                succeeded: false,
+                method: None,
+                driver: None,
+                message: Some(e.message),
+                reboot_required: false,
+            },
+        });
+    }
+    let exit = if items.iter().all(|i| i.succeeded) {
+        Exit::Ok
+    } else {
+        Exit::PartialFailure
+    };
+    let data = UndoData {
+        entry: entry.0,
+        reboot_required: items.iter().any(|i| i.reboot_required),
+        items,
+    };
+    Ok((data, exit))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        args::{FakeSet, FakeTiming},
+        backend::FakeBackend,
+    };
+    use futures::executor::block_on;
+
+    fn fake() -> FakeBackend {
+        FakeBackend::new(FakeSet::Prototype, FakeTiming::Instant)
+    }
+
+    fn offers() -> Vec<OfferedUpdate> {
+        block_on(search(&fake())).unwrap().evaluation.offered
+    }
+
+    #[test]
+    fn search_offers_the_prototype_five_sorted() {
+        let s = block_on(search(&fake())).unwrap();
+        let names: Vec<&str> = s
+            .evaluation
+            .offered
+            .iter()
+            .map(|o| o.device_name.as_str())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "NVIDIA GeForce RTX 4070",
+                "Intel Wi-Fi 6E AX211",
+                "Realtek High Definition Audio",
+                "Intel Serial IO I2C Host Controller",
+                "Fingerprint reader (Goodix)",
+            ]
+        );
+        assert!(s.warnings.is_empty());
+    }
+
+    #[test]
+    fn plan_by_ids_and_unknown_ids() {
+        let o = offers();
+        let id = o[2].candidate.id.to_string();
+        let p = plan(
+            &o,
+            &Request {
+                ids: vec![id.clone()],
+                ..Request::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(p.items.len(), 1);
+        assert_eq!(p.items[0].candidate.id.as_str(), id);
+        let e = plan(
+            &o,
+            &Request {
+                ids: vec![id, "wu:nope:1".into()],
+                ..Request::default()
+            },
+        )
+        .unwrap_err();
+        assert_eq!(e.exit, Exit::NotFound);
+        assert!(e.message.contains("wu:nope:1"));
+    }
+
+    #[test]
+    fn plan_all_with_category_and_id_skips() {
+        let o = offers();
+        let p = plan(
+            &o,
+            &Request {
+                all: true,
+                skip: vec!["Display".into(), o[1].candidate.id.to_string()],
+                ..Request::default()
+            },
+        )
+        .unwrap();
+        let names: Vec<&str> = p.items.iter().map(|i| i.device_name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "Realtek High Definition Audio",
+                "Intel Serial IO I2C Host Controller",
+                "Fingerprint reader (Goodix)",
+            ]
+        );
+        assert_eq!(p.excluded.len(), 2);
+    }
+
+    #[test]
+    fn plan_by_category() {
+        let o = offers();
+        let p = plan(
+            &o,
+            &Request {
+                categories: vec!["audio".into(), "NETWORK".into()],
+                ..Request::default()
+            },
+        )
+        .unwrap();
+        let names: Vec<&str> = p.items.iter().map(|i| i.device_name.as_str()).collect();
+        // Network installs after normal drivers.
+        assert_eq!(names, ["Realtek High Definition Audio", "Intel Wi-Fi 6E AX211"]);
+        let e = plan(
+            &o,
+            &Request {
+                categories: vec!["gpu".into()],
+                ..Request::default()
+            },
+        )
+        .unwrap_err();
+        assert_eq!(e.exit, Exit::Usage);
+        let e = plan(
+            &o,
+            &Request {
+                all: true,
+                skip: vec!["nonsense".into()],
+                ..Request::default()
+            },
+        )
+        .unwrap_err();
+        assert_eq!(e.exit, Exit::NotFound);
+        assert_eq!(plan(&o, &Request::default()).unwrap_err().exit, Exit::Usage);
+    }
+
+    #[test]
+    fn install_all_retries_the_flaky_driver_once_and_journals() {
+        let b = fake();
+        let o = block_on(search(&b)).unwrap().evaluation.offered;
+        let p = plan(
+            &o,
+            &Request {
+                all: true,
+                ..Request::default()
+            },
+        )
+        .unwrap();
+        let mut events = Vec::new();
+        let r = block_on(install(
+            &b,
+            &p,
+            InstallOptions {
+                retry_once: true,
+                client: ClientKind::Cli,
+            },
+            |e| events.push(e),
+        ))
+        .unwrap();
+        assert_eq!(r.exit, Exit::Ok);
+        assert_eq!(r.data.summary.installed, 5);
+        assert!(r.data.reboot_required); // the GPU
+        assert_eq!(r.data.batch, Some(2));
+        assert!(matches!(events[0], InstallEventJson::Plan { .. }));
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e, InstallEventJson::Retrying { .. }))
+                .count(),
+            1
+        );
+        let h = history(&b).unwrap();
+        assert_eq!(h.entries[0].id, 2);
+        assert_eq!(h.last_undoable, Some(2));
+    }
+
+    #[test]
+    fn install_without_retry_reports_partial_failure() {
+        let b = fake();
+        let o = block_on(search(&b)).unwrap().evaluation.offered;
+        let realtek = o
+            .iter()
+            .find(|o| o.device_name.as_str().starts_with("Realtek"))
+            .unwrap();
+        let p = plan(
+            &o,
+            &Request {
+                ids: vec![realtek.candidate.id.to_string()],
+                ..Request::default()
+            },
+        )
+        .unwrap();
+        let r = block_on(install(
+            &b,
+            &p,
+            InstallOptions {
+                retry_once: false,
+                client: ClientKind::Cli,
+            },
+            |_| {},
+        ))
+        .unwrap();
+        assert_eq!(r.exit, Exit::PartialFailure);
+        assert_eq!(r.data.summary.failed, 1);
+        assert!(r.data.items[0].message.as_deref().unwrap().contains("0x800f0247"));
+    }
+
+    #[test]
+    fn undo_last_then_nothing_left() {
+        let b = fake();
+        let (d, exit) = block_on(undo(&b, Some(1), ClientKind::Cli)).unwrap();
+        assert_eq!(exit, Exit::Ok);
+        assert_eq!(d.entry, 1);
+        assert!(d.items[0].succeeded);
+        let e = block_on(undo(&b, Some(1), ClientKind::Cli)).unwrap_err();
+        assert_eq!(e.exit, Exit::NotFound);
+        let e = block_on(undo(&b, Some(99), ClientKind::Cli)).unwrap_err();
+        assert_eq!(e.exit, Exit::NotFound);
+        // Undo with no number now undoes the rollback (it's the latest).
+        let (d, _) = block_on(undo(&b, None, ClientKind::Cli)).unwrap();
+        assert_eq!(d.entry, 2);
+    }
+
+    #[test]
+    fn categories_parse_like_people_type_them() {
+        assert_eq!(parse_category("usb"), Some(Category::Usb));
+        assert_eq!(parse_category(" Printers "), Some(Category::Printers));
+        assert_eq!(parse_category("gpu"), None);
+    }
+}
