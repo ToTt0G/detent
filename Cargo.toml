@@ -10,6 +10,7 @@ members = [
     "crates/app",
     "xtask",
     "packaging/winres",
+    "crates/update",
 ]
 default-members = ["crates/core", "crates/ipc", "crates/sdio", "crates/cli"]
 
@@ -27,6 +28,7 @@ detent-ipc = { path = "crates/ipc" }
 detent-wu = { path = "crates/wu" }
 detent-sdio = { path = "crates/sdio" }
 detent-winres = { path = "packaging/winres" }
+detent-update = { path = "crates/update" }
 
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

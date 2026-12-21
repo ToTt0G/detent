@@ -1,0 +1,7 @@
+# Detent release feed public key(s), minisign format. Every release feed
+# (releases.win.json) must carry a .minisig made with the matching secret key.
+#
+# NOT GENERATED YET: until the key ceremony in docs/RELEASING.md is done,
+# release builds trust no key and refuse every update (fail closed).
+# Paste the contents of the ceremony's detent-feed.pub below. Up to two keys
+# may be listed during a rotation (old and new).
