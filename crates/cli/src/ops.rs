@@ -507,45 +507,44 @@ pub async fn undo(
             entry.0
         )));
     }
-    let mut items = Vec::new();
-    for t in &targets {
-        match backend.rollback(t, client).await {
-            Ok(out) => items.push(UndoItemJson {
-                device_id: t.device.to_string(),
-                device_name: t.device_name.to_string(),
+    // One request for the whole entry: the helper shows one confirmation
+    // window listing every device (declined or unreachable: nothing was
+    // attempted, and that is the error).
+    let results = backend.rollback_entry(entry, client).await?;
+    let name_of = |device: &detent_core::DeviceInstanceId| {
+        targets
+            .iter()
+            .find(|t| &t.device == device)
+            .map_or_else(|| device.to_string(), |t| t.device_name.to_string())
+    };
+    let items: Vec<UndoItemJson> = results
+        .into_iter()
+        .map(|d| match d.result {
+            Ok(out) => UndoItemJson {
+                device_name: name_of(&d.device),
+                device_id: d.device.to_string(),
                 succeeded: true,
                 method: Some(out.method.into()),
                 driver: out.bound_after.as_ref().map(Into::into),
                 message: None,
                 reboot_required: out.reboot_required,
-            }),
-            // The helper isn't reachable, or the person said no: don't go on
-            // asking for every remaining device.
-            Err(e) if matches!(e.exit, Exit::Unavailable | Exit::Declined) => {
-                if items.is_empty() {
-                    return Err(e);
-                }
-                items.push(UndoItemJson {
-                    device_id: t.device.to_string(),
-                    device_name: t.device_name.to_string(),
-                    succeeded: false,
-                    method: None,
-                    driver: None,
-                    message: Some(e.message),
-                    reboot_required: false,
-                });
-                break;
-            }
-            Err(e) => items.push(UndoItemJson {
-                device_id: t.device.to_string(),
-                device_name: t.device_name.to_string(),
+            },
+            Err(message) => UndoItemJson {
+                device_name: name_of(&d.device),
+                device_id: d.device.to_string(),
                 succeeded: false,
                 method: None,
                 driver: None,
-                message: Some(e.message),
+                message: Some(message),
                 reboot_required: false,
-            }),
-        }
+            },
+        })
+        .collect();
+    if items.is_empty() {
+        return Err(CliError::error(format!(
+            "Detent's helper undid nothing in #{}",
+            entry.0
+        )));
     }
     let exit = if items.iter().all(|i| i.succeeded) {
         Exit::Ok
@@ -567,7 +566,7 @@ mod tests {
         args::{FakeSet, FakeTiming},
         backend::FakeBackend,
     };
-    use futures::executor::block_on;
+    use futures::{FutureExt, executor::block_on};
 
     fn fake() -> FakeBackend {
         FakeBackend::new(FakeSet::Prototype, FakeTiming::Instant)
@@ -848,14 +847,111 @@ mod tests {
         fn journal(&self) -> Result<detent_core::journal::Journal, CliError> {
             self.0.journal()
         }
-        fn rollback<'a>(
-            &'a self,
-            t: &'a detent_core::journal::UndoTarget,
+        fn rollback_entry(
+            &self,
+            entry: detent_core::ids::EntryId,
             c: ClientKind,
-        ) -> futures::future::BoxFuture<'a, Result<detent_core::source::RollbackOutcome, CliError>>
+        ) -> futures::future::BoxFuture<'_, Result<Vec<crate::backend::DeviceUndo>, CliError>>
         {
-            self.0.rollback(t, c)
+            self.0.rollback_entry(entry, c)
         }
+    }
+
+    /// The fake PC, with the helper's undo answer scripted.
+    struct ScriptedUndo(
+        FakeBackend,
+        Result<Vec<Result<(), String>>, CliError>,
+        std::sync::Mutex<Vec<detent_core::ids::EntryId>>,
+    );
+
+    impl Backend for ScriptedUndo {
+        fn label(&self) -> String {
+            self.0.label()
+        }
+        fn inventory(
+            &self,
+        ) -> Result<std::sync::Arc<dyn detent_core::source::Inventory>, CliError> {
+            self.0.inventory()
+        }
+        fn sources(
+            &self,
+        ) -> Result<Vec<std::sync::Arc<dyn detent_core::source::Source>>, CliError> {
+            self.0.sources()
+        }
+        fn runner(
+            &self,
+            c: ClientKind,
+        ) -> Result<std::sync::Arc<dyn detent_core::source::BatchRunner>, CliError> {
+            self.0.runner(c)
+        }
+        fn journal(&self) -> Result<detent_core::journal::Journal, CliError> {
+            self.0.journal()
+        }
+        fn rollback_entry(
+            &self,
+            entry: detent_core::ids::EntryId,
+            _: ClientKind,
+        ) -> futures::future::BoxFuture<'_, Result<Vec<crate::backend::DeviceUndo>, CliError>>
+        {
+            self.2.lock().unwrap().push(entry);
+            let j = self.0.journal().unwrap();
+            let targets = j.undo_targets(entry);
+            let r = self.1.clone().map(|results| {
+                results
+                    .into_iter()
+                    .zip(targets)
+                    .map(|(r, t)| crate::backend::DeviceUndo {
+                        device: t.device,
+                        result: r.map(|()| detent_core::source::RollbackOutcome {
+                            method: detent_core::journal::RollbackMethod::DiRollbackDriver,
+                            bound_after: t.restores,
+                            reboot_required: true,
+                        }),
+                    })
+                    .collect()
+            });
+            futures::future::ready(r).boxed()
+        }
+    }
+
+    #[test]
+    fn undo_is_one_request_for_the_whole_entry() {
+        // Declined in the helper's window: nothing attempted, exit 4.
+        let b = ScriptedUndo(
+            fake(),
+            Err(CliError {
+                exit: Exit::Declined,
+                message: "declined".into(),
+            }),
+            std::sync::Mutex::default(),
+        );
+        let e = block_on(undo(&b, None, ClientKind::Cli)).unwrap_err();
+        assert_eq!(e.exit, Exit::Declined);
+        assert_eq!(b.2.lock().unwrap().len(), 1);
+        // A device that could not be rolled back: partial failure, with the
+        // helper's message and the journal's device name.
+        let b = ScriptedUndo(
+            fake(),
+            Ok(vec![Err("no earlier driver".into())]),
+            std::sync::Mutex::default(),
+        );
+        let (d, exit) = block_on(undo(&b, Some(1), ClientKind::Cli)).unwrap();
+        assert_eq!(exit, Exit::PartialFailure);
+        assert_eq!(*b.2.lock().unwrap(), [detent_core::ids::EntryId(1)]);
+        assert!(!d.items[0].succeeded);
+        assert_eq!(d.items[0].message.as_deref(), Some("no earlier driver"));
+        let j = b.0.journal().unwrap();
+        let t = &j.undo_targets(detent_core::ids::EntryId(1))[0];
+        assert_eq!(d.items[0].device_name, t.device_name.to_string());
+        // Rolled back, restart needed.
+        let b = ScriptedUndo(fake(), Ok(vec![Ok(())]), std::sync::Mutex::default());
+        let (d, exit) = block_on(undo(&b, Some(1), ClientKind::Cli)).unwrap();
+        assert_eq!(exit, Exit::Ok);
+        assert!(d.items[0].succeeded && d.reboot_required);
+        // The helper answered with nothing: an error, not success.
+        let b = ScriptedUndo(fake(), Ok(vec![]), std::sync::Mutex::default());
+        let e = block_on(undo(&b, Some(1), ClientKind::Cli)).unwrap_err();
+        assert_eq!(e.exit, Exit::Error);
     }
 
     fn never_started(stage: Stage) -> (Installed, Vec<InstallEventJson>) {

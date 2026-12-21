@@ -103,9 +103,12 @@ to stdout (`Done. 4 installed, 1 failed.`, `Restart to finish.`).
 
 Rolls back every device changed by history entry `<entry>`, newest first
 (default: the most recent entry with anything left to undo). A rollback is
-itself an entry, so `undo` again undoes the undo. The helper confirms each
-device in its own window, so undoing a batch of three asks three times;
-cancelling one stops the rest.
+itself an entry, so `undo` again undoes the undo. The whole entry goes to the
+helper as one request, and its window asks once, listing every device;
+declining changes nothing (exit 4). A device that fails does not stop the
+others (exit 3). A device that had no driver before Detent installed one
+can't be rolled back; its item says how to remove the driver in Device
+Manager.
 
 ### `detent history`
 
@@ -318,7 +321,6 @@ To try it without touching drivers, add `"--fake"` to the arguments.
 - `get_device` only knows an update after `list_updates` ran in the same MCP
   session.
 - The fake backend's devices don't change after an install (its history does).
-- `undo` asks once per device (see above).
 - Driver pack folders are set in the settings file (or the app); the CLI has
   no command to change settings yet.
 

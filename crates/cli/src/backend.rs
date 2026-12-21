@@ -22,6 +22,7 @@ use detent_core::{
     batch::BatchPlan,
     device::{Device, InstalledDriver},
     fake::{FakeConfig, FakeInstaller, FakeScenario},
+    ids::EntryId,
     journal::{
         BatchItem, BatchRecord, ItemOutcome, Journal, RestorePointStatus, RollbackMethod,
         RollbackRecord, Timestamp, UndoTarget,
@@ -65,12 +66,24 @@ pub trait Backend: Send + Sync {
     /// The install journal, as last written.
     fn journal(&self) -> Result<Journal, CliError>;
 
-    /// Rolls back one device of a journal entry (also confirmed by the helper).
-    fn rollback<'a>(
-        &'a self,
-        target: &'a UndoTarget,
+    /// Undoes everything still undoable from journal entry `entry`, with
+    /// **one** confirmation in the helper's window for the whole entry. One
+    /// result per device, newest change first; a failed device does not stop
+    /// the others. `Err` when nothing was attempted (declined, helper
+    /// unreachable, nothing left to undo).
+    fn rollback_entry(
+        &self,
+        entry: EntryId,
         client: ClientKind,
-    ) -> BoxFuture<'a, Result<RollbackOutcome, CliError>>;
+    ) -> BoxFuture<'_, Result<Vec<DeviceUndo>, CliError>>;
+}
+
+/// How one device of an undone entry went.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceUndo {
+    pub device: DeviceInstanceId,
+    /// What Windows went back to, or why it couldn't (third-party text).
+    pub result: Result<RollbackOutcome, String>,
 }
 
 // ------------------------------------------------------------------ fake
@@ -220,37 +233,63 @@ impl Backend for FakeBackend {
         Ok(self.journal_lock()?.clone())
     }
 
-    fn rollback<'a>(
-        &'a self,
-        target: &'a UndoTarget,
+    fn rollback_entry(
+        &self,
+        entry: EntryId,
         client: ClientKind,
-    ) -> BoxFuture<'a, Result<RollbackOutcome, CliError>> {
+    ) -> BoxFuture<'_, Result<Vec<DeviceUndo>, CliError>> {
         if self.test_helper {
-            return helper_rollback(HelperMode::TestUnelevated, target, client);
+            return helper_rollback_entry(HelperMode::TestUnelevated, entry, client);
         }
         async move {
             let mut j = self.journal_lock()?;
-            let before = bound_after(&j, target);
-            j.record_rollback(RollbackRecord {
-                at: Timestamp::now(),
-                undoes: target.entry,
-                device: target.device.clone(),
-                device_name: target.device_name.clone(),
-                method: RollbackMethod::DiRollbackDriver,
-                before,
-                after: target.restores.clone(),
-                succeeded: true,
-                message: None,
-                reboot_required: false,
-            });
-            Ok(RollbackOutcome {
-                method: RollbackMethod::DiRollbackDriver,
-                bound_after: target.restores.clone(),
-                reboot_required: false,
-            })
+            let targets = one_per_device(j.undo_targets(entry));
+            if targets.is_empty() {
+                return Err(CliError::not_found(format!(
+                    "Nothing left to undo in #{}",
+                    entry.0
+                )));
+            }
+            let mut out = Vec::new();
+            for target in targets {
+                let before = bound_after(&j, &target);
+                j.record_rollback(RollbackRecord {
+                    at: Timestamp::now(),
+                    undoes: target.entry,
+                    device: target.device.clone(),
+                    device_name: target.device_name.clone(),
+                    method: RollbackMethod::DiRollbackDriver,
+                    before,
+                    after: target.restores.clone(),
+                    succeeded: true,
+                    message: None,
+                    reboot_required: false,
+                });
+                out.push(DeviceUndo {
+                    device: target.device,
+                    result: Ok(RollbackOutcome {
+                        method: RollbackMethod::DiRollbackDriver,
+                        bound_after: target.restores,
+                        reboot_required: false,
+                    }),
+                });
+            }
+            Ok(out)
         }
         .boxed()
     }
+}
+
+/// The newest change per device, like the helper: a batch that changed a
+/// device's driver and added an extension is undone once per device.
+fn one_per_device(mut targets: Vec<UndoTarget>) -> Vec<UndoTarget> {
+    let mut seen = Vec::new();
+    targets.retain(|t| {
+        let new = !seen.contains(&t.device);
+        seen.push(t.device.clone());
+        new
+    });
+    targets
 }
 
 /// The defaults, with driver packs counted though no folder is picked (the
@@ -445,23 +484,39 @@ fn helper_runner(_mode: HelperMode, _client: ClientKind) -> Result<Arc<dyn Batch
     Err(not_windows())
 }
 
-/// Asks the helper to roll back one device (it confirms in its own window).
+/// Asks the helper to undo journal entry `entry` (one confirmation in its
+/// own window for every device in it).
 #[cfg(windows)]
-fn helper_rollback(
+fn helper_rollback_entry(
     mode: HelperMode,
-    target: &UndoTarget,
+    entry: EntryId,
     client: ClientKind,
-) -> BoxFuture<'static, Result<RollbackOutcome, CliError>> {
+) -> BoxFuture<'static, Result<Vec<DeviceUndo>, CliError>> {
+    use detent_ipc::RollbackResult;
     // The client blocks while the helper waits for the person: run it on its
     // own thread and resolve a future when it's done.
     let helper = match helper_client(mode, client) {
         Ok(h) => h,
         Err(e) => return futures::future::ready(Err(e)).boxed(),
     };
-    let device = target.device.clone();
     let (tx, rx) = futures::channel::oneshot::channel();
     std::thread::spawn(move || {
-        let _ = tx.send(helper.rollback(device).map_err(|e| helper_error(&e)));
+        let r = helper
+            .rollback_entry(entry)
+            .map_err(|e| helper_error(&e))
+            .map(|results| {
+                results
+                    .into_iter()
+                    .map(|d| DeviceUndo {
+                        device: d.device_instance_id,
+                        result: match d.result {
+                            RollbackResult::RolledBack(o) => Ok(o),
+                            RollbackResult::Failed { message } => Err(message),
+                        },
+                    })
+                    .collect()
+            });
+        let _ = tx.send(r);
     });
     async move {
         rx.await
@@ -471,11 +526,11 @@ fn helper_rollback(
 }
 
 #[cfg(not(windows))]
-fn helper_rollback(
+fn helper_rollback_entry(
     _mode: HelperMode,
-    _target: &UndoTarget,
+    _entry: EntryId,
     _client: ClientKind,
-) -> BoxFuture<'static, Result<RollbackOutcome, CliError>> {
+) -> BoxFuture<'static, Result<Vec<DeviceUndo>, CliError>> {
     futures::future::ready(Err(not_windows())).boxed()
 }
 
@@ -568,12 +623,12 @@ impl Backend for SystemBackend {
         helper_journal(HelperMode::Real)
     }
 
-    fn rollback<'a>(
-        &'a self,
-        target: &'a UndoTarget,
+    fn rollback_entry(
+        &self,
+        entry: EntryId,
         client: ClientKind,
-    ) -> BoxFuture<'a, Result<RollbackOutcome, CliError>> {
-        helper_rollback(HelperMode::Real, target, client)
+    ) -> BoxFuture<'_, Result<Vec<DeviceUndo>, CliError>> {
+        helper_rollback_entry(HelperMode::Real, entry, client)
     }
 }
 
@@ -602,8 +657,10 @@ mod tests {
         let b = FakeBackend::new(FakeSet::Prototype, FakeTiming::Instant);
         let j = b.journal().unwrap();
         let t = j.undo_targets(j.last_undoable().unwrap()).remove(0);
-        let out = futures::executor::block_on(b.rollback(&t, ClientKind::Cli)).unwrap();
-        assert_eq!(out.bound_after, t.restores);
+        let out = futures::executor::block_on(b.rollback_entry(t.entry, ClientKind::Cli)).unwrap();
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].device, t.device);
+        assert_eq!(out[0].result.as_ref().unwrap().bound_after, t.restores);
         let j = b.journal().unwrap();
         assert_eq!(j.entries.len(), 2);
         assert!(j.is_undone(t.entry, &t.device));
