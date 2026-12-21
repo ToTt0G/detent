@@ -178,7 +178,18 @@ struct Store {
     strings: Vec<Vec<u8>>,
     string_index: HashMap<Vec<u8>, usize>,
     holder: Vec<Vec<u8>>,
+    /// Bytes in `holder` so far (see [`MAX_SUBSTITUTED_TOTAL`]).
+    holder_bytes: usize,
 }
+
+/// DEVIATION (robustness): one `%key%` substitution result is cut at this
+/// many bytes, and once all results together reach
+/// [`MAX_SUBSTITUTED_TOTAL`], fields are left unsubstituted. Real INFs stay
+/// far below both; a crafted one (`%a%` repeated over megabytes with a long
+/// `a`) would otherwise allocate terabytes inside the elevated helper.
+const MAX_SUBSTITUTED: usize = 64 * 1024;
+/// See [`MAX_SUBSTITUTED`].
+const MAX_SUBSTITUTED_TOTAL: usize = 64 * 1024 * 1024;
 
 fn idx(i: isize) -> Option<usize> {
     usize::try_from(i).ok()
@@ -353,10 +364,13 @@ impl Parser {
             }
         }
         // General case: substitute every `%key%` found.
+        if s.holder_bytes >= MAX_SUBSTITUTED_TOTAL {
+            return;
+        }
         let mut out = Vec::new();
         let mut found = false;
         let mut v = beg;
-        while v < end {
+        while v < end && out.len() < MAX_SUBSTITUTED {
             while s.at(Src::Buf, v) != b'%' && v < end {
                 out.push(s.at(Src::Buf, v));
                 v += 1;
@@ -392,7 +406,9 @@ impl Parser {
         if let Some(nul) = out.iter().position(|&b| b == 0) {
             out.truncate(nul);
         }
+        out.truncate(MAX_SUBSTITUTED);
         let len = isize::try_from(out.len()).unwrap_or(isize::MAX);
+        s.holder_bytes = s.holder_bytes.saturating_add(out.len());
         s.holder.push(out);
         self.tok = Tok {
             src: Src::Holder(s.holder.len() - 1),
@@ -558,6 +574,8 @@ const VERSION_KEYS: [&[u8]; field::COUNT] = [
 struct Indexer {
     s: Store,
     sections: Vec<Section>,
+    /// Section name → positions in `sections`, in file order.
+    section_index: HashMap<Vec<u8>, Vec<usize>>,
     crc: i32,
 }
 
@@ -574,8 +592,10 @@ impl Indexer {
                 strings: Vec::new(),
                 string_index: HashMap::new(),
                 holder: Vec::new(),
+                holder_bytes: 0,
             },
             sections: Vec::new(),
+            section_index: HashMap::new(),
             crc: 0,
         }
     }
@@ -585,12 +605,27 @@ impl Indexer {
     /// DEVIATION (unspecified in C++): SDIO keeps sections in an
     /// `unordered_multimap`, whose order for duplicate names is up to the
     /// standard library; we use file order.
+    ///
+    /// DEVIATION (robustness): looked up in an index built once after the
+    /// first pass, not by scanning every section on each call (an INF with
+    /// hundreds of thousands of sections made that quadratic).
     fn find(&self, name: &[u8]) -> Vec<Section> {
-        self.sections
-            .iter()
-            .filter(|s| s.name == name)
-            .cloned()
-            .collect()
+        self.section_index
+            .get(name)
+            .map(|ix| {
+                ix.iter()
+                    .filter_map(|&i| self.sections.get(i).cloned())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn index_sections(&mut self) {
+        let mut index: HashMap<Vec<u8>, Vec<usize>> = HashMap::new();
+        for (i, sec) in self.sections.iter().enumerate() {
+            index.entry(sec.name.clone()).or_default().push(i);
+        }
+        self.section_index = index;
     }
 
     /// First pass of `indexinf_ansi`: find sections, sum the checksum.
@@ -639,6 +674,7 @@ impl Indexer {
     fn run(mut self) -> InfIndex {
         let size = i32::try_from(self.s.buf.len()).unwrap_or(i32::MAX);
         self.scan_sections();
+        self.index_sections();
         self.read_strings();
         let mut fields: [Option<Vec<u8>>; field::COUNT] = Default::default();
         let (version, repeated_version_keys) = self.read_version(&mut fields);
@@ -878,6 +914,30 @@ CopyFiles=Copy
 Vendor="Example Corp"
 Dev.Desc = "Example ""Fast"" NIC"
 "#;
+
+    #[test]
+    fn crafted_infs_stay_cheap() {
+        // Many sections (each `find` used to scan all of them) and a field of
+        // repeated `%a%` with a long `a` (each substitution used to be kept
+        // whole).
+        let mut inf = String::from("[Version]\r\nProvider=");
+        inf.push_str(&"%a%".repeat(100_000));
+        inf.push_str("\r\nDriverVer=01/02/2024,1.0.0.0\r\n[Strings]\r\na=\"");
+        inf.push_str(&"x".repeat(4000));
+        inf.push_str("\"\r\n");
+        for i in 0..50_000 {
+            inf.push_str(&format!("[s{i}]\r\n"));
+        }
+        inf.push_str("[Manufacturer]\r\n");
+        for i in 0..2_000 {
+            inf.push_str(&format!("m{i}=missing{i}\r\n"));
+        }
+        let t = std::time::Instant::now();
+        let p = parse(inf.as_bytes());
+        assert!(t.elapsed() < std::time::Duration::from_secs(20));
+        let provider = p.fields[field::PROVIDER].as_ref().unwrap();
+        assert!(provider.len() <= MAX_SUBSTITUTED && provider.starts_with(b"xxx"));
+    }
 
     #[test]
     fn parses_like_sdio() {
