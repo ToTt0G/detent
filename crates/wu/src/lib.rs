@@ -1,69 +1,78 @@
-//! # detent-wu (stub)
+//! # detent-wu
 //!
-//! Windows Update source (WUA COM: `IUpdateSearcher` with
-//! `Type='Driver' and IsInstalled=0`), device inventory (SetupAPI/CfgMgr), and
-//! the Windows-side pieces of install and rollback (`DiRollbackDriver`, reading
-//! back the bound driver). Owned by the **wu** engineer; see docs/WORKPLAN.md.
+//! Detent's Windows side: the device inventory, the Windows Update source,
+//! and the few privileged Windows operations the elevated helper performs.
 //!
-//! Implements `detent_core::source::{Inventory, Source}`. Everything here is a
-//! placeholder that fails politely so the rest of the workspace links.
+//! | Item | What | Admin? |
+//! |---|---|---|
+//! | [`DeviceInventory`] | `Inventory`: present devices and their bound drivers (SetupAPI/CfgMgr32) | no |
+//! | [`WindowsUpdateSource`] | `Source`: driver updates from Windows Update (WUA COM) | scan: no; download: **yes** |
+//! | [`helper`] | install a WUA update by id, `DiRollbackDriver`, read back the bound driver, restore point, hide an update | **yes** (except reads) |
+//! | [`diag`] | raw records for `wu-probe` and test fixtures | no |
+//! | [`parse`] | all pure decoding and mapping, unit-tested on any OS | – |
+//!
+//! ## Threads and COM
+//!
+//! Every Windows call runs on a private thread in the COM multithreaded
+//! apartment; every function returns a `Send` future (or stream). Callers never
+//! initialize COM and can use any executor.
+//!
+//! ## Honest limits
+//!
+//! - A Windows Update search takes tens of seconds and returns everything at
+//!   once, so [`WindowsUpdateSource::scan`] yields all candidates when the
+//!   search ends (or one failure). Dropping the stream aborts the search.
+//! - WUA doesn't expose driver versions: they are parsed from the title and
+//!   left `None` when the title isn't recognised (policy then never treats the
+//!   candidate as newer on version).
+//! - WUA can't tell WHQL from attestation signing; Windows Update candidates
+//!   and installed Microsoft-signed drivers are both [`SignerClass::Whql`].
+//! - The search respects WSUS/Intune server selection and updates the user
+//!   hid (`IsHidden=0`).
+//!
+//! On other operating systems everything compiles and fails with a clear
+//! "needs Windows" [`Failure`], so the workspace builds and tests on Linux.
+//!
+//! [`SignerClass::Whql`]: detent_core::device::SignerClass::Whql
+//! [`Failure`]: detent_core::source::Failure
 
-// WUA COM and SetupAPI need FFI. Every unsafe block needs a `// SAFETY:` comment.
+// WUA COM and SetupAPI/CfgMgr need FFI. Every unsafe block has a `// SAFETY:` comment.
 #![allow(
     unsafe_code,
     reason = "WUA COM and SetupAPI/CfgMgr FFI; see SAFETY comments"
 )]
 
-use detent_core::{
-    device::{Candidate, Device, SourceKind},
-    source::{Failure, FailureKind, Inventory, ProgressFn, Source, Staged},
-};
-use futures::{FutureExt, StreamExt, future::BoxFuture, stream::BoxStream};
+pub mod diag;
+pub mod helper;
+pub mod parse;
+mod source;
 
-fn not_yet() -> Failure {
-    Failure::new(
-        FailureKind::Other,
-        "detent-wu is not implemented yet",
+#[cfg(windows)]
+mod com;
+#[cfg(windows)]
+mod inventory;
+#[cfg(windows)]
+mod privileged;
+#[cfg(windows)]
+mod wua;
+
+pub use source::{DeviceInventory, WindowsUpdateSource};
+
+#[cfg(not(windows))]
+use detent_core::source::Failure;
+
+/// The failure every Windows-only operation returns elsewhere.
+#[cfg(not(windows))]
+fn needs_windows<T: Send + 'static>() -> futures::future::BoxFuture<'static, Result<T, Failure>> {
+    use futures::FutureExt;
+    futures::future::ready(Err(Failure::new(
+        detent_core::source::FailureKind::Other,
+        "this needs Windows",
         false,
-    )
+    )))
+    .boxed()
 }
 
-/// Device inventory via SetupAPI/CfgMgr.
-#[derive(Debug, Default)]
-pub struct DeviceInventory;
-
-impl Inventory for DeviceInventory {
-    fn devices(&self) -> BoxFuture<'_, Result<Vec<Device>, Failure>> {
-        futures::future::ready(Err(not_yet())).boxed()
-    }
-}
-
-/// Windows Update driver source.
-#[derive(Debug, Default)]
-pub struct WindowsUpdateSource;
-
-impl Source for WindowsUpdateSource {
-    fn kind(&self) -> SourceKind {
-        SourceKind::WindowsUpdate
-    }
-
-    fn scan<'a>(&'a self, _devices: &'a [Device]) -> BoxStream<'a, Result<Candidate, Failure>> {
-        futures::stream::once(async { Err(not_yet()) }).boxed()
-    }
-
-    fn download<'a>(
-        &'a self,
-        _candidate: &'a Candidate,
-        _progress: ProgressFn,
-    ) -> BoxFuture<'a, Result<Staged, Failure>> {
-        futures::future::ready(Err(not_yet())).boxed()
-    }
-
-    fn verify<'a>(
-        &'a self,
-        _candidate: &'a Candidate,
-        _staged: &'a Staged,
-    ) -> BoxFuture<'a, Result<(), Failure>> {
-        futures::future::ready(Err(not_yet())).boxed()
-    }
-}
+/// Runs `f` on a private MTA thread (Windows only).
+#[cfg(windows)]
+use com::on_mta_thread;
