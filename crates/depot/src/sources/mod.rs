@@ -17,7 +17,7 @@ use crate::{
 };
 
 // One line per upstream, kept in this order:
-// sdio      (engineer B)
+pub mod sdio;
 // catalog   (engineer C)
 // nvidia    (engineer C)
 // amd       (engineer C)
@@ -40,6 +40,8 @@ pub struct TorrentStats {
     pub downloading: u32,
     /// Packs held for seeding.
     pub seeding: u32,
+    /// Bytes of packs on disk (downloading or seeding).
+    pub bytes_held: u64,
 }
 
 /// An upstream that runs a torrent client reports its figures through this.
@@ -130,10 +132,18 @@ impl Upstream {
 /// ones are included (the status page lists them) but never run.
 #[must_use]
 pub fn upstreams(cfg: &Config) -> Vec<Upstream> {
-    let _ = cfg; // Remove once an entry below uses `cfg`.
-    #[allow(unused_mut, reason = "upstream entries are added below")]
     let mut out: Vec<Upstream> = Vec::new();
-    // sdio:    out.push(Upstream::new(cfg, sdio::…, DAILY).with_torrent(…));
+    let sdio = Arc::new(sdio::SdioUpstream::new(&cfg.torrent));
+    out.push(
+        Upstream::from_parts(
+            cfg.upstream(UpstreamKind::Sdio),
+            UpstreamKind::Sdio,
+            sdio.clone(),
+            sdio.clone(),
+            DAILY,
+        )
+        .with_torrent(sdio),
+    );
     // catalog: out.push(Upstream::new(cfg, catalog::CatalogUpstream::new(), DAILY));
     // nvidia:  out.push(Upstream::new(cfg, nvidia::NvidiaUpstream::new(), …));
     // amd:     out.push(Upstream::new(cfg, amd::AmdUpstream::new(), DAILY));
