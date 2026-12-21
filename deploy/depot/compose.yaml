@@ -1,14 +1,18 @@
 # Detent depot. See docs/DEPOT.md, "Running it".
 #
 # Settings come from .env next to this file:
-#   DEPOT_BIND_IP       this server's Tailscale IPv4 (`tailscale ip -4`). The
-#                       API and status page are published on it only.
+#   DEPOT_URL           the address PCs use: https://<your-domain> behind a
+#                       reverse proxy, or http://<private address>:8740
+#   DEPOT_HTTP_BIND     host address the API and status page are published
+#                       on (default 127.0.0.1, for a reverse proxy on this
+#                       host; a private-network address to reach it directly)
+#   DEPOT_TRUSTED_PROXIES   reverse proxies whose client-address header is
+#                       believed, comma-separated ranges (e.g. 172.16.0.0/12)
+#   DEPOT_CLIENT_IP_HEADER  that header (default X-Forwarded-For)
 #   DEPOT_DATA          data folder on a big disk (default ./data)
 #   DEPOT_UID/GID       owner of DEPOT_DATA (default 10001)
-#   DEPOT_PEER_BIND_IP  where torrent peers may connect (default: the
-#                       Tailscale IP, so only outgoing peer connections;
-#                       0.0.0.0 to accept incoming peers too)
-#   DEPOT_PEER_PORT     host port for peers (default 8741)
+#   DEPOT_PEER_PORT     host port for torrent peers, TCP and UDP (DHT uses
+#                       the same port; default 8741)
 name: detent-depot
 services:
   depot:
@@ -20,11 +24,13 @@ services:
     restart: unless-stopped
     user: "${DEPOT_UID:-10001}:${DEPOT_GID:-10001}"
     environment:
-      DETENT_DEPOT_URL: "http://${DEPOT_BIND_IP:?set DEPOT_BIND_IP in .env (tailscale ip -4)}:8740"
+      DETENT_DEPOT_URL: "${DEPOT_URL:?set DEPOT_URL in .env}"
+      DETENT_DEPOT_TRUSTED_PROXIES: "${DEPOT_TRUSTED_PROXIES:-}"
+      DETENT_DEPOT_CLIENT_IP_HEADER: "${DEPOT_CLIENT_IP_HEADER:-}"
       RUST_LOG: "${RUST_LOG:-info}"
     ports:
-      - "${DEPOT_BIND_IP:?set DEPOT_BIND_IP in .env (tailscale ip -4)}:8740:8740"
-      - "${DEPOT_PEER_BIND_IP:-${DEPOT_BIND_IP}}:${DEPOT_PEER_PORT:-8741}:8741/tcp"
-      - "${DEPOT_PEER_BIND_IP:-${DEPOT_BIND_IP}}:${DEPOT_PEER_PORT:-8741}:8741/udp"
+      - "${DEPOT_HTTP_BIND:-127.0.0.1}:8740:8740"
+      - "${DEPOT_PEER_PORT:-8741}:8741/tcp"
+      - "${DEPOT_PEER_PORT:-8741}:8741/udp"
     volumes:
       - "${DEPOT_DATA:-./data}:/data"

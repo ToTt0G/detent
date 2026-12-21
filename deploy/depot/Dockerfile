@@ -8,6 +8,10 @@ FROM rust:1.100-bookworm AS build
 # shared server stays responsive.
 ARG CARGO_BUILD_JOBS=2
 ENV CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS}
+# aws-lc-sys (TLS for the SDIO torrent client) builds C with cmake.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends cmake clang \
+    && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
 COPY . .
 # The toolchain file pins this same release but also asks for the Windows
@@ -26,9 +30,10 @@ RUN apt-get update \
        --shell /usr/sbin/nologin depot \
     && mkdir /data && chown depot:depot /data
 COPY --from=build /usr/local/bin/detent-depot /usr/local/bin/detent-depot
-# Inside the container the depot listens on every interface; the published
-# port's host address (compose.yaml: DEPOT_BIND_IP) is what limits who can
-# connect. DETENT_DEPOT_URL (set by compose.yaml) is the address PCs use.
+# Inside the container the depot listens on every interface: who can reach
+# it is decided outside (a reverse proxy's network, or the host address the
+# port is published on). Every request needs a device token or a status-page
+# sign-in either way. DETENT_DEPOT_URL is the address PCs use.
 ENV DETENT_DEPOT_DATA=/data \
     DETENT_DEPOT_BIND=0.0.0.0 \
     DETENT_DEPOT_ALLOW_ANY_ADDRESS=true
