@@ -580,6 +580,34 @@ fn helper_runner(_mode: HelperMode, _client: ClientKind) -> Result<Arc<dyn Batch
     Err(not_windows())
 }
 
+/// `inner` behind a [`PreparingRunner`] when some vendor or SDIO switch is
+/// on: drivers Detent found there become bundles in the helper's intake
+/// folder before the batch reaches the helper (which starts first, as it
+/// makes that folder).
+///
+/// [`PreparingRunner`]: detent_sources::upstreams::prepare::PreparingRunner
+#[cfg(windows)]
+fn with_upstreams(
+    inner: Arc<dyn BatchRunner>,
+    settings: &Settings,
+    mode: HelperMode,
+    client: ClientKind,
+) -> Result<Arc<dyn BatchRunner>, CliError> {
+    use detent_core::source::{Failure, FailureKind};
+    use detent_sources::upstreams::prepare::PreparingRunner;
+    let Some(up) = detent_sources::scan::upstreams(settings, &detent_sources::target::this_pc())
+    else {
+        return Ok(inner);
+    };
+    let helper = helper_client(mode, client)?;
+    let before = Arc::new(move || {
+        helper
+            .ensure_running()
+            .map_err(|e| Failure::new(FailureKind::Other, e.to_string(), e.retryable()))
+    });
+    Ok(Arc::new(PreparingRunner::new(inner, up, before)))
+}
+
 /// Asks the helper to undo journal entry `entry` (one confirmation in its
 /// own window for every device in it).
 #[cfg(windows)]
@@ -745,6 +773,17 @@ impl Backend for SystemBackend {
         s
     }
 
+    #[cfg(windows)]
+    fn runner(&self, client: ClientKind) -> Result<Arc<dyn BatchRunner>, CliError> {
+        with_upstreams(
+            helper_runner(HelperMode::Real, client)?,
+            &self.settings(),
+            HelperMode::Real,
+            client,
+        )
+    }
+
+    #[cfg(not(windows))]
     fn runner(&self, client: ClientKind) -> Result<Arc<dyn BatchRunner>, CliError> {
         helper_runner(HelperMode::Real, client)
     }

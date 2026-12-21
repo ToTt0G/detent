@@ -121,6 +121,16 @@ fn history_json() {
 }
 
 #[test]
+fn sources_json() {
+    json_doc(
+        "sources.json",
+        "sources",
+        &["sources", "list", "--json", "--fake"],
+        Exit::Ok,
+    );
+}
+
+#[test]
 fn undo_json() {
     json_doc("undo.json", "undo", &["undo", "--json", "--fake"], Exit::Ok);
 }
@@ -248,6 +258,11 @@ fn human_updates() {
 #[test]
 fn human_history() {
     human("history.txt", &["history", "--fake"]);
+}
+
+#[test]
+fn sources_text() {
+    human("sources.txt", &["sources", "list", "--fake"]);
 }
 
 #[test]

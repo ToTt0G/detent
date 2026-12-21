@@ -1,0 +1,12 @@
+on  Windows Update             windows-update  (always on)
+off Your driver server         depot  (not paired; `detent depot pair` to use one)
+on  Microsoft Update Catalog   catalog
+on  NVIDIA                     nvidia
+on  AMD                        amd
+on  Intel                      intel
+on  Dell                       dell  (Dell PCs only)
+on  HP                         hp  (HP PCs only)
+on  Lenovo                     lenovo  (Lenovo PCs only)
+on  ASUS                       asus  (ASUS PCs only)
+on  SDIO packs                 sdio  (drivers are downloaded only to install them)
+on  Driver packs               packs

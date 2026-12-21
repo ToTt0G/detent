@@ -61,8 +61,11 @@ install its own malicious or vulnerable driver.
 - **Short request list** (`detent-ipc`): install Windows Update item *by
   UpdateID* (the helper searches WUA again itself), install pack driver *by
   manifest id* (from a manifest the helper fetched and verified itself), roll
-  back a device, create a restore point, status, subscribe, cancel. **No paths,
-  no hashes, no command lines** are accepted. Ids are validated on
+  back a device, create a restore point, status, subscribe, cancel. **No paths
+  and no command lines** are accepted. The only hashes a request carries
+  name a bundle (a depot's, or one Detent prepared from a vendor in the
+  intake folder; see *Local upstreams*); a hash only ever narrows what the
+  helper accepts, and the driver is still checked like any other. Ids are validated on
   deserialization; unknown fields are rejected; frames are capped at 1 MiB.
 - **The helper re-evaluates policy** (`detent_core::policy`) for every item:
   tier rules, ranking, blocklists. The UI's verdict is never trusted.
@@ -351,6 +354,86 @@ trusted no more than a driver pack.
 - **Policy** treats depot drivers like driver packs for boot-critical
   storage (Windows Update only) and refuses firmware from a depot.
 
+### Local upstreams (`upstream_intake.rs`, `sys/paths.rs`) (T1, T2, T3)
+
+Without a depot, Detent searches the vendors' and SDIO's catalogs itself
+(AMD, Intel, Dell, HP, Lenovo, ASUS, SDIO; docs/SOURCES.md). The vendors'
+download pages need cookies, redirects and per-vendor parsing that do not
+belong in the elevated process, so the **unelevated** Detent downloads the
+vendor's package and slices it into a bundle, and the helper takes only the
+bundle's file, by hash, and checks it as if a stranger had made it. That
+is the design choice: the helper gains one narrow, file-based input instead
+of seven web clients, and nothing it believes depends on the vendor's
+index, the caller, or the files' journey.
+
+**The intake folder** `%ProgramData%\Detent\intake` is made by the helper
+(`secure_dir`, like `staging`: a link, junction or untrusted owner is moved
+aside), owner Administrators, protected DACL
+`O:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x100082;;;BU)(A;OIIO;FA;;;CO)`:
+Users may add files (and read the folder's attributes), on the folder only;
+each file's creator has full control of that file. Users cannot list the
+folder, make subfolders, or read, change or delete anyone else's files.
+Detent writes `<sha256>.zip` there through a temporary file and a rename.
+
+**The request** is `InstallUpstreamDriver { offer_id, bundle_sha256,
+hardware_id }` (protocol 7). The helper matches an item only to a candidate
+it built with that same bundle hash; an item without a hash finds nothing.
+For each item it:
+
+1. Opens `intake\<bundle_sha256>.zip` (the hash is 64 hex digits, checked
+   on deserialization, so the name holds no path) with
+   `FILE_FLAG_OPEN_REPARSE_POINT` and refuses it unless the opened handle is
+   a regular file, not a reparse point, and at most 4 GiB.
+2. Copies it into the admin-only staging folder (`create_new`) while
+   hashing, and goes on only if the copy's SHA-256 is `bundle_sha256`.
+   From here on the helper reads only its own copy: whatever the person
+   does to the intake file afterwards is irrelevant (T2).
+3. Unpacks the copy with the depot's archive rules (no absolute, `..`,
+   drive or device paths, no links, no duplicate names, at most 20 000
+   entries, 2 GiB a file, 6 GiB in all, counted as written) and deletes it.
+   The manifest must be for `offer_id`.
+4. Builds the candidate **from the INF only**: `DriverVer` version and
+   date, `Provider` and `ClassGuid` are read from each INF the manifest
+   names (`detent_sdio::verify::inf_facts`, same path, size and
+   repeated-key rules as the other checks), and the first INF that then
+   passes `verify_package` is used: `hardware_id` on a model line for this
+   Windows version and architecture, its catalog for this architecture in
+   the package, the catalog's `OSAttr` covering this build. Nothing the
+   vendor's index or the caller said reaches the candidate: not the
+   version, date, provider, class, title or size.
+5. Offers it to every device that has `hardware_id`, at the rank Windows
+   would give it, as `Attestation` (the weakest signer Detent accepts)
+   until the certificate is read.
+
+Then the usual path: policy in the resolver on those facts (never older,
+better rank, never a generic match over a working driver), the
+confirmation window (marked "from the vendor, via Detent"), and right
+before installing the *Driver packages* checks: the staged folder re-read
+against the candidate (`verify_package` again), the device re-read, every
+file hashed into the catalog, `WinVerifyTrust` with the driver policy,
+signer class from the certificate, policy again with those, install on
+exactly this device, read-back. Policy treats these drivers like driver
+packs: never boot-critical storage, never firmware.
+
+*What an attacker on the person's account can do:* put any file in the
+intake folder and ask for it. They get exactly what they could get by
+handing the helper a driver pack: a package that installs only if it is
+signed by Microsoft for this Windows, lists the device, is newer and ranks
+at least as well as what is installed, and passes the person's
+confirmation. They cannot make the helper read a file outside the folder
+(no paths; no links), swap the files after the check (the helper's own
+copy), or pass a claim about the package (there is none). A hard link
+named like a bundle could point the helper at a file the person cannot
+read; making one needs write access to that file, and the helper only
+hashes it and refuses it unless the hash is the one asked for. Filling the
+disk is bounded by the size limits and the person's own quota; the
+unelevated side deletes each bundle after the batch.
+
+*What a malicious vendor feed or torrent can do:* serve a different
+package than its index described. Detent then offers what the INF says,
+or nothing; an older but signed driver is refused by policy (T3), and the
+blocklist applies when it exists.
+
 ### Driver backups (`backup.rs`, `server/backups.rs`) (T2, T7, T8)
 
 - **Backup** copies, for every `oemNN.inf` bound to a present device
@@ -412,7 +495,8 @@ trusted no more than a driver pack.
   environment, which the unelevated caller controls.
 - `%ProgramData%\Detent`: owner Administrators, protected DACL (SYSTEM and
   Administrators full, Users read). `…\staging` and `…\depot.json`: SYSTEM
-  and Administrators only. If either folder already exists as a link or junction, or has an
+  and Administrators only. `…\intake`: Users may add files only (see
+  *Local upstreams*). If any of these folders already exists as a link or junction, or has an
   owner other than SYSTEM, Administrators or TrustedInstaller, it is renamed
   aside and recreated.
 - The journal is written atomically: a new uniquely named file

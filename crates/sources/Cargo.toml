@@ -30,6 +30,9 @@ detent-depot = { path = "../depot", default-features = false, features = ["upstr
 tokio = { version = "1", features = ["rt-multi-thread"] }
 
 [target.'cfg(windows)'.dependencies]
+# librqbit's SHA-1 (SDIO's torrent) is aws-lc: on Windows it builds with
+# the crate's prebuilt NASM objects, so building Detent needs no NASM.
+aws-lc-rs = { version = "1.20", default-features = false, features = ["prebuilt-nasm"] }
 # The depot's toast (WinRT), the detent:// handler and the AppUserModelID (registry).
 windows = { version = "0.101", features = [
     "Foundation",

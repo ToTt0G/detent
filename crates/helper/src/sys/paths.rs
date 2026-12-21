@@ -6,6 +6,7 @@
 //! | `%ProgramData%\Detent` (journal, log) | Administrators | SYSTEM, Administrators: full; Users: read |
 //! | `…\Detent\staging` | Administrators | SYSTEM, Administrators: full; nobody else |
 //! | `…\Detent\depot.json` (the driver server's token) | Administrators | SYSTEM, Administrators: full; nobody else ([`write_private`]) |
+//! | `…\Detent\intake` (bundles Detent prepared, unelevated) | Administrators | SYSTEM, Administrators: full; Users: add files only (not list, read or delete others'); each file's creator: full on that file |
 //!
 //! `%ProgramData%` lets every user create folders, so a user could create
 //! `Detent` first and keep control of it as its owner. If either folder
@@ -61,6 +62,13 @@ pub struct DataDirs {
 
 const ROOT_SDDL: &str = "O:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)";
 const STAGING_SDDL: &str = "O:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
+/// The intake folder: users may add files (`FILE_ADD_FILE`), read the
+/// folder's attributes and wait on it (`0x100082`), on the folder only;
+/// CREATOR OWNER, inherited by files only, gives each file's creator full
+/// control of that file. Nobody but SYSTEM and administrators may list the
+/// folder, make subfolders or delete others' files.
+const INTAKE_SDDL: &str =
+    "O:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x100082;;;BU)(A;OIIO;FA;;;CO)";
 /// A file only SYSTEM and administrators can open.
 const PRIVATE_FILE_SDDL: &str = "O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)";
 
@@ -281,12 +289,14 @@ pub fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
     written
 }
 
-/// Creates (or checks and re-locks) `%ProgramData%\Detent` and its staging folder.
+/// Creates (or checks and re-locks) `%ProgramData%\Detent`, its staging
+/// folder and its intake folder.
 pub fn prepare() -> io::Result<DataDirs> {
     let root = program_data()?.join("Detent");
     secure_dir(&root, ROOT_SDDL)?;
     let staging = root.join("staging");
     secure_dir(&staging, STAGING_SDDL)?;
+    secure_dir(&root.join(detent_ipc::files::INTAKE_DIR), INTAKE_SDDL)?;
     let backups = root.join(detent_ipc::files::BACKUPS_DIR);
     if std::fs::symlink_metadata(&backups).is_ok() {
         secure_dir(&backups, ROOT_SDDL)?;
@@ -305,5 +315,8 @@ mod tests {
         assert!(SecurityDescriptor::from_sddl(PRIVATE_FILE_SDDL).is_ok());
         assert!(!PRIVATE_FILE_SDDL.contains(";BU)"));
         assert!(!STAGING_SDDL.contains(";BU)"));
+        assert!(SecurityDescriptor::from_sddl(INTAKE_SDDL).is_ok());
+        // Users: add files to the folder itself, nothing inherited.
+        assert!(INTAKE_SDDL.contains("(A;;0x100082;;;BU)"));
     }
 }

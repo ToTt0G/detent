@@ -1,0 +1,82 @@
+{
+  "schema_version": 1,
+  "kind": "sources",
+  "backend": "fake:prototype",
+  "untrusted_fields": [],
+  "data": {
+    "sources": [
+      {
+        "name": "windows-update",
+        "label": "Windows Update",
+        "on": true,
+        "note": "always on"
+      },
+      {
+        "name": "depot",
+        "label": "Your driver server",
+        "on": false,
+        "note": "not paired; `detent depot pair` to use one"
+      },
+      {
+        "name": "catalog",
+        "label": "Microsoft Update Catalog",
+        "on": true,
+        "note": null
+      },
+      {
+        "name": "nvidia",
+        "label": "NVIDIA",
+        "on": true,
+        "note": null
+      },
+      {
+        "name": "amd",
+        "label": "AMD",
+        "on": true,
+        "note": null
+      },
+      {
+        "name": "intel",
+        "label": "Intel",
+        "on": true,
+        "note": null
+      },
+      {
+        "name": "dell",
+        "label": "Dell",
+        "on": true,
+        "note": "Dell PCs only"
+      },
+      {
+        "name": "hp",
+        "label": "HP",
+        "on": true,
+        "note": "HP PCs only"
+      },
+      {
+        "name": "lenovo",
+        "label": "Lenovo",
+        "on": true,
+        "note": "Lenovo PCs only"
+      },
+      {
+        "name": "asus",
+        "label": "ASUS",
+        "on": true,
+        "note": "ASUS PCs only"
+      },
+      {
+        "name": "sdio",
+        "label": "SDIO packs",
+        "on": true,
+        "note": "drivers are downloaded only to install them"
+      },
+      {
+        "name": "packs",
+        "label": "Driver packs",
+        "on": true,
+        "note": null
+      }
+    ]
+  }
+}

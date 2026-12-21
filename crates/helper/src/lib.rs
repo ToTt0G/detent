@@ -40,6 +40,7 @@ pub mod resolve;
 pub mod server;
 pub mod services;
 pub mod sources;
+pub mod upstream_intake;
 
 #[cfg(windows)]
 pub mod sys;

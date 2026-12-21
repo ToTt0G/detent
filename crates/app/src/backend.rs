@@ -410,11 +410,29 @@ impl Backend {
                 },
             )
             .run(plan),
-            Imp::Real(r) => r
-                .helper
-                .clone()
-                .with_restore_point(s.restore_point)
-                .run(plan),
+            Imp::Real(r) => {
+                let helper = r.helper.clone().with_restore_point(s.restore_point);
+                // Drivers Detent found at a vendor or SDIO become bundles in
+                // the helper's intake folder first (the helper starts
+                // before that, as it makes the folder).
+                match detent_sources::scan::upstreams(s, &r.target) {
+                    Some(up) => {
+                        let starter = r.helper.clone();
+                        let before = Arc::new(move || {
+                            starter.ensure_running().map_err(|e| {
+                                Failure::new(FailureKind::Other, e.to_string(), e.retryable())
+                            })
+                        });
+                        detent_sources::upstreams::prepare::PreparingRunner::new(
+                            Arc::new(helper),
+                            up,
+                            before,
+                        )
+                        .run(plan)
+                    }
+                    None => helper.run(plan),
+                }
+            }
         }
     }
 

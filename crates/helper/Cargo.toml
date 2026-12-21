@@ -38,6 +38,8 @@ futures.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+# Hashing bundles taken from the intake folder (src/upstream_intake.rs).
+sha2 = "0.11"
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.101", features = [
@@ -67,6 +69,8 @@ windows = { version = "0.101", features = [
 [dev-dependencies]
 # The mock driver server, for the re-resolve tests.
 detent-sources = { workspace = true, features = ["mock-depot"] }
+# Test bundles for the intake checks.
+zip = { version = "9.10", default-features = false, features = ["deflate"] }
 
 [build-dependencies]
 detent-winres.workspace = true

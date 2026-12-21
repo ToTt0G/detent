@@ -18,6 +18,13 @@ The depot:
   does today: Microsoft signature, INF, hardware id and policy. A depot can
   offer a driver, but it can't make a PC trust one.
 
+**Without a depot**, Detent runs the same upstreams itself on the PC
+(AMD, Intel, Dell, HP, Lenovo, ASUS and SDIO; the catalog and NVIDIA have
+their own PC sources), so a freshly installed PC finds an update for every
+device it can with no setup (docs/SOURCES.md, *Without a driver server*).
+A depot adds what one PC can't do alone: one index and one download for
+several PCs, packs kept between installs, and notifications.
+
 It's for personal use. Each person runs their own depot for their own PCs
 and fetches from the sources' official channels. Detent hosts no mirror. A
 depot runs either on a private network or behind HTTPS on the internet,
@@ -146,9 +153,14 @@ changes **and** the new bundles are ready.
   - **Verify:** uses the same package checks as driver packs.
 - **Which sources the PC uses** once a depot is paired:
   - **Windows Update stays local.** Its installs go through WUA on the PC.
-  - **Local catalog, NVIDIA and pack sources switch off by default,** because
-    the depot covers them. Settings can turn them back on.
-  - **Dedupe order:** WU > Depot > Catalog > NVIDIA > packs.
+  - **Local catalog, NVIDIA, vendor (AMD, Intel, Dell, HP, Lenovo, ASUS),
+    SDIO and pack sources switch off when pairing,** because the depot
+    covers them. Settings or `detent sources enable <name>` can turn them
+    back on; unpairing restores every switch as it was before pairing.
+    Detent does not ask the depot which upstreams it runs: a depot that
+    turned one off leaves that gap until the person turns the local one on.
+  - **Dedupe order:** WU > Depot > Catalog > vendors (NVIDIA, AMD, Intel,
+    Dell, HP, Lenovo, ASUS) > SDIO > the person's own packs.
 - **The helper** reads the depot from its own admin-only
   `%ProgramData%\Detent\depot.json` (URL and token), never from the user's
   settings file.
@@ -392,9 +404,11 @@ Settings for `serve` can also come from the environment:
 | Crate | What |
 |---|---|
 | `crates/depot-proto` | Wire types shared by the server and Detent (serde, platform-neutral). |
-| `crates/depot` | Server library and the `detent-depot` binary: index, subscribers, plans, shelf, feed, HTTP API, status page, pairing, indexers. |
+| `crates/depot` | Server library and the `detent-depot` binary: index, subscribers, plans, shelf, feed, HTTP API, status page, pairing, indexers. Two features: `upstreams` (the seam, bundles, `plan` and `sources/*`, which Detent on the PC uses with `default-features = false`) and `server` (default: axum, SQLite, the store, the API and the binary). |
 | `crates/depot/src/sources/*` | One indexer and fetcher per source, reusing `detent_sdio` (index, extract) and `detent_catalog` (catalog, NVIDIA, CAB, 7z). |
 | `crates/sources/src/depot.rs` | `DepotSource` for the app and CLI. |
+| `crates/sources/src/upstreams/` | `LocalUpstreams`: the upstreams run on the PC without a depot, and `PreparingRunner`, which turns their drivers into bundles in the helper's intake folder before an install. |
+| `crates/helper/src/upstream_intake.rs` | The helper's side: a bundle from the intake folder, by hash, checked from its INF alone. |
 | `crates/helper/src/depot.rs` | The helper's depot lookup and download into staging. |
 | `crates/cli` | `detent depot pair|status|unpair`, `detent notify`, and installing or removing the scheduled task. |
 

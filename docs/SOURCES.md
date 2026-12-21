@@ -20,6 +20,11 @@ there to the user's PC.
 | Windows Update | `detent-wu` | Everything Microsoft distributes to this PC | Windows Update (WUA) | on |
 | Microsoft Update Catalog | `detent-catalog` (`mucat`) | Drivers Microsoft publishes but doesn't push to this PC (OEM-specific, optional, older-OS products, ...) | `*.download.windowsupdate.com` | on |
 | NVIDIA | `detent-catalog` (`nvidia`) | GeForce/RTX/Quadro GPUs: NVIDIA's newest Game Ready (or Studio) DCH driver | `us.download.nvidia.com` | on (Game Ready) |
+| Driver server | `detent-sources::depot` | Whatever the person's own depot found (docs/DEPOT.md) | the depot | when paired |
+| AMD | `detent-depot` (`sources::amd`), run on the PC | Radeon GPUs: AMD's current Adrenalin driver | AMD's download server | on |
+| Intel | `detent-depot` (`sources::intel`) | Intel graphics, Wi-Fi, Bluetooth, Ethernet, chipset: the Driver & Support Assistant catalog | `downloadmirror.intel.com` | on |
+| Dell, HP, Lenovo, ASUS | `detent-depot` (`sources::{dell,hp,lenovo,asus}`) | That maker's driver list for this model (their PCs and boards only) | the maker's download servers | on |
+| SDIO | `detent-depot` (`sources::sdio`) | Snappy Driver Installer Origin's packs, found through SDIO's torrent; one pack downloaded only to install from it | SDIO's web seed, else its torrent | on |
 | Driver packs | `detent-sdio` | Snappy Driver Installer Origin packs **the user already has** | the user's disk | when folders are picked |
 
 The defaults are the person's settings (`detent-sources`,
@@ -29,9 +34,11 @@ only through `SetPackFolders` and the helper's confirmation window) before
 the helper installs from them.
 
 When two sources offer the same driver for a device, Detent keeps the one
-Windows trusts most: **Windows Update, then the catalog, then NVIDIA, then
-driver packs** (`detent_catalog::dedupe::prefer_trusted`, run on the merged
-scan before policy). Policy then picks at most one driver per device and never offers one
+Windows trusts most: **Windows Update, then the driver server, then the
+catalog, then the vendors (NVIDIA, AMD, Intel, Dell, HP, Lenovo, ASUS),
+then SDIO, then the person's own driver packs**
+(`detent_catalog::dedupe::prefer_trusted`, run on the merged scan before
+policy). Policy then picks at most one driver per device and never offers one
 older than what is installed (see `crates/core/src/policy.rs`).
 
 ### Extension drivers
@@ -53,6 +60,49 @@ update's details page (`CatalogSource::resolve_update`, one request); NVIDIA's
 lookup on the requested channel; a scan of the folders on its own trusted
 pack-folder list (`%ProgramData%\Detent\pack-folders.json`). Its web sources run **without a
 cache** and download into `%ProgramData%\Detent\staging`.
+
+## Without a driver server: the vendors and SDIO
+
+A freshly installed PC needs no setup and no server: Detent itself asks
+the upstreams a depot uses (docs/DEPOT.md) about this PC
+(`detent_sources::upstreams`). The catalog and NVIDIA keep their own PC
+sources above; AMD, Intel, Dell, HP, Lenovo, ASUS and SDIO run the depot's
+code (`detent-depot` built with only its `upstreams` feature: no server, no
+database).
+
+- **Scan.** Detent builds the same inventory it would send a depot (ids,
+  installed drivers, maker and model), asks every switched-on upstream at
+  once and shows each one's drivers as soon as it answers. Offers are
+  matched with the depot's own ranking (`detent_depot::plan`, which runs
+  `detent_core::policy`): one best driver per device and upstream, never
+  older than what is installed. A failing upstream is reported by name and
+  the others go on.
+- **Caches** are per user, under `%LOCALAPPDATA%\Detent\upstreams\<name>\`,
+  with the depot's schedule: AMD's and Intel's feeds are read at most once
+  a day (`feed.json`; an older copy is used if the vendor is down); Dell,
+  HP, Lenovo and ASUS keep this model's list for a day; SDIO checks its
+  torrent at most every 20 hours, conditionally, and keeps the pack
+  indexes (about 28 MB) only while the release is unchanged. Packages are
+  not cached.
+- **SDIO on a PC** matches in memory, one pack index at a time, against
+  this PC's ids only. A pack (hundreds of MB) is downloaded only to install
+  a driver from it: from SDIO's web seed over HTTPS when it has the pack,
+  else from the torrent with only that pack selected. While downloading,
+  Detent uploads at most 256 KiB/s, opens no listening port and uses no
+  DHT (no firewall prompt); it **stops sharing as soon as the download is
+  complete** and deletes the pack once the driver is cut out of it.
+- **Installing.** Detent downloads the vendor's package itself, cuts the
+  driver out into a bundle and puts it in the helper's intake folder
+  (`%ProgramData%\Detent\intake\<sha256>.zip`) before asking the helper,
+  so one confirmation window lists every driver. The helper takes the
+  bundle by hash and builds the driver's facts from its INF alone
+  (THREAT_MODEL §5, *Local upstreams*). Bundles are deleted after the batch.
+- **Switches.** Each upstream has its own switch (Settings, or
+  `detent sources enable|disable <name>`); all are on by default.
+  **Pairing a depot turns them all off**, with the catalog, NVIDIA and
+  driver packs, because the depot asks the same upstreams; unpairing puts
+  every switch back as it was. Turning one back on while paired is allowed
+  (dedupe keeps the depot's copy of the same driver).
 
 ## Windows Update (`detent-wu`)
 
@@ -199,7 +249,8 @@ one installs. Rollback uses the journal like any other driver.
 Snappy Driver Installer Origin packs (`DP_*.7z` plus SDIO's indexes) that
 the user already has on disk. Detent matches them with a port of SDIO's own
 matcher, extracts only the chosen driver's folder, and verifies the INF and
-catalog as above. Detent does not download packs (PLAN §6), and pack drivers
+catalog as above. This source only reads packs on disk (the SDIO upstream
+above is the one that downloads), and pack drivers
 are only offered for devices without a working driver unless the user opts
 in, and never for storage controllers.
 

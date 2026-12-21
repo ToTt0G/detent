@@ -215,6 +215,26 @@ fn source_label(s: crate::views::SourceJson) -> &'static str {
     }
 }
 
+/// `detent sources`: one line per source.
+#[must_use]
+pub fn sources(d: &crate::views::SourcesData) -> String {
+    let mut out = String::new();
+    for s in &d.sources {
+        let _ = write!(
+            out,
+            "{:<3} {:<26} {}",
+            if s.on { "on" } else { "off" },
+            clean(&s.label),
+            s.name
+        );
+        if let Some(n) = &s.note {
+            let _ = write!(out, "  ({})", clean(n));
+        }
+        out.push('\n');
+    }
+    out
+}
+
 /// Which `detent depot` command printed [`DepotData`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DepotAction {
@@ -240,7 +260,8 @@ pub fn depot(d: &DepotData, action: DepotAction) -> String {
             let _ = writeln!(out, "Paired with {}.", server_words(d));
             out.push_str(
                 "Updates now come from Windows Update and this driver server. The catalog, \
-                 NVIDIA and driver packs are off; turn them back on in Settings.\n",
+                 NVIDIA, the vendors and driver packs are off; turn them back on in Settings \
+                 or with `detent sources enable`.\n",
             );
             if d.notify {
                 out.push_str("Detent will tell you when new drivers are ready.\n");

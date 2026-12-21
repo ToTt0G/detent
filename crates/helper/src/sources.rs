@@ -7,6 +7,7 @@
 //! | NVIDIA | NVIDIA's lookup for the requested channel ([`NvidiaLookup`]) | `NvidiaSource` |
 //! | Driver packs | scan of the trusted pack folders | `PackSource` ([`TrustedPacks`]) |
 //! | Driver server | `GET /v1/offers/{id}`: same hardware id and bundle ([`TrustedDepot`]) | `DepotSource` |
+//! | Vendors and SDIO, found by Detent itself | the bundle in the intake folder, by its hash; the candidate from its INF ([`UpstreamIntake`]) | the same, in staging |
 //!
 //! Every web source runs **without a cache** (a cache in a folder the
 //! person can write would let them feed the helper answers) and downloads
@@ -43,6 +44,7 @@ use crate::{
     pack_folders::TrustedPacks,
     packages::{BlockingCheck, PackageCheck},
     resolve::ItemLookup,
+    upstream_intake::{SharedIntake, UpstreamIntake},
 };
 
 /// What the real sources need.
@@ -143,6 +145,17 @@ pub fn real(cfg: &SourceConfig) -> RealSources {
         SourceKind::Depot,
         move |cand, staged| d.verify_package(cand, staged),
     )));
+    let intake = SharedIntake(Arc::new(UpstreamIntake::new(
+        &cfg.data_dir,
+        cfg.staging.clone(),
+        cfg.target.clone(),
+    )));
+    sources.push(Arc::new(intake.clone()));
+    let i = intake.0.clone();
+    checks.push(Arc::new(BlockingCheck::new(
+        SourceKind::Upstream,
+        move |cand, staged| i.verify_package(cand, staged),
+    )));
     RealSources {
         sources,
         lookups: vec![
@@ -151,6 +164,7 @@ pub fn real(cfg: &SourceConfig) -> RealSources {
                 target: cfg.target.clone(),
             }),
             depot.clone(),
+            Arc::new(intake),
         ],
         checks,
         packs,

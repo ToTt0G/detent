@@ -106,6 +106,9 @@ pub enum Command {
     /// Use your own driver server (see docs/DEPOT.md).
     #[command(subcommand)]
     Depot(DepotCommand),
+    /// Where Detent looks for drivers: list them, switch one on or off.
+    #[command(subcommand)]
+    Sources(SourcesCommand),
     /// Tell you about new drivers on your driver server (one Windows
     /// notification); --install-task runs this at logon and every 4 hours.
     Notify(NotifyArgs),
@@ -133,6 +136,24 @@ pub enum DepotCommand {
     Status,
     /// Stop using the driver server; your earlier source settings come back.
     Unpair,
+}
+
+/// `detent sources` subcommands.
+#[derive(Subcommand, Debug, Clone, PartialEq, Eq)]
+pub enum SourcesCommand {
+    /// Every source, and whether scans ask it.
+    List,
+    /// Switch a source on: catalog, nvidia, amd, intel, dell, hp, lenovo,
+    /// asus, sdio, packs, or vendors (amd through sdio).
+    Enable {
+        /// The source's name, as `detent sources list` shows it.
+        name: String,
+    },
+    /// Switch a source off (same names as enable).
+    Disable {
+        /// The source's name, as `detent sources list` shows it.
+        name: String,
+    },
 }
 
 /// `detent notify` arguments.

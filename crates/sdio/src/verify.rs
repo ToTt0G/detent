@@ -294,6 +294,51 @@ fn read_capped(path: &Path, max: usize) -> Result<Vec<u8>, PackError> {
     Ok(buf)
 }
 
+/// What an INF's `[Version]` section says about itself: the facts
+/// [`verify_package`] compares a [`Claim`] with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InfFacts {
+    /// `DriverVer` version.
+    pub version: Option<DriverVersion>,
+    /// `DriverVer` date.
+    pub date: Option<DriverDate>,
+    /// `Provider` (none when empty).
+    pub provider: Option<String>,
+    /// `ClassGuid`.
+    pub class_guid: Option<ClassGuid>,
+}
+
+/// Reads `inf` (a path inside `dir`, as in [`Claim::inf`]) for its
+/// [`InfFacts`], with the same path and size rules as [`verify_package`].
+/// For a package whose index is not trusted at all: the claim is built
+/// from these, then checked with [`verify_package`] for the rest (the
+/// hardware id on a model line for this system, the catalog's `OSAttr`).
+///
+/// # Errors
+/// The INF is not in the package, is not a regular file, is too large, or
+/// repeats a `[Version]` key.
+pub fn inf_facts(dir: &Path, inf: &str) -> Result<InfFacts, PackError> {
+    let inf_path = resolve(dir, inf)?;
+    let parsed = inf::parse(&read_capped(&inf_path, MAX_INF_SIZE)?);
+    if parsed.repeated_version_keys {
+        return Err(PackError::Mismatch(format!(
+            "{}: [Version] names DriverVer, Provider, Class or CatalogFile more than once",
+            inf_path.display()
+        )));
+    }
+    Ok(InfFacts {
+        version: parsed.version.version(),
+        date: parsed.version.date(),
+        provider: parsed.fields[field::PROVIDER]
+            .as_deref()
+            .map(text)
+            .filter(|p| !p.is_empty()),
+        class_guid: parsed.fields[field::CLASS_GUID]
+            .as_deref()
+            .and_then(|g| ClassGuid::new(text(g)).ok()),
+    })
+}
+
 /// Verifies the package extracted into `dir` (see the module docs).
 pub fn verify_package(
     dir: &Path,
@@ -482,6 +527,32 @@ pub(crate) mod tests {
         let ids: Vec<_> = v.hardware_ids.iter().map(HardwareId::as_str).collect();
         // Only the most specific amd64 section counts.
         assert_eq!(ids, ["PCI\\VEN_1&DEV_2", "PCI\\CC_0200"]);
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn inf_facts_are_what_the_inf_says() {
+        let d = setup("facts", INF, "2:10.0");
+        let c = claim();
+        let f = inf_facts(&d, &c.inf).unwrap();
+        assert_eq!(f.version, c.version);
+        assert_eq!(f.date, c.date);
+        assert_eq!(f.provider, c.provider);
+        assert_eq!(f.class_guid, c.class_guid);
+        // A claim built from them passes.
+        let built = Claim {
+            version: f.version,
+            date: f.date,
+            provider: f.provider,
+            class_guid: f.class_guid,
+            ..c
+        };
+        assert!(verify_package(&d, &built, &Target::windows_x64(22631)).is_ok());
+        assert!(inf_facts(&d, "..\\x.inf").is_err());
+        assert!(inf_facts(&d, "acme\\x64\\other.inf").is_err());
+        let twice = INF.replace("DriverVer=", "DriverVer=01/01/2020,9.9.9.9\r\nDriverVer=");
+        fs::write(d.join("Acme/X64/Net.inf"), twice).unwrap();
+        assert!(inf_facts(&d, "acme\\x64\\net.inf").is_err());
         fs::remove_dir_all(&d).unwrap();
     }
 

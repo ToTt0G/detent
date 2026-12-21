@@ -1734,8 +1734,10 @@ dependencies = [
  "futures",
  "serde",
  "serde_json",
+ "sha2",
  "thiserror 2.0.21",
  "windows 0.101.0",
+ "zip",
 ]
 
 [[package]]
@@ -1768,6 +1770,7 @@ dependencies = [
 name = "detent-sources"
 version = "0.1.0"
 dependencies = [
+ "aws-lc-rs",
  "detent-catalog",
  "detent-core",
  "detent-depot",

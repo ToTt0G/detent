@@ -73,7 +73,8 @@
         "undo",
         "error",
         "depot",
-        "notify"
+        "notify",
+        "sources"
       ],
       "type": "string"
     }

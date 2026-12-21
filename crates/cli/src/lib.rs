@@ -31,6 +31,7 @@ pub mod error;
 pub mod human;
 pub mod mcp;
 pub mod ops;
+pub mod sources;
 pub mod time;
 pub mod views;
 
@@ -39,7 +40,7 @@ use std::{io::Write, sync::Arc};
 use detent_ipc::ClientKind;
 
 use crate::{
-    args::{Cli, Command, DepotCommand},
+    args::{Cli, Command, DepotCommand, SourcesCommand},
     backend::{Backend, FakeBackend, SystemBackend},
     error::{CliError, Exit},
     ops::{InstallOptions, Request},
@@ -270,6 +271,19 @@ async fn command(cli: &Cli, backend: &dyn Backend, io: &mut Io<'_>) -> Result<Ex
                 print_doc(io.out, &label, data, true)?;
             } else {
                 write(io.out, &human::depot(&data, action))?;
+            }
+            Ok(Exit::Ok)
+        }
+        Command::Sources(c) => {
+            let data = match c {
+                SourcesCommand::List => sources::list(backend),
+                SourcesCommand::Enable { name } => sources::set(backend, name, true)?,
+                SourcesCommand::Disable { name } => sources::set(backend, name, false)?,
+            };
+            if cli.json {
+                print_doc(io.out, &label, data, true)?;
+            } else {
+                write(io.out, &human::sources(&data))?;
             }
             Ok(Exit::Ok)
         }
