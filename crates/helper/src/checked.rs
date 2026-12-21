@@ -228,7 +228,7 @@ pub(crate) fn kept_driver(
             Some(b) => format!(
                 "Windows added the driver but kept {} {} on this device (Windows ranks it \
                  higher). Nothing on this device changed.",
-                b.provider,
+                detent_core::UntrustedText::new(&b.provider),
                 b.version
                     .map_or_else(|| "(version unknown)".to_owned(), |v| v.to_string())
             ),
@@ -482,5 +482,12 @@ mod tests {
         assert!(matches!(kept_driver(None, None, &c, false), Kept::Yes(_)));
         // Nothing read back: not claimed either way.
         assert_eq!(kept_driver(Some(&old), None, &c, false), Kept::No);
+        // The provider is third-party text: no control or invisible characters.
+        let mut evil = d("oem3.inf", "1.0.0.0");
+        evil.provider = "Con\u{202e}to\nso\u{2028}\u{e0041}\x1b[2J".into();
+        assert!(matches!(
+            kept_driver(Some(&evil), Some(&evil), &c, false),
+            Kept::Yes(m) if m.contains("kept Contoso [2J 1.0.0.0")
+        ));
     }
 }
