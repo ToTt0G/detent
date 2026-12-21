@@ -67,7 +67,7 @@ Who works on what: [WORKPLAN.md](WORKPLAN.md).
 | **Everything else** | Offered only if the candidate would **outrank the installed driver under Windows' own ranking** (signature → match quality → date → version). Sentinel dates (2006-06-21 inbox, 1968/1970 Intel) are special-cased; titles that can't be parsed never count as newer → R:C4 |
 
 Further rules:
-- WHQL ranks above attestation-signed drivers.
+- Among candidates, WHQL ranks above attestation-signed drivers. Against the installed driver they count as equal, because Windows cannot tell them apart once installed.
 - Candidates are checked against Microsoft's vulnerable-driver blocklist **and our own signed, remotely updated blocklist** of bad driver/device pairs → R:I4, R:I9
 - **After install:** read back what Windows actually bound. On the next scan, if Windows Update put the old driver back, say so, and offer (per item, never silently) to hide that one update (`IUpdate::IsHidden`). The global Windows Update driver policy is never changed → R:C4
 
