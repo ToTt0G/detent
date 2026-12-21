@@ -72,23 +72,31 @@ function Save-Shot($w, [string]$file) {
 }
 
 # Finds the button labelled $name ("Cancel" or the helper's accept label:
-# Install / Roll back; assumes an English Windows UI, as helper.ps1 does) and
-# invokes it. TaskDialog wraps each button in a CommandButton_<id> pane that
-# can't be invoked, so take the element with that name that can.
+# Install / Roll back; assumes an English Windows UI) and invokes it. First
+# as helper.ps1 does (a Button with that name), else any element with that
+# name that supports Invoke. Returns how it clicked, or '' if it couldn't.
 function Click($w, [string]$name) {
     $named = New-Object System.Windows.Automation.PropertyCondition($UIA::NameProperty, $name)
-    $b = $null
-    foreach ($e in $w.FindAll($Tree::Descendants, $named)) {
-        $pat = $null
-        if ($e.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$pat)) { $b = $pat; break }
+    $button = New-Object System.Windows.Automation.AndCondition(
+        (New-Object System.Windows.Automation.PropertyCondition($UIA::ControlTypeProperty, [System.Windows.Automation.ControlType]::Button)), $named)
+    $b = $null; $how = ''
+    $e = $w.FindFirst($Tree::Descendants, $button)
+    if ($e) { $b = $e.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern); $how = 'button' }
+    else {
+        foreach ($e in $w.FindAll($Tree::Descendants, $named)) {
+            $pat = $null
+            if ($e.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$pat)) {
+                $b = $pat; $how = "$($e.Current.ControlType.ProgrammaticName) $($e.Current.AutomationId)"; break
+            }
+        }
     }
     if (-not $b) {
         # Close the window (that is Cancel) so later steps don't find it.
         try { $w.GetCurrentPattern([System.Windows.Automation.WindowPattern]::Pattern).Close() } catch {}
-        return $false
+        return ''
     }
     $b.Invoke()
-    return $true
+    return $how
 }
 
 # Answers every confirmation window with $answer until detent exits.
@@ -103,7 +111,9 @@ function Run-Answering([string]$argline, [string]$name, [string]$answer, [int]$s
             $windows++
             Add-Content "out\$name.dialogs.txt" (Dialog-Text $w)
             if ($windows -eq 1) { Save-Shot $w "$name.png" }
-            [void](Click $w $answer)
+            $how = Click $w $answer
+            Add-Content "out\$name.dialogs.txt" "CLICK $answer -> $(if ($how) { $how } else { 'not found, window closed (= Cancel)' })"
+            if (-not $how) { $script:failures++; Write-Host "FAIL  ${name}: could not click $answer" }
             Start-Sleep -Milliseconds 700
         }
     }
