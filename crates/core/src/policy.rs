@@ -26,8 +26,11 @@
 //!   vendor driver with a lower version is older (an Intel 2008 INF,
 //!   7.0.1.1011, does not replace Windows' 10.0.26100 HPET driver). A vendor
 //!   driver replaces one only on a better kind of match: the inbox driver
-//!   matched a compatible id (a class driver such as HD Audio) and the
-//!   vendor's matches a hardware id ([`OfferReason::ReplacesGeneric`]).
+//!   matched a generic id (a class driver such as HD Audio on
+//!   `HDAUDIO\FUNC_01`) and the vendor's names the product
+//!   ([`OfferReason::ReplacesGeneric`]). Not for boot-critical storage:
+//!   Windows' AHCI driver on `PCI\CC_010601` is compared by version, so
+//!   AMD's 2015 AHCI driver 1.3.1.276 never replaces 10.0.26100's.
 //! - Between two **candidates**, WHQL ranks above attestation-signed
 //!   (Windows treats them alike), after match quality. Against the
 //!   **installed** driver they tie: SetupAPI scores an installed
@@ -334,6 +337,13 @@ pub fn rank_on(device: &Device, installed: &InstalledDriver, c: &Candidate) -> V
 fn rank_kinds(installed: &InstalledDriver, c: &Candidate, device: Option<&Device>) -> Verdict {
     use std::cmp::Ordering::{Equal, Greater, Less};
 
+    // A storage controller on Windows' own driver is not "replaced as
+    // generic": versions decide (module docs).
+    let storage = match device {
+        Some(d) => effective_tier(d, c),
+        None => crate::category::tier_for(c.class_guid.as_ref(), None),
+    } == Tier::BootCriticalStorage;
+
     if c.signer.trust() == 0 {
         return Err(RejectReason::UntrustedSignature);
     }
@@ -422,7 +432,7 @@ fn rank_kinds(installed: &InstalledDriver, c: &Candidate, device: Option<&Device
                 matches!(i_sentinel, Some(Some(_))) || installed.signer == SignerClass::Inbox;
             if same_provider {
                 compare_versions(false)
-            } else if generic && better_kind {
+            } else if generic && better_kind && !storage {
                 Ok(OfferReason::ReplacesGeneric)
             } else if generic {
                 // Windows' own (or a placeholder) driver for this very id:
@@ -947,6 +957,55 @@ mod tests {
             signer,
             match_rank: Some(MatchRank::HardwareId(hw)),
         }
+    }
+
+    #[test]
+    fn regression_working_inbox_ahci_keeps_windows_driver() {
+        // A real PC (build 26200): the boot disk's AMD SATA controller on
+        // mshdc.inf 10.0.26100.9818 (2006-06-21), matched on
+        // PCI\CC_010601; the catalog offered "AMD - HDC - 3/19/2015 ...
+        // 1.3.1.276" as replaces_generic, in install-all.
+        let mut d = real_device(
+            r"PCI\VEN_1022&DEV_7901&SUBSYS_B0021458&REV_51\4&2B9CC193&0&0241",
+            &[
+                r"PCI\VEN_1022&DEV_7901&SUBSYS_B0021458&REV_51",
+                r"PCI\VEN_1022&DEV_7901&SUBSYS_B0021458",
+                r"PCI\VEN_1022&DEV_7901&CC_010601",
+                r"PCI\VEN_1022&DEV_7901&CC_0106",
+            ],
+            "HDC",
+            real_installed(
+                "mshdc.inf",
+                "Microsoft",
+                "10.0.26100.9818",
+                "2006-06-21",
+                SignerClass::Inbox,
+                0,
+            ),
+        );
+        d.compatible_ids = [
+            r"PCI\VEN_1022&DEV_7901&REV_51",
+            r"PCI\VEN_1022&DEV_7901",
+            r"PCI\VEN_1022&CC_010601",
+            r"PCI\VEN_1022&CC_0106",
+            r"PCI\VEN_1022",
+            r"PCI\CC_010601",
+            r"PCI\CC_0106",
+        ]
+        .iter()
+        .map(|h| HardwareId::new(*h).unwrap())
+        .collect();
+        d.installed.as_mut().unwrap().match_rank = Some(MatchRank::CompatibleId(5));
+        let mut c = wu(Some("2015-03-19"), Some("1.3.1.276"), W);
+        c.device = d.instance_id.clone();
+        c.provider = Some("AMD".into());
+        c.match_rank = Some(MatchRank::HardwareId(1));
+        assert_eq!(verdict(&d, &c), Err(RejectReason::NotNewer));
+        // A codec on the HD Audio class driver is still replaced by its
+        // vendor's driver, whose lower version is another driver's.
+        let mut audio = d.clone();
+        audio.class_name = Some("MEDIA".into());
+        assert_eq!(verdict(&audio, &c), Ok(OfferReason::ReplacesGeneric));
     }
 
     /// A depot candidate (signature assumed attestation, as the depot does)
