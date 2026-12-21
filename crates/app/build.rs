@@ -1,11 +1,10 @@
-//! Embeds the application icon into detent-app.exe.
+//! Embeds Windows resources into detent-app.exe: icon and version resource. GPUI embeds the manifest
+//! (asInvoker, PerMonitorV2, Common Controls v6), so we add none.
+//! See packaging/winres.
 
 fn main() {
-    println!("cargo:rerun-if-changed=resources/detent.rc");
-    println!("cargo:rerun-if-changed=../../assets/icon/detent.ico");
-    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
-        embed_resource::compile("resources/detent.rc", embed_resource::NONE)
-            .manifest_optional()
-            .unwrap_or_else(|e| panic!("embedding the icon failed: {e}"));
-    }
+    detent_winres::embed(&detent_winres::Exe {
+        file_name: "detent-app.exe",
+        manifest: detent_winres::Manifest::None,
+    });
 }

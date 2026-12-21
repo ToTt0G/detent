@@ -18,5 +18,8 @@ detent-ipc.workspace = true
 detent-wu.workspace = true
 detent-sdio.workspace = true
 
+[build-dependencies]
+detent-winres.workspace = true
+
 [lints]
 workspace = true

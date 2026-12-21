@@ -1088,7 +1088,7 @@ name = "detent-app"
 version = "0.1.0"
 dependencies = [
  "detent-core",
- "embed-resource",
+ "detent-winres",
  "gpui",
  "gpui_platform",
 ]
@@ -1100,7 +1100,7 @@ dependencies = [
  "clap",
  "detent-core",
  "detent-ipc",
- "embed-resource",
+ "detent-winres",
  "futures",
  "jsonschema",
  "rmcp",
@@ -1128,6 +1128,7 @@ dependencies = [
  "detent-core",
  "detent-ipc",
  "detent-sdio",
+ "detent-winres",
  "detent-wu",
 ]
 
@@ -1140,6 +1141,7 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror",
+ "windows 0.101.0",
 ]
 
 [[package]]
@@ -1154,6 +1156,13 @@ dependencies = [
  "serde_json",
  "sevenz-rust2",
  "thiserror",
+]
+
+[[package]]
+name = "detent-winres"
+version = "0.1.0"
+dependencies = [
+ "embed-resource",
 ]
 
 [[package]]
