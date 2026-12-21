@@ -8,10 +8,13 @@ on:
 permissions:
   contents: read
 
-# A newer push to the same branch or PR cancels the older run.
+# A newer push to the same branch or PR cancels the older run, except on
+# main: every commit there keeps its own run (its own group, so it is never
+# cancelled or left pending), because a release tag on that commit is only
+# built once its push run on main has passed (release.yml, job `ci-gate`).
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  group: ci-${{ github.ref == 'refs/heads/main' && github.sha || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -37,6 +40,8 @@ jobs:
       - if: ${{ !cancelled() }}
         run: cargo test --workspace --exclude detent-app --locked --no-fail-fast
       - if: ${{ !cancelled() }}
+        run: cargo xtask icons --check
+      - if: ${{ !cancelled() }}
         uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
 
   windows:
@@ -50,18 +55,20 @@ jobs:
       - name: Toolchain (from rust-toolchain.toml)
         run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      # Every crate with Windows-only code (cfg(windows) is not compiled on
-      # Linux). The app is its own step, so a lint there doesn't hide the
-      # results of the others; each check runs even when one failed.
-      - name: Clippy (Windows-only code)
-        run: cargo clippy -p detent-helper -p detent-wu -p detent-ipc -p detent-cli -p detent-catalog -p detent-sdio -p detent-sources -p detent-update -p detent-core -p detent-winres -p xtask --all-targets --locked -- -D warnings
+      # The whole workspace (cfg(windows) code is not compiled on Linux),
+      # with default features, plus the depot's PC half. Together these
+      # are everything the release workflow relies on CI for. The app is its
+      # own step, so a lint there doesn't hide the results of the others;
+      # each check runs even when one failed.
+      - name: Clippy (workspace)
+        run: cargo clippy --workspace --exclude detent-app --all-targets --locked -- -D warnings
       # fxc.exe comes from the Windows SDK on the runner; no GPUI_SHADERS_DIR needed.
       - name: Clippy (depot upstreams, the PC half)
         if: ${{ !cancelled() }}
         run: cargo clippy -p detent-depot --no-default-features --features upstreams --all-targets --locked -- -D warnings
       - name: Clippy (app)
         if: ${{ !cancelled() }}
-        run: cargo clippy -p detent-app --locked -- -D warnings
+        run: cargo clippy -p detent-app --all-targets --locked -- -D warnings
       - if: ${{ !cancelled() }}
         run: cargo test --workspace --exclude detent-app --exclude detent-depot --locked --no-fail-fast
       # The depot's PC half (its upstreams, which Detent runs without a
