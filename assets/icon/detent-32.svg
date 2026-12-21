@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32">
+  <title>Detent (24-32 px)</title>
+  <circle cx="16" cy="16.6" r="15" fill="#1E2320" fill-opacity=".14"/>
+  <circle cx="16" cy="16" r="15" fill="#F7F7F2"/>
+  <circle cx="16" cy="16" r="14.6" fill="none" stroke="#1E2320" stroke-opacity=".22" stroke-width=".8"/>
+  <path d="M9.7 7.48A10.6 10.6 0 0 1 11.77 6.28" fill="none" stroke="#838C84" stroke-width="1.5" stroke-linecap="round"/>
+  <path d="M16.0 5.4A10.6 10.6 0 1 1 6.82 10.7" fill="none" stroke="#1E7A57" stroke-width="4.4" stroke-linecap="round"/>
+  <circle cx="16" cy="16" r="6.2" fill="#1E2320"/>
+  <path d="M14.09 14.9L12.02 13.7" stroke="#F7F7F2" stroke-width="1.5" stroke-linecap="round"/>
+</svg>

@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <title>Detent</title>
+  <!-- bone plate, charcoal knob, one jade arc; the knob's notch sits where the dial clicked to a stop -->
+  <defs>
+    <linearGradient id="plate" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#FBFBF8"/><stop offset="1" stop-color="#ECEEE7"/>
+    </linearGradient>
+    <linearGradient id="knob" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#2D332F"/><stop offset="1" stop-color="#161917"/>
+    </linearGradient>
+  </defs>
+  <circle cx="128" cy="134" r="118" fill="#1E2320" fill-opacity=".16"/>
+  <circle cx="128" cy="130" r="118.5" fill="#1E2320" fill-opacity=".10"/>
+  <circle cx="128" cy="128" r="118" fill="url(#plate)"/>
+  <circle cx="128" cy="128" r="117.25" fill="none" stroke="#1E2320" stroke-opacity=".12" stroke-width="1.5"/>
+  <circle cx="128" cy="128" r="86" fill="none" stroke="#C9CFC6" stroke-width="2"/>
+  <path d="M67.53 66.85A86 86 0 0 1 105.27 45.06" fill="none" stroke="#838C84" stroke-width="8" stroke-linecap="round"/>
+  <path d="M128.0 42.0A86 86 0 1 1 53.52 85.0" fill="none" stroke="#1E7A57" stroke-width="24" stroke-linecap="round"/>
+  <circle cx="128" cy="131" r="52" fill="#1E2320" fill-opacity=".18"/>
+  <circle cx="128" cy="128" r="52" fill="url(#knob)"/>
+  <circle cx="128" cy="128" r="51.25" fill="none" stroke="#FFFFFF" stroke-opacity=".07" stroke-width="1.5"/>
+  <path d="M107.22 116.0L89.89 106.0" stroke="#F7F7F2" stroke-width="7" stroke-linecap="round"/>
+</svg>
