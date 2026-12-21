@@ -7,7 +7,8 @@ xtask = "run --quiet --package xtask --"
 
 [target.x86_64-pc-windows-msvc]
 # Link the C runtime statically: no VCRUNTIME140.dll dependency on the user's PC.
-rustflags = ["-C", "target-feature=+crt-static"]
+# /ignore:4099: Microsoft's static CRT libs reference PDBs we do not have.
+rustflags = ["-C", "target-feature=+crt-static", "-C", "link-arg=/ignore:4099"]
 
 [target.aarch64-pc-windows-msvc]
 rustflags = ["-C", "target-feature=+crt-static"]

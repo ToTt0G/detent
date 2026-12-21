@@ -9,13 +9,16 @@ repository.workspace = true
 publish.workspace = true
 
 [[bin]]
-name = "Detent"
+name = "detent-app"
 path = "src/main.rs"
 
 [dependencies]
 detent-core = { workspace = true, features = ["fake"] }
 gpui.workspace = true
 gpui_platform.workspace = true
+
+[build-dependencies]
+embed-resource = "3"
 
 [lints]
 workspace = true

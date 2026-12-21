@@ -1,0 +1,2 @@
+// detent-app.exe resources: application icon. (GPUI embeds its own manifest.)
+1 ICON "../../../assets/icon/detent.ico"
