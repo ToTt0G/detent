@@ -87,12 +87,12 @@ impl Driver {
             .unwrap_or_else(|| "\u{2013}".to_owned());
         Self {
             name: offer.device_name.as_str().to_owned(),
-            // An extension or software component installs beside the
-            // device's driver: it is new, not a change of that driver's
-            // version (which would read like a downgrade).
+            // Policy gives an extension the installed extension it
+            // replaces (same provider), never the function driver; a new
+            // extension has nothing to come from.
             from: offer
                 .installed_version
-                .filter(|_| replaces_driver(&offer))
+                .filter(|_| offer.reason != detent_core::policy::OfferReason::AddsExtension)
                 .map(|v| crate::geom::short_ver(&v.to_string())),
             to,
             source: match c.source.kind() {
@@ -121,19 +121,6 @@ impl Driver {
     pub(crate) fn category(&self) -> Category {
         self.offer.category
     }
-}
-
-/// Whether `c` installs beside the device's own driver (an extension INF or
-/// a software component) instead of replacing it.
-fn adds_beside(c: &detent_core::device::Candidate) -> bool {
-    c.is_extension()
-        || detent_core::category::class_info(c.class_guid.as_ref(), None)
-            .is_some_and(|i| i.name == "SoftwareComponent")
-}
-
-/// Whether the offer replaces the device's driver (so "old → new" applies).
-fn replaces_driver(o: &OfferedUpdate) -> bool {
-    !adds_beside(&o.candidate) && o.reason != detent_core::policy::OfferReason::AddsExtension
 }
 
 /// Whether `d` holds the ring slot `o` belongs to: the same device, and
@@ -1385,6 +1372,20 @@ mod tests {
         m.scan_offers(&ev.offered);
         m.scan_end();
         m
+    }
+
+    #[test]
+    fn extension_from_follows_policy() {
+        let m = model();
+        let mut o = m.drivers[0].offer.clone();
+        let v = detent_core::version::DriverVersion([1, 0, 18, 0]);
+        // An update of an installed extension: old → new, like any driver.
+        o.reason = detent_core::policy::OfferReason::Newer;
+        o.installed_version = Some(v);
+        assert_eq!(Driver::new(o.clone(), 1.0).from.as_deref(), Some("1.0.18"));
+        // A new extension comes from nothing, whatever else is installed.
+        o.reason = detent_core::policy::OfferReason::AddsExtension;
+        assert_eq!(Driver::new(o, 1.0).from, None);
     }
 
     fn view(m: &Model, i: usize, state: ItemState) -> ItemView {

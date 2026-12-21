@@ -276,16 +276,14 @@ impl DetentApp {
                     match name {
                         "Restore point" => this.settings.restore_point ^= true,
                         "Driver packs" => {
+                            let on = this.packs_switch();
                             let s = &mut this.settings.sources;
-                            if !s.driver_packs
-                                && s.pack_folders.is_empty()
-                                && this.backend.is_real()
-                            {
+                            if !on && s.pack_folders.is_empty() && this.backend.is_real() {
                                 // Nothing to search yet: pick a folder first.
                                 this.pick_pack_folders(cx);
                                 return;
                             }
-                            s.driver_packs ^= true;
+                            s.driver_packs = !on;
                         }
                         _ => this.settings.auto_update ^= true,
                     }
@@ -295,12 +293,7 @@ impl DetentApp {
         };
         col = col
             .child(sw(self, "Restore point", self.settings.restore_point, cx))
-            .child(sw(
-                self,
-                "Driver packs",
-                self.settings.sources.driver_packs,
-                cx,
-            ));
+            .child(sw(self, "Driver packs", self.packs_switch(), cx));
         if self.show_pack_folders() {
             col = col.child(self.render_pack_folders(cx));
         }
@@ -446,10 +439,20 @@ impl DetentApp {
         )
     }
 
+    /// The Driver packs switch: on only with a folder to search in the real
+    /// app (the default file has packs on but no folders).
+    pub(crate) fn packs_switch(&self) -> bool {
+        if self.backend.is_real() {
+            self.settings.sources.packs_on()
+        } else {
+            self.settings.sources.driver_packs
+        }
+    }
+
     /// The driver pack folders show under the switch while it is on (the
-    /// real app: also so the first folder can be picked).
+    /// real app only).
     pub(crate) fn show_pack_folders(&self) -> bool {
-        self.settings.sources.driver_packs && self.backend.is_real()
+        self.packs_switch() && self.backend.is_real()
     }
 
     /// Opens the folder picker; picked folders are added and packs switched on.

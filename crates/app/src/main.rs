@@ -18,6 +18,7 @@
 //! - `--reduced-motion`: behave as if Windows asked for reduced motion.
 //! - `--theme=light|dark`: use that scheme instead of following the OS.
 //! - `--size WxH`: initial window size in logical px (screenshots).
+//! - `--help`: these flags.
 
 // GUI subsystem on Windows so no console window flashes up in release builds.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
@@ -64,6 +65,21 @@ struct Args {
     size: (f32, f32),
 }
 
+const USAGE: &str = "\
+detent-app [options]: Detent's desktop app (this PC by default on Windows)
+
+  --fake[=prototype|30|300|N]  fake data instead of this PC
+  --state <name>               open on a still of one screen (fake data
+                               unless --real): idle, scanning, results,
+                               detail, installing, queue, done, restart,
+                               error, uptodate, settings, history,
+                               appupdate, list, group, skip
+  --real                       this PC even with --state
+  --reduced-motion             behave as if Windows asked for less motion
+  --theme=light|dark           instead of following Windows
+  --size WxH                   initial window size in logical px
+  -h, --help                   this text";
+
 fn parse_args() -> Result<Args, String> {
     let mut out = Args {
         backend: None,
@@ -76,7 +92,13 @@ fn parse_args() -> Result<Args, String> {
     };
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
-        if a == "--fake" {
+        if a == "--help" || a == "-h" {
+            #[allow(clippy::print_stdout, reason = "--help")]
+            {
+                println!("{USAGE}");
+            }
+            std::process::exit(0);
+        } else if a == "--fake" {
             out.backend = Some(BackendKind::Fake(FakeSet::Prototype));
         } else if let Some(v) = a.strip_prefix("--fake=") {
             let set = FakeSet::parse(v).ok_or_else(|| format!("unknown fake data set: {v}"))?;
