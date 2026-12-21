@@ -108,7 +108,9 @@ Check 'history --json: exit 0, history document' ($r.code -eq 0 -and $h.kind -eq
 #    (exit 6) before anything starts. Nothing is installed. The helper path
 #    itself is tested by cli-helper.ps1 in its own folder.
 $r = Detent @('install', '--all', '--json')
-$e = $null; try { $e = ($r.out -split "`r?`n" | Where-Object { $_ })[-1] | ConvertFrom-Json } catch {}  # JSON lines: the last line is the result or error
+$r.out | Out-File -Encoding utf8 out\install-refused.jsonl
+# JSON lines: the last line is the result or error. @() keeps a single line an array.
+$e = $null; try { $e = @($r.out -split "`r?`n" | Where-Object { $_ })[-1] | ConvertFrom-Json } catch {}
 Check 'install --all: refused, exit 6 (unavailable) or 0 (nothing offered)' (($r.code -eq 6 -and $e.data.error -eq 'unavailable') -or ($r.code -eq 0)) "($($r.code)) $($e.data.message)"
 $r = Detent @('undo', '--json')
 Check 'undo: exit 5 (nothing to undo) or 6 (unavailable)' ($r.code -in @(5, 6)) "($($r.code))"

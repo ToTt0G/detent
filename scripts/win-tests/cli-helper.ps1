@@ -34,8 +34,12 @@ function Stop-TestHelper {
 
 # Starts detent.exe in the background with its output in out\<name>.*
 function Start-Detent([string]$argline, [string]$name, [string]$exe = "$Dir\detent.exe") {
-    Start-Process $exe -ArgumentList $argline -PassThru -NoNewWindow `
+    $p = Start-Process $exe -ArgumentList $argline -PassThru -NoNewWindow `
         -RedirectStandardOutput "out\$name.out.txt" -RedirectStandardError "out\$name.err.txt"
+    # Windows PowerShell 5.1 loses ExitCode unless the handle is opened while
+    # the process runs.
+    [void]$p.Handle
+    $p
 }
 
 function Find-Dialog([int]$seconds = 60) {
@@ -43,7 +47,10 @@ function Find-Dialog([int]$seconds = 60) {
     $cond = New-Object System.Windows.Automation.PropertyCondition($UIA::NameProperty, 'Detent')
     while ((Get-Date) -lt $deadline) {
         foreach ($w in $UIA::RootElement.FindAll($Tree::Children, $cond)) {
-            if ($w.Current.ClassName -eq '#32770') { return $w }
+            if ($w.Current.ClassName -ne '#32770') { continue }
+            # Only this folder's helper: never click another session's window.
+            $owner = Get-Process -Id $w.Current.ProcessId -ErrorAction SilentlyContinue
+            if ($owner -and $owner.Path -and $owner.Path.StartsWith($Dir, [StringComparison]::OrdinalIgnoreCase)) { return $w }
         }
         Start-Sleep -Milliseconds 250
     }
@@ -64,12 +71,14 @@ function Save-Shot($w, [string]$file) {
     $g.Dispose(); $bmp.Dispose()
 }
 
-# TaskDialog buttons carry their id as AutomationId: 2 = Cancel, 100 = accept.
+# TaskDialog buttons carry their id in the AutomationId (any UI language):
+# 'CommandButton_2' = Cancel, 'CommandButton_100' = accept. Command-link
+# buttons are exposed as panes, so match the id only; older builds use '2'/'100'.
 function Click($w, [string]$name) {
-    $aid = if ($name -eq 'Cancel') { '2' } else { '100' }
-    $c = New-Object System.Windows.Automation.AndCondition(
-        (New-Object System.Windows.Automation.PropertyCondition($UIA::ControlTypeProperty, [System.Windows.Automation.ControlType]::Button)),
-        (New-Object System.Windows.Automation.PropertyCondition($UIA::AutomationIdProperty, $aid)))
+    $id = if ($name -eq 'Cancel') { '2' } else { '100' }
+    $c = New-Object System.Windows.Automation.OrCondition(
+        (New-Object System.Windows.Automation.PropertyCondition($UIA::AutomationIdProperty, "CommandButton_$id")),
+        (New-Object System.Windows.Automation.PropertyCondition($UIA::AutomationIdProperty, $id)))
     $b = $w.FindFirst($Tree::Descendants, $c)
     if (-not $b) { return $false }
     $b.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
@@ -92,7 +101,10 @@ function Run-Answering([string]$argline, [string]$name, [string]$answer, [int]$s
             Start-Sleep -Milliseconds 700
         }
     }
-    if (-not $p.HasExited) { $p.Kill(); $p.WaitForExit() }
+    if (-not $p.HasExited) {
+        # Timed out: stop the helper too, so its window can't leak into the next check.
+        $p.Kill(); $p.WaitForExit(); Stop-TestHelper
+    }
     $p.WaitForExit()
     $lines = @(Get-Content "out\$name.out.txt" -ErrorAction SilentlyContinue | Where-Object { $_ })
     @{ code = $p.ExitCode; windows = $windows; out = $lines }
@@ -102,6 +114,7 @@ function Last-Json($lines) {
     try { $lines[-1] | ConvertFrom-Json } catch { $null }
 }
 
+try {
 # --- clean start --------------------------------------------------------------
 Stop-TestHelper
 Remove-Item "$env:TEMP\detent-helper-fake" -Recurse -Force -ErrorAction SilentlyContinue
@@ -152,9 +165,11 @@ $p = Start-Detent 'install --all --fake --test-helper --json' 'alone' "$Dir\out\
 $p.WaitForExit()
 $e = Last-Json @(Get-Content out\alone.out.txt | Where-Object { $_ })
 Check 'install without detent-helper.exe: exit 6' ($p.ExitCode -eq 6 -and $e.data.error -eq 'unavailable') "($($p.ExitCode)) $($e.data.message)"
-Remove-Item out\alone -Recurse -Force
+Remove-Item out\alone -Recurse -Force -ErrorAction SilentlyContinue
+} finally {
+    Stop-TestHelper
+}
 
-Stop-TestHelper
 Write-Host ''
 if ($failures -eq 0) { Write-Host 'ALL PASS' } else { Write-Host "$failures FAILED" }
 exit $failures
