@@ -1101,12 +1101,14 @@ dependencies = [
  "detent-core",
  "detent-ipc",
  "detent-winres",
+ "detent-wu",
  "futures",
  "jsonschema",
  "rmcp",
  "schemars",
  "serde",
  "serde_json",
+ "thiserror",
  "tokio",
 ]
 
