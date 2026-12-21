@@ -612,3 +612,189 @@ impl TorrentStatsSource for SdioUpstream {
             .map_or_else(TorrentStats::default, |s| s.stats())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::{collections::BTreeSet, io::Read};
+
+    use super::*;
+    use crate::sources::sdio::{
+        catalog::{TORRENT_NAME, tests::make_torrent},
+        http::tests::FakeHttp,
+    };
+
+    /// SDIO's real index of `DP_APO_SDIO02_26123.7z` (one INF, two hardware
+    /// ids), from `crates/sdio/tests/fixtures/index`.
+    const INDEX: &[u8] =
+        include_bytes!("../../../sdio/tests/fixtures/index/DP_APO_SDIO02_26123.bin");
+    const FOLDER: &str = "steelseries/10x64/ApoComponent_Install_3.10.0.0/";
+    const INF: &str = "[Version]\r\n\
+        Signature=\"$WINDOWS NT$\"\r\n\
+        Class=AudioProcessingObject\r\n\
+        ClassGuid={5989fce8-9cd0-467d-8a6a-5419e31529d4}\r\n\
+        Provider=%P%\r\n\
+        CatalogFile=Sonar.APO.cat\r\n\
+        DriverVer=01/01/2025,3.10.0.0\r\n\
+        [SourceDisksNames]\r\n1=%Disk%\r\n\
+        [SourceDisksFiles]\r\nSonarApo.dll=1\r\n\
+        [DestinationDirs]\r\nFiles=13\r\n\
+        [Manufacturer]\r\n%P%=apocomponents,NTamd64.10.0...17763\r\n\
+        [apocomponents.NTamd64.10.0...17763]\r\n\
+        %D%=ApoComponent_Install,SWC\\VEN_SSGG&AID_0001,SWC\\VEN_SSGG&AID_FFFE\r\n\
+        [ApoComponent_Install]\r\nCopyFiles=Files\r\n\
+        [Files]\r\nSonarApo.dll\r\n\
+        [Strings]\r\nP=\"SteelSeries ApS\"\r\nD=\"Sonar APO\"\r\nDisk=\"Disk\"\r\n";
+
+    /// A pack holding the INF's folder, plus files that must not end up in
+    /// the bundle.
+    fn pack(dir: &Path) -> Vec<u8> {
+        use sevenz_rust2::{ArchiveEntry, ArchiveWriter};
+        let path = dir.join("pack.7z");
+        let mut w = ArchiveWriter::create(&path).unwrap();
+        for (name, data) in [
+            (format!("{FOLDER}Sonar.Apo.inf"), INF.as_bytes()),
+            (format!("{FOLDER}Sonar.APO.cat"), &b"catalog"[..]),
+            (format!("{FOLDER}SonarApo.dll"), &b"MZ dll"[..]),
+            (format!("{FOLDER}readme.txt"), &b"not referenced"[..]),
+            ("other/x.inf".to_owned(), &b"[Version]"[..]),
+        ] {
+            w.push_archive_entry(ArchiveEntry::new_file(&name), Some(data))
+                .unwrap();
+        }
+        w.finish().unwrap();
+        let bytes = fs::read(&path).unwrap();
+        fs::remove_file(&path).unwrap();
+        bytes
+    }
+
+    fn upstream(http: &Arc<FakeHttp>) -> SdioUpstream {
+        let up = SdioUpstream::new(&TorrentConfig {
+            upload_limit_kib: 0,
+            ..TorrentConfig::default()
+        });
+        let dyn_http: Arc<dyn Http> = http.clone();
+        up.http.set(dyn_http).ok().unwrap();
+        up
+    }
+
+    fn release(pack_name: &str, pack: &[u8], etag: &str) -> Arc<FakeHttp> {
+        let stem = pack_name.strip_suffix(".7z").unwrap();
+        let (p, i) = (
+            format!("drivers/{pack_name}"),
+            format!("indexes/SDIO/{stem}.bin"),
+        );
+        let torrent = make_torrent(TORRENT_NAME, &[(&p, pack), (&i, INDEX)]);
+        Arc::new(FakeHttp {
+            files: [(p, pack.to_vec()), (i, INDEX.to_vec())].into(),
+            torrent: Some((torrent, etag.into())),
+            ..FakeHttp::default()
+        })
+    }
+
+    fn zip_names(path: &Path) -> BTreeSet<String> {
+        let mut z = zip::ZipArchive::new(fs::File::open(path).unwrap()).unwrap();
+        (0..z.len())
+            .map(|i| z.by_index(i).unwrap().name().unwrap().into_owned())
+            .collect()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn refresh_fetch_and_a_new_release() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = Ctx {
+            work_dir: dir.path().join("upstreams/sdio"),
+            shelf_dir: dir.path().join("shelf"),
+            temp_dir: dir.path().join("tmp"),
+            user_agent: "test".into(),
+        };
+        fs::create_dir_all(&ctx.shelf_dir).unwrap();
+        let pack = pack(dir.path());
+
+        let http = release("DP_APO_SDIO02_26123.7z", &pack, "\"1\"");
+        let up = upstream(&http);
+        let batch = up.refresh(&ctx).await.unwrap();
+        assert!(batch.replace_all);
+        assert_eq!(batch.offers.len(), 1);
+        let offer = &batch.offers[0];
+        assert_eq!(
+            offer.offer_id,
+            "sdio:DP_APO_SDIO02_26123.7z/steelseries/10x64/ApoComponent_Install_3.10.0.0/Sonar.Apo.inf"
+        );
+        assert_eq!(offer.hardware_ids.len(), 2);
+        assert_eq!(offer.os[0].arch, "amd64");
+        assert_eq!(offer.os[0].min_build, 17763);
+        // Nothing new: an empty merge batch, and no second request.
+        let again = up.refresh(&ctx).await.unwrap();
+        assert!(again.offers.is_empty() && !again.replace_all);
+
+        let bundle = up.fetch(&ctx, offer).await.unwrap();
+        assert_eq!(
+            zip_names(&bundle.path),
+            [
+                "Sonar.APO.cat",
+                "Sonar.Apo.inf",
+                "SonarApo.dll",
+                "detent-bundle.json"
+            ]
+            .map(String::from)
+            .into()
+        );
+        let mut manifest = String::new();
+        zip::ZipArchive::new(fs::File::open(&bundle.path).unwrap())
+            .unwrap()
+            .by_name("detent-bundle.json")
+            .unwrap()
+            .read_to_string(&mut manifest)
+            .unwrap();
+        assert!(manifest.contains(&offer.offer_id), "{manifest}");
+        // A second fetch reuses the held pack: one pack download in all.
+        up.fetch(&ctx, offer).await.unwrap();
+        let pack_gets = http
+            .log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|l| l.starts_with("GET") && l.contains("/drivers/"))
+            .count();
+        assert_eq!(pack_gets, 1);
+        assert!(fs::read_dir(&ctx.temp_dir).unwrap().next().is_none());
+        let held = ctx.work_dir.join("packs/DP_APO_SDIO02_26123.7z");
+        assert!(held.is_file());
+
+        // The next release bumps the pack: a new replace_all batch with the
+        // new offer id, and the old pack leaves the disk.
+        let mut state: Persisted =
+            serde_json::from_slice(&fs::read(ctx.work_dir.join("state.json")).unwrap()).unwrap();
+        state.last_check = 0;
+        fs::write(ctx.work_dir.join("state.json"), json(&state).unwrap()).unwrap();
+        let up = upstream(&release("DP_APO_SDIO02_26124.7z", &pack, "\"2\""));
+        let batch = up.refresh(&ctx).await.unwrap();
+        assert!(batch.replace_all);
+        assert!(
+            batch.offers[0]
+                .offer_id
+                .starts_with("sdio:DP_APO_SDIO02_26124.7z/")
+        );
+        let diff: CatalogDiff =
+            serde_json::from_slice(&fs::read(ctx.work_dir.join("last-diff.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            diff.updated,
+            [(
+                "DP_APO_SDIO02_26123.7z".to_owned(),
+                "DP_APO_SDIO02_26124.7z".to_owned()
+            )]
+        );
+        assert!(!held.exists());
+        let indexes: Vec<_> = fs::read_dir(ctx.work_dir.join("indexes"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(indexes, ["DP_APO_SDIO02_26124.bin"]);
+        // An offer of the old release is withdrawn.
+        assert!(matches!(
+            up.fetch(&ctx, offer).await,
+            Err(SourceError::BadData(_))
+        ));
+    }
+}
