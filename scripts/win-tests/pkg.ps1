@@ -3,14 +3,14 @@
 #
 #   mkdir C:\detent-test\pkg; cd C:\detent-test\pkg
 #   scp you@build-host:detent/dist/windows/pkg/* .
-#   powershell -ExecutionPolicy Bypass -File .\pkg.ps1 -Version 0.1.0
+#   powershell -ExecutionPolicy Bypass -File .\pkg.ps1 -Version 0.2.0
 #
 # Expects in the current folder: detent-app.exe, detent.exe, detent-helper.exe,
 # update-selftest.exe (debug build: trusts the dev feed key), Detent-<v>-full.nupkg,
 # releases.win.json and releases.win.json.minisig (signed with the dev key).
 # Prints one PASS/FAIL line per check and a summary; exit code = failures.
 
-param([string]$Version = "0.1.0")
+param([string]$Version = "0.2.0")
 
 $ErrorActionPreference = "Continue"
 $script:fail = 0
@@ -165,7 +165,7 @@ if (Test-Path $st) {
     # itself changes nothing.
     $app = Join-Path $here "detent-app.exe"
     if (Test-Path $app) {
-        $p = Start-Process $app -ArgumentList "--veloapp-install", "0.1.0" -PassThru -WindowStyle Hidden
+        $p = Start-Process $app -ArgumentList "--veloapp-install", "0.2.0" -PassThru -WindowStyle Hidden
         $exited = $p.WaitForExit(10000)
         if (-not $exited) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue }
         Check "detent-app.exe exits on --veloapp-install" $exited "(exit code $(if ($exited) { $p.ExitCode } else { 'none, killed after 10 s' }))"
