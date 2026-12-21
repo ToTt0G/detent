@@ -10,6 +10,7 @@
 //! | [`helper`] | install a WUA update by id, `DiRollbackDriver`, read back the bound driver, restore point, hide an update | **yes** (except reads) |
 //! | [`diag`] | raw records for `wu-probe` and test fixtures | no |
 //! | [`parse`] | all pure decoding and mapping, unit-tested on any OS | – |
+//! | [`system`] | Windows build, chassis type (notebook?), system manufacturer | no |
 //! | [`inf`] | a small INF reader: `[Version]`, source files, extension ids | – |
 //!
 //! ## Threads and COM
@@ -48,6 +49,7 @@ pub mod helper;
 pub mod inf;
 pub mod parse;
 mod source;
+pub mod system;
 
 #[cfg(windows)]
 mod com;

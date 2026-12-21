@@ -112,6 +112,24 @@ impl Target {
     }
 }
 
+impl Target {
+    /// This PC from what the inventory knows (`detent_wu::system`): x64,
+    /// Windows build `build` (26100 if unknown), a notebook if the chassis
+    /// says so (unknown: not a notebook, so notebook-only drivers are never
+    /// offered), and the notebook marker of `manufacturer`.
+    #[must_use]
+    pub fn for_system(build: Option<u32>, laptop: Option<bool>, manufacturer: Option<&str>) -> Self {
+        let build = build
+            .and_then(|b| i32::try_from(b).ok())
+            .unwrap_or(26100);
+        Self {
+            laptop: laptop.unwrap_or(false),
+            marker: notebook_marker(manufacturer),
+            ..Self::windows_x64(build)
+        }
+    }
+}
+
 /// `State::genmarker`: the notebook vendor folder marker (`Dell_nb`,
 /// `HP_nb`, ..., `OEM_nb` if the vendor is unknown) for a system
 /// manufacturer string.
@@ -781,5 +799,16 @@ mod tests {
         assert!(os_attr_allows(b"2:6.1,2:10.0", &t()));
         assert!(!os_attr_allows(b"2:5.1,2:6.2", &t()));
         assert!(!os_attr_allows(b"", &t()));
+    }
+
+    #[test]
+    fn target_for_system_uses_chassis_and_vendor() {
+        let t = Target::for_system(Some(22631), Some(true), Some("Dell Inc."));
+        assert_eq!(t.build, 22631);
+        assert!(t.laptop);
+        assert_eq!(t.marker, notebook_marker(Some("Dell Inc.")));
+        assert_ne!(t.marker, notebook_marker(None));
+        let unknown = Target::for_system(None, None, None);
+        assert_eq!(unknown, Target::windows_x64(26100));
     }
 }
