@@ -18,6 +18,17 @@
           },
           "type": "array"
         },
+        "not_started": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/StartFailureJson"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Why the batch never started (`null` when it ran, or when the reason\nisn't known)."
+        },
         "reboot_required": {
           "description": "Restart to finish.",
           "type": "boolean"
@@ -190,6 +201,61 @@
         "cancelled"
       ],
       "type": "string"
+    },
+    "StartFailureJson": {
+      "description": "Why a batch never started.",
+      "oneOf": [
+        {
+          "const": "elevation_declined",
+          "description": "The person declined the UAC prompt.",
+          "type": "string"
+        },
+        {
+          "const": "declined",
+          "description": "The person chose Cancel in Detent's confirmation window.",
+          "type": "string"
+        },
+        {
+          "const": "preflight_blocked",
+          "description": "A preflight check blocked it (pending restart, battery, ...).",
+          "type": "string"
+        },
+        {
+          "const": "busy",
+          "description": "Another batch is running.",
+          "type": "string"
+        },
+        {
+          "const": "no_longer_offered",
+          "description": "Some drivers are no longer offered: search again.",
+          "type": "string"
+        },
+        {
+          "const": "refused",
+          "description": "The helper's policy refused a driver.",
+          "type": "string"
+        },
+        {
+          "const": "connection_lost",
+          "description": "The helper could not be reached, or the connection broke.",
+          "type": "string"
+        },
+        {
+          "const": "helper_not_started",
+          "description": "The helper could not be started.",
+          "type": "string"
+        },
+        {
+          "const": "version_mismatch",
+          "description": "detent.exe and the helper are different versions.",
+          "type": "string"
+        },
+        {
+          "const": "helper_error",
+          "description": "Anything else on the helper's side.",
+          "type": "string"
+        }
+      ]
     }
   },
   "$schema": "https://json-schema.org/draft/2020-12/schema",

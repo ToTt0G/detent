@@ -19,6 +19,8 @@ path = "src/main.rs"
 [dependencies]
 detent-core = { workspace = true, features = ["fake"] }
 detent-ipc.workspace = true
+# The settings file and every driver source, built and merged as the app does.
+detent-sources.workspace = true
 clap.workspace = true
 futures.workspace = true
 serde.workspace = true

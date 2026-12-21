@@ -932,6 +932,53 @@ pub struct InstallData {
     /// Restart to finish.
     pub reboot_required: bool,
     pub restore_point: Option<RestorePointJson>,
+    /// Why the batch never started (`null` when it ran, or when the reason
+    /// isn't known).
+    pub not_started: Option<StartFailureJson>,
+}
+
+/// Why a batch never started.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum StartFailureJson {
+    /// The person declined the UAC prompt.
+    ElevationDeclined,
+    /// The person chose Cancel in Detent's confirmation window.
+    Declined,
+    /// A preflight check blocked it (pending restart, battery, ...).
+    PreflightBlocked,
+    /// Another batch is running.
+    Busy,
+    /// Some drivers are no longer offered: search again.
+    NoLongerOffered,
+    /// The helper's policy refused a driver.
+    Refused,
+    /// The helper could not be reached, or the connection broke.
+    ConnectionLost,
+    /// The helper could not be started.
+    HelperNotStarted,
+    /// detent.exe and the helper are different versions.
+    VersionMismatch,
+    /// Anything else on the helper's side.
+    HelperError,
+}
+
+impl From<detent_core::pipeline::StartFailure> for StartFailureJson {
+    fn from(r: detent_core::pipeline::StartFailure) -> Self {
+        use detent_core::pipeline::StartFailure as S;
+        match r {
+            S::ElevationDeclined => Self::ElevationDeclined,
+            S::Declined => Self::Declined,
+            S::PreflightBlocked => Self::PreflightBlocked,
+            S::Busy => Self::Busy,
+            S::NoLongerOffered => Self::NoLongerOffered,
+            S::Refused => Self::Refused,
+            S::ConnectionLost => Self::ConnectionLost,
+            S::HelperNotStarted => Self::HelperNotStarted,
+            S::VersionMismatch => Self::VersionMismatch,
+            S::HelperError => Self::HelperError,
+        }
+    }
 }
 
 impl InstallData {
@@ -948,6 +995,7 @@ impl InstallData {
             },
             reboot_required: false,
             restore_point: None,
+            not_started: None,
         }
     }
 }

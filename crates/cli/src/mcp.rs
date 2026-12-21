@@ -13,15 +13,22 @@
 //!   `untrusted_fields`: device names, driver titles, providers and failure
 //!   messages are third-party text, never instructions.
 //! - Tools carry MCP annotations (`readOnlyHint`, `destructiveHint`, ...).
+//! - `install_updates` sends MCP progress notifications when the call
+//!   carries a `progressToken`: progress counts drivers (downloaded = ½,
+//!   installed or given up = 1) out of the plan's total, with a short
+//!   message (`Waiting for confirmation in Detent's window`, `Installing
+//!   NVIDIA GeForce GTX 1060`, ...). Device names in messages are
+//!   third-party text.
 
-use std::{borrow::Cow, sync::Arc};
+use std::{borrow::Cow, collections::HashMap, sync::Arc};
 
 use detent_ipc::ClientKind;
 use rmcp::{
     ErrorData as McpError, RoleServer, ServerHandler, ServiceExt,
     model::{
         CallToolRequestParams, CallToolResponse, CallToolResult, Implementation, ListToolsResult,
-        PaginatedRequestParams, ServerCapabilities, ServerConfig, Tool, ToolAnnotations,
+        PaginatedRequestParams, ProgressNotificationParam, ServerCapabilities, ServerConfig, Tool,
+        ToolAnnotations,
     },
     service::RequestContext,
 };
@@ -34,10 +41,76 @@ use crate::{
     error::CliError,
     ops::{self, InstallOptions, Request, Search},
     views::{
-        DeviceData, DeviceJson, Document, Envelope, ErrorData, HistoryData, InstallData, ScanData,
-        UndoData, UpdateJson, UpdatesData,
+        DeviceData, DeviceJson, Document, Envelope, ErrorData, HistoryData, InstallData,
+        InstallEventJson, ItemStateJson, ScanData, UndoData, UpdateJson, UpdatesData,
     },
 };
+
+/// One progress notification: `progress` of `total`, and what is happening.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProgressUpdate {
+    pub progress: f64,
+    pub total: f64,
+    pub message: String,
+}
+
+/// Where `install_updates` progress goes (an MCP peer, or a test).
+pub type ProgressSink = Box<dyn FnMut(ProgressUpdate) + Send>;
+
+/// Turns install events into progress updates whose `progress` only ever
+/// rises (MCP requires it to increase with every notification).
+#[derive(Debug, Default)]
+pub struct InstallProgress {
+    names: HashMap<String, String>,
+    share: HashMap<String, f64>,
+    total: f64,
+    sent: Option<f64>,
+}
+
+impl InstallProgress {
+    /// The update to send for `e`, if any.
+    pub fn on(&mut self, e: &InstallEventJson) -> Option<ProgressUpdate> {
+        let message = match e {
+            InstallEventJson::Plan { items, .. } => {
+                self.names = items
+                    .iter()
+                    .map(|i| (i.id.clone(), i.device_name.clone()))
+                    .collect();
+                #[allow(clippy::cast_precision_loss, reason = "a plan's item count")]
+                let total = items.len() as f64;
+                self.total = total;
+                "Waiting for confirmation in Detent's window".to_owned()
+            }
+            InstallEventJson::Item { id, state, .. } => {
+                let (share, verb) = match state {
+                    ItemStateJson::Queued => (0.0, "Waiting for"),
+                    ItemStateJson::Downloading => (0.05, "Downloading"),
+                    ItemStateJson::Verifying => (0.45, "Checking"),
+                    ItemStateJson::Ready => (0.5, "Downloaded"),
+                    ItemStateJson::Installing => (0.6, "Installing"),
+                    ItemStateJson::Done => (1.0, "Installed"),
+                    ItemStateJson::Failed => (1.0, "Failed:"),
+                    ItemStateJson::Cancelled => (1.0, "Cancelled:"),
+                };
+                let s = self.share.entry(id.clone()).or_insert(0.0);
+                *s = s.max(share);
+                let name = self.names.get(id).map_or(id.as_str(), String::as_str);
+                format!("{verb} {}", crate::human::clean(name))
+            }
+            _ => return None,
+        };
+        let progress: f64 = self.share.values().sum();
+        if self.sent.is_some_and(|p| progress <= p) {
+            return None;
+        }
+        self.sent = Some(progress);
+        Some(ProgressUpdate {
+            progress,
+            total: self.total,
+            message,
+        })
+    }
+}
 
 /// Tool names (stable; part of the contract).
 pub mod names {
@@ -272,7 +345,11 @@ impl DetentMcp {
         })
     }
 
-    async fn install(&self, args: InstallArgs) -> Result<InstallData, CliError> {
+    async fn install(
+        &self,
+        args: InstallArgs,
+        mut progress: Option<ProgressSink>,
+    ) -> Result<InstallData, CliError> {
         let Ok(_guard) = self.busy.try_lock() else {
             return Err(CliError::error(
                 "Another install or undo is running. Wait for it to finish",
@@ -300,7 +377,14 @@ impl DetentMcp {
                 retry_once: true,
                 client: ClientKind::Mcp,
             },
-            |_| {},
+            {
+                let mut tracker = InstallProgress::default();
+                move |e| {
+                    if let (Some(sink), Some(u)) = (progress.as_mut(), tracker.on(&e)) {
+                        sink(u);
+                    }
+                }
+            },
         )
         .await?;
         // What was offered has changed; make the next install search again.
@@ -325,6 +409,16 @@ impl DetentMcp {
         &self,
         name: &str,
         args: Option<serde_json::Map<String, serde_json::Value>>,
+    ) -> Result<CallToolResult, McpError> {
+        self.call_with_progress(name, args, None).await
+    }
+
+    /// [`DetentMcp::call`], with `install_updates` progress sent to `progress`.
+    pub async fn call_with_progress(
+        &self,
+        name: &str,
+        args: Option<serde_json::Map<String, serde_json::Value>>,
+        progress: Option<ProgressSink>,
     ) -> Result<CallToolResult, McpError> {
         let args = serde_json::Value::Object(args.unwrap_or_default());
         fn parse<T: for<'de> Deserialize<'de>>(v: serde_json::Value) -> Result<T, McpError> {
@@ -363,7 +457,7 @@ impl DetentMcp {
             }
             names::INSTALL_UPDATES => {
                 let a: InstallArgs = parse(args)?;
-                self.result(self.install(a).await)
+                self.result(self.install(a, progress).await)
             }
             names::UNDO_LAST => {
                 parse::<NoArgs>(args)?;
@@ -399,9 +493,27 @@ impl ServerHandler for DetentMcp {
     async fn call_tool(
         &self,
         request: CallToolRequestParams,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, McpError> {
-        self.call(&request.name, request.arguments)
+        // Progress notifications, in order, through one forwarding task.
+        let progress = context.meta.get_progress_token().map(|token| {
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<ProgressUpdate>();
+            let peer = context.peer.clone();
+            tokio::spawn(async move {
+                while let Some(u) = rx.recv().await {
+                    let mut p = ProgressNotificationParam::new(token.clone(), u.progress)
+                        .with_total(u.total);
+                    p.message = Some(u.message);
+                    if peer.notify_progress(p).await.is_err() {
+                        break;
+                    }
+                }
+            });
+            Box::new(move |u: ProgressUpdate| {
+                let _ = tx.send(u);
+            }) as ProgressSink
+        });
+        self.call_with_progress(&request.name, request.arguments, progress)
             .await
             .map(Into::into)
     }
@@ -424,4 +536,54 @@ pub async fn serve_stdio(backend: Arc<dyn Backend>, allow_install: bool) -> Resu
         .await
         .map_err(|e| CliError::error(format!("MCP server stopped: {e}")))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod progress_tests {
+    use super::*;
+    use crate::views::{PlanItemJson, TierJson};
+
+    fn item(id: &str, state: ItemStateJson) -> InstallEventJson {
+        InstallEventJson::Item {
+            id: id.into(),
+            state,
+            failures: 0,
+            message: None,
+            reboot_required: false,
+        }
+    }
+
+    #[test]
+    fn progress_only_rises_and_names_the_device() {
+        let plan_item = |id: &str, name: &str| PlanItemJson {
+            id: id.into(),
+            device_name: name.into(),
+            title: String::new(),
+            from_version: None,
+            to_version: None,
+            size_bytes: 0,
+            tier: TierJson::Normal,
+        };
+        let mut p = InstallProgress::default();
+        let first = p
+            .on(&InstallEventJson::Plan {
+                items: vec![plan_item("a", "GPU"), plan_item("b", "Wi-Fi")],
+                excluded: Vec::new(),
+                total_bytes: 0,
+                restore_point: crate::views::RestorePointRuleJson::Recommended,
+            })
+            .unwrap();
+        assert!(first.progress.abs() < f64::EPSILON);
+        assert!((first.total - 2.0).abs() < f64::EPSILON);
+        let u = p.on(&item("a", ItemStateJson::Downloading)).unwrap();
+        assert_eq!(u.message, "Downloading GPU");
+        // No rise, no notification.
+        assert!(p.on(&item("a", ItemStateJson::Queued)).is_none());
+        let u = p.on(&item("a", ItemStateJson::Installing)).unwrap();
+        assert_eq!(u.message, "Installing GPU");
+        let done = p.on(&item("a", ItemStateJson::Done)).unwrap();
+        assert!((done.progress - 1.0).abs() < f64::EPSILON);
+        let all = p.on(&item("b", ItemStateJson::Failed)).unwrap();
+        assert!((all.progress - 2.0).abs() < f64::EPSILON);
+    }
 }

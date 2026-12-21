@@ -13,11 +13,12 @@ use detent_core::{
     device::{Device, SourceKind},
     eta::Eta,
     ids::EntryId,
-    pipeline::{FailureAction, ItemState},
-    policy::{Blocklist, Evaluation, OfferedUpdate, PolicyOptions, evaluate_all},
+    pipeline::{FailureAction, ItemState, Stage, StartFailure},
+    policy::{Evaluation, OfferedUpdate},
     runner::{BatchEvent, BatchReport, Control},
 };
 use detent_ipc::ClientKind;
+use detent_sources::ScanEvent;
 use futures::StreamExt;
 
 use crate::{
@@ -45,8 +46,11 @@ pub async fn devices(backend: &dyn Backend) -> Result<Vec<Device>, CliError> {
 #[derive(Debug, Clone)]
 pub struct Search {
     pub devices: Vec<Device>,
-    /// Offers sorted by category, then device name.
+    /// Offers sorted by category, then device name. Ignored devices are not
+    /// among them.
     pub evaluation: Evaluation,
+    /// Offers for devices on the settings' ignored list.
+    pub ignored: Vec<OfferedUpdate>,
     pub warnings: Vec<WarningJson>,
 }
 
@@ -83,54 +87,53 @@ fn source_json(k: SourceKind) -> SourceJson {
     }
 }
 
-/// Lists devices, asks every source (concurrently) and applies policy.
+/// Lists devices, asks every source the settings ask for (each on its own
+/// thread, as the app does), merges what they find (the same driver from
+/// several sources counts once) and applies policy.
 ///
 /// A failing source becomes a warning; if every source fails and nothing was
 /// found, the search fails.
 pub async fn search(backend: &dyn Backend) -> Result<Search, CliError> {
     let devices = devices(backend).await?;
     let sources = backend.sources()?;
+    let settings = backend.settings();
+    let total = sources.len();
     let mut candidates = Vec::new();
     let mut warnings = Vec::new();
     let mut failed = HashSet::new();
-    {
-        let streams = sources.iter().map(|s| {
-            let kind = s.kind();
-            s.scan(&devices).map(move |r| (kind, r))
-        });
-        let mut all = futures::stream::select_all(streams);
-        while let Some((kind, r)) = all.next().await {
-            match r {
-                Ok(c) => candidates.push(c),
-                Err(f) => {
-                    failed.insert(kind);
-                    warnings.push(WarningJson {
-                        source: source_json(kind),
-                        message: f.message,
-                    });
-                }
+    let mut events = detent_sources::scan_all(sources, devices.clone());
+    while let Some(ev) = events.next().await {
+        match ev {
+            ScanEvent::Found(c) => candidates.push(*c),
+            ScanEvent::Failed { source, failure } => {
+                failed.insert(source);
+                warnings.push(WarningJson {
+                    source: source_json(source),
+                    message: failure.message,
+                });
             }
+            ScanEvent::SourceDone(_) => {}
         }
     }
-    if candidates.is_empty() && !sources.is_empty() && failed.len() == sources.len() {
+    if candidates.is_empty() && total > 0 && failed.len() == total {
         let why: Vec<&str> = warnings.iter().map(|w| w.message.as_str()).collect();
         return Err(CliError::error(format!(
             "Couldn't search for updates: {}",
             why.join("; ")
         )));
     }
-    let mut evaluation = evaluate_all(
-        &devices,
-        candidates,
-        &Blocklist::default(),
-        PolicyOptions::default(),
-    );
+    let detent_sources::Offers {
+        mut evaluation,
+        ignored,
+        ..
+    } = detent_sources::evaluate(&devices, &candidates, &settings);
     evaluation.offered.sort_by(|a, b| {
         (a.category, a.device_name.as_str()).cmp(&(b.category, b.device_name.as_str()))
     });
     Ok(Search {
         devices,
         evaluation,
+        ignored,
         warnings,
     })
 }
@@ -373,9 +376,14 @@ pub async fn install(
             })
             .map(|e| e.id.0)
     });
-    let data = install_data(plan, &report, batch);
+    let mut data = install_data(plan, &report, batch);
     let never_started = started.is_empty() && data.summary.installed == 0;
-    let exit = if never_started && !data.items.is_empty() {
+    // The helper client says why a batch never started; older runners don't.
+    let reason = never_started.then(|| start_failure(&report)).flatten();
+    data.not_started = reason.map(Into::into);
+    let exit = if let Some(r) = reason {
+        start_failure_exit(r)
+    } else if never_started && !data.items.is_empty() {
         Exit::Declined
     } else if data.summary.failed > 0 {
         Exit::PartialFailure
@@ -385,6 +393,31 @@ pub async fn install(
         Exit::Ok
     };
     Ok(Installed { data, exit })
+}
+
+/// Why the batch never started, if an item says (`Stage::Start`).
+fn start_failure(report: &BatchReport) -> Option<StartFailure> {
+    report.items.iter().find_map(|it| match &it.state {
+        ItemState::Failed {
+            stage: Stage::Start(r),
+            ..
+        } => Some(*r),
+        _ => None,
+    })
+}
+
+/// The exit code for a batch that never started.
+fn start_failure_exit(r: StartFailure) -> Exit {
+    match r {
+        StartFailure::ElevationDeclined | StartFailure::Declined => Exit::Declined,
+        StartFailure::NoLongerOffered => Exit::NotFound,
+        StartFailure::HelperNotStarted | StartFailure::ConnectionLost => Exit::Unavailable,
+        StartFailure::PreflightBlocked
+        | StartFailure::Busy
+        | StartFailure::Refused
+        | StartFailure::VersionMismatch
+        | StartFailure::HelperError => Exit::Error,
+    }
 }
 
 fn install_data(plan: &BatchPlan, report: &BatchReport, batch: Option<u64>) -> InstallData {
@@ -436,6 +469,7 @@ fn install_data(plan: &BatchPlan, report: &BatchReport, batch: Option<u64>) -> I
         reboot_required: items.iter().any(|i| i.reboot_required),
         restore_point: report.restore_point.as_ref().map(RestorePointJson::from),
         items,
+        not_started: None,
     }
 }
 
@@ -734,7 +768,7 @@ mod tests {
     /// A runner whose batch never starts, like the helper client when the
     /// person chooses Cancel in Detent's window: every item fails (retryable,
     /// so the app can offer Retry) without any work, then it waits.
-    struct NeverStarts;
+    struct NeverStarts(Stage);
 
     impl detent_core::source::BatchRunner for NeverStarts {
         fn run(
@@ -744,7 +778,7 @@ mod tests {
             futures::future::BoxFuture<'static, ()>,
             detent_core::source::BatchHandle,
         ) {
-            use detent_core::pipeline::{ItemView, Stage, summarize};
+            use detent_core::pipeline::{ItemView, summarize};
             use futures::FutureExt;
             let (tx, events) = futures::channel::mpsc::unbounded();
             let (control, mut rx) = futures::channel::mpsc::unbounded();
@@ -756,7 +790,7 @@ mod tests {
                     tier: o.tier,
                     size_bytes: o.candidate.size_bytes,
                     state: ItemState::Failed {
-                        stage: Stage::Install,
+                        stage: self.0,
                         retryable: true,
                         message: "You chose Cancel in Detent's confirmation window.".into(),
                     },
@@ -789,7 +823,7 @@ mod tests {
         }
     }
 
-    struct DeclineBackend(FakeBackend);
+    struct DeclineBackend(FakeBackend, Stage);
 
     impl Backend for DeclineBackend {
         fn label(&self) -> String {
@@ -809,7 +843,7 @@ mod tests {
             &self,
             _: ClientKind,
         ) -> Result<std::sync::Arc<dyn detent_core::source::BatchRunner>, CliError> {
-            Ok(std::sync::Arc::new(NeverStarts))
+            Ok(std::sync::Arc::new(NeverStarts(self.1)))
         }
         fn journal(&self) -> Result<detent_core::journal::Journal, CliError> {
             self.0.journal()
@@ -824,9 +858,67 @@ mod tests {
         }
     }
 
+    fn never_started(stage: Stage) -> (Installed, Vec<InstallEventJson>) {
+        let b = DeclineBackend(fake(), stage);
+        let o = block_on(search(&b)).unwrap().evaluation.offered;
+        let p = plan(
+            &o,
+            &Request {
+                all: true,
+                ..Request::default()
+            },
+        )
+        .unwrap();
+        let mut events = Vec::new();
+        let r = block_on(install(
+            &b,
+            &p,
+            InstallOptions {
+                retry_once: true,
+                client: ClientKind::Cli,
+            },
+            |e| events.push(e),
+        ))
+        .unwrap();
+        (r, events)
+    }
+
+    #[test]
+    fn structured_start_failures_pick_the_exit_code() {
+        use crate::views::StartFailureJson as J;
+        for (why, exit, json) in [
+            (StartFailure::Declined, Exit::Declined, J::Declined),
+            (
+                StartFailure::ElevationDeclined,
+                Exit::Declined,
+                J::ElevationDeclined,
+            ),
+            (
+                StartFailure::HelperNotStarted,
+                Exit::Unavailable,
+                J::HelperNotStarted,
+            ),
+            (
+                StartFailure::NoLongerOffered,
+                Exit::NotFound,
+                J::NoLongerOffered,
+            ),
+            (StartFailure::Busy, Exit::Error, J::Busy),
+        ] {
+            let (r, events) = never_started(Stage::Start(why));
+            assert_eq!(r.exit, exit, "{why:?}");
+            assert_eq!(r.data.not_started, Some(json));
+            assert!(
+                !events
+                    .iter()
+                    .any(|e| matches!(e, InstallEventJson::Retrying { .. }))
+            );
+        }
+    }
+
     #[test]
     fn a_batch_that_never_started_is_not_retried_and_exits_declined() {
-        let b = DeclineBackend(fake());
+        let b = DeclineBackend(fake(), Stage::Install);
         let o = block_on(search(&b)).unwrap().evaluation.offered;
         let p = plan(
             &o,

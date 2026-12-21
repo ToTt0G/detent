@@ -6,10 +6,12 @@
 //! - [`FakeBackend`]: `detent_core::fake` data (`--fake[=prototype|30|300]`),
 //!   an in-memory journal, nothing touches the system; and
 //! - [`SystemBackend`]: this Windows PC. Devices come from `detent-wu`'s
-//!   `DeviceInventory`, updates from its `WindowsUpdateSource`, history from
-//!   the journal the helper writes, and installs/rollbacks go through the
-//!   elevated helper via `detent-ipc`'s `HelperClient` (whose own window asks
-//!   the person to confirm).
+//!   `DeviceInventory`; updates from every source the settings file asks for
+//!   (Windows Update, the Microsoft Update Catalog, NVIDIA, SDIO driver
+//!   packs), built by `detent-sources` exactly as the app builds them;
+//!   history from the journal the helper writes; installs/rollbacks go
+//!   through the elevated helper via `detent-ipc`'s `HelperClient` (whose
+//!   own window asks the person to confirm).
 //!
 //! The CLI is never elevated and never installs anything itself.
 
@@ -29,6 +31,7 @@ use detent_core::{
     source::{BatchHandle, BatchRunner, Inventory, RollbackOutcome, Source},
 };
 use detent_ipc::ClientKind;
+use detent_sources::Settings;
 use futures::{FutureExt, StreamExt, channel::mpsc, future::BoxFuture};
 
 #[cfg(windows)]
@@ -48,6 +51,12 @@ pub trait Backend: Send + Sync {
 
     /// Driver sources to search.
     fn sources(&self) -> Result<Vec<Arc<dyn Source>>, CliError>;
+
+    /// The person's settings: which sources count, ignored devices. The
+    /// default (fakes) is the defaults, with the fake driver packs counted.
+    fn settings(&self) -> Settings {
+        fake_settings()
+    }
 
     /// Runs install batches. For the real PC this is the helper connection,
     /// which shows its own confirmation window before anything happens.
@@ -242,6 +251,15 @@ impl Backend for FakeBackend {
         }
         .boxed()
     }
+}
+
+/// The defaults, with driver packs counted though no folder is picked (the
+/// fakes' packs need none). Never read from or written to disk.
+#[must_use]
+pub fn fake_settings() -> Settings {
+    let mut s = Settings::default();
+    s.sources.pack_folders = vec!["fake".into()];
+    s
 }
 
 /// What `target`'s entry left bound on its device.
@@ -520,14 +538,26 @@ impl Backend for SystemBackend {
 
     #[cfg(windows)]
     fn sources(&self) -> Result<Vec<Arc<dyn Source>>, CliError> {
-        // Driver packs (detent-sdio) join here once they can be configured;
-        // policy offers them only for devices without a working driver.
-        Ok(vec![Arc::new(detent_wu::WindowsUpdateSource::default())])
+        // Policy offers driver packs only for devices without a working driver.
+        Ok(detent_sources::build(
+            &self.settings().sources,
+            &detent_sources::target::this_pc(),
+        ))
     }
 
     #[cfg(not(windows))]
     fn sources(&self) -> Result<Vec<Arc<dyn Source>>, CliError> {
         Err(not_windows())
+    }
+
+    /// `%LOCALAPPDATA%\Detent\settings.json`, the app's file (defaults if
+    /// there is none; a broken one is reported on stderr and ignored).
+    fn settings(&self) -> Settings {
+        let (s, problem) = Settings::load_default();
+        if let Some(p) = problem {
+            eprintln!("detent: ignoring the settings file {p}");
+        }
+        s
     }
 
     fn runner(&self, client: ClientKind) -> Result<Arc<dyn BatchRunner>, CliError> {

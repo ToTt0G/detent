@@ -18,18 +18,30 @@ pub fn clean(s: &str) -> String {
     s.chars().filter(|c| !c.is_control()).collect()
 }
 
-/// `N MB`, `N.N GB`, `<1 MB` (decimal, like the app).
+/// `N MB`, `N.N GB`, `<1 MB` (decimal, like the app); `–` when unknown (0:
+/// the source didn't say, or it is already downloaded).
 #[must_use]
 pub fn size(bytes: u64) -> String {
     const MB: u64 = 1_000_000;
     const GB: u64 = 1_000_000_000;
-    if bytes < MB {
+    if bytes == 0 {
+        "\u{2013}".into()
+    } else if bytes < MB {
         "<1 MB".into()
     } else if bytes < GB {
         format!("{} MB", (bytes + MB / 2) / MB)
     } else {
         let tenths = (bytes + GB / 20) / (GB / 10);
         format!("{}.{} GB", tenths / 10, tenths % 10)
+    }
+}
+
+/// ` · 1.2 GB`, or nothing when no size is known.
+fn total(bytes: u64) -> String {
+    if bytes == 0 {
+        String::new()
+    } else {
+        format!(" \u{b7} {}", size(bytes))
     }
 }
 
@@ -137,9 +149,9 @@ pub fn updates(d: &UpdatesData) -> String {
     }
     let _ = writeln!(
         out,
-        "{} · {}\n",
+        "{}{}\n",
         plural(d.updates.len(), "update", "updates"),
-        size(d.total_bytes)
+        total(d.total_bytes)
     );
     let mut last = None;
     for u in &d.updates {
@@ -150,13 +162,17 @@ pub fn updates(d: &UpdatesData) -> String {
             let _ = writeln!(out, "{}", category_label(u.category));
             last = Some(u.category);
         }
-        let change = format!(
-            "{} → {}",
-            ver(u.installed_version.as_ref()),
-            u.version
-                .as_deref()
-                .map_or_else(|| "newer".into(), short_version)
-        );
+        let to = u
+            .version
+            .as_deref()
+            .map_or_else(|| "newer".into(), short_version);
+        // An extension installs beside the device's driver: new, not a
+        // change of that driver's version.
+        let change = if u.reason == crate::views::OfferReasonJson::AddsExtension {
+            format!("new extension {to}")
+        } else {
+            format!("{} → {to}", ver(u.installed_version.as_ref()))
+        };
         let note = if u.in_install_all {
             ""
         } else {
@@ -259,9 +275,9 @@ fn entry(out: &mut String, e: &EntryJson) {
 #[must_use]
 pub fn plan_line(items: &[PlanItemJson], total_bytes: u64) -> String {
     format!(
-        "Installing {} · {}. Confirm in Detent's window.",
+        "Installing {}{}. Confirm in Detent's window.",
         plural(items.len(), "driver", "drivers"),
-        size(total_bytes)
+        total(total_bytes)
     )
 }
 
@@ -453,7 +469,8 @@ mod tests {
 
     #[test]
     fn sizes_match_the_app() {
-        assert_eq!(size(0), "<1 MB");
+        assert_eq!(size(0), "\u{2013}", "unknown, never 0 B");
+        assert_eq!(size(1), "<1 MB");
         assert_eq!(size(999_999), "<1 MB");
         assert_eq!(size(1_000_000), "1 MB");
         assert_eq!(size(38_000_000), "38 MB");
