@@ -230,8 +230,14 @@ pub struct BundleManifest {
     pub offer_id: String,
     /// Upstream.
     pub upstream: UpstreamKind,
-    /// Path of the INF inside the zip (forward slashes, relative).
+    /// Path of the INF inside the zip (forward slashes, relative): the one
+    /// that lists the most of the offer's hardware ids.
     pub inf: String,
+    /// Every INF in the bundle when there is more than one (a vendor package
+    /// with an INF per device family), `inf` first; empty otherwise. The PC
+    /// installs the one that lists the device's hardware id.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub infs: Vec<String>,
     /// Where the depot got it (display/audit only).
     pub provenance: Provenance,
 }

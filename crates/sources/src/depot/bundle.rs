@@ -280,6 +280,7 @@ pub(crate) mod tests {
             offer_id: offer.into(),
             upstream: UpstreamKind::Sdio,
             inf: inf.into(),
+            infs: Vec::new(),
             provenance: Provenance {
                 source: "test".into(),
                 upstream_sha256: None,
