@@ -61,8 +61,9 @@ pub(crate) fn parse_keys(text: &str) -> Result<Vec<PublicKey>, String> {
         .collect()
 }
 
-/// The feed keys this build trusts.
-pub(crate) fn feed_keys() -> Result<Vec<PublicKey>, String> {
+/// The feed keys this build trusts: the release key(s), plus the dev key in
+/// debug builds. Public for tools such as the `update-selftest` example.
+pub fn feed_keys() -> Result<Vec<PublicKey>, String> {
     #[allow(unused_mut, reason = "debug builds add the dev key")]
     let mut keys = parse_keys(RELEASE_FEED_KEYS)?;
     #[cfg(debug_assertions)]

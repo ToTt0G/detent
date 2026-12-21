@@ -43,6 +43,16 @@ impl PublisherPolicy {
         }
     }
 
+    /// A policy that accepts exactly these identities and thumbprints
+    /// (tests and tools; the app uses [`PublisherPolicy::for_this_build`]).
+    pub fn pinned(identities: Vec<PublisherIdentity>, thumbprints_sha256: Vec<String>) -> Self {
+        PublisherPolicy {
+            identities,
+            thumbprints_sha256,
+            skip: false,
+        }
+    }
+
     /// What this build uses. Release builds: [`PublisherPolicy::release`],
     /// nothing else. Debug builds additionally honour, for testing:
     /// - `DETENT_DEV_SKIP_AUTHENTICODE=1`: accept unsigned packages;
