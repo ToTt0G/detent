@@ -192,6 +192,25 @@ fn read_capped(path: &Path, max: usize) -> Result<Vec<u8>, SourceError> {
 /// deep, without following links. A pure "which INF is this driver" query
 /// for slicing a package; it checks nothing about OS, catalog or signature.
 pub fn infs_listing(dir: &Path, hwids: &[&str]) -> Result<Vec<(String, usize)>, SourceError> {
+    infs_where(dir, hwids, lists)
+}
+
+/// Like [`infs_listing`], but an id also counts as listed when a model
+/// line names a more specific id that starts with it plus `&` (so
+/// `PCI\VEN_8086&DEV_2723` matches `PCI\VEN_8086&DEV_2723&SUBSYS_00848086`).
+/// For upstreams that publish device prefixes rather than full ids.
+pub fn infs_listing_prefixes(
+    dir: &Path,
+    hwids: &[&str],
+) -> Result<Vec<(String, usize)>, SourceError> {
+    infs_where(dir, hwids, lists_prefix)
+}
+
+fn infs_where(
+    dir: &Path,
+    hwids: &[&str],
+    test: fn(&inf::InfIndex, &str) -> bool,
+) -> Result<Vec<(String, usize)>, SourceError> {
     let mut out = Vec::new();
     for rel in find_infs(dir)? {
         let path = dir.join(
@@ -199,7 +218,7 @@ pub fn infs_listing(dir: &Path, hwids: &[&str]) -> Result<Vec<(String, usize)>, 
                 .ok_or_else(|| SourceError::Verification(format!("unsafe INF path {rel:?}")))?,
         );
         let parsed = inf::parse(&read_capped(&path, MAX_INF_SIZE)?);
-        let n = hwids.iter().filter(|h| lists(&parsed, h)).count();
+        let n = hwids.iter().filter(|h| test(&parsed, h)).count();
         if n > 0 {
             out.push((rel, n));
         }
@@ -216,6 +235,21 @@ fn lists(parsed: &inf::InfIndex, hwid: &str) -> bool {
         .flat_map(|m| &m.models)
         .flat_map(|md| &md.hwids)
         .any(|id| id.as_slice() == hwid.as_bytes())
+}
+
+/// Whether the parsed INF lists `prefix` itself or an id extending it at
+/// an `&` boundary.
+fn lists_prefix(parsed: &inf::InfIndex, prefix: &str) -> bool {
+    let p = prefix.as_bytes();
+    parsed
+        .manufacturers
+        .iter()
+        .flat_map(|m| &m.models)
+        .flat_map(|md| &md.hwids)
+        .any(|id| {
+            let id = id.as_slice();
+            id == p || (id.len() > p.len() && id.starts_with(p) && id[p.len()] == b'&')
+        })
 }
 
 fn check_version(rule: VersionRule, real: Option<DriverVersion>) -> Result<(), String> {
@@ -427,6 +461,21 @@ pub(crate) mod tests {
             signer: SignerClass::Whql,
             folder: None,
         }
+    }
+
+    #[test]
+    fn lists_ids_exactly_or_by_prefix() {
+        let dir = package(true);
+        let exact = |ids: &[&str]| infs_listing(&dir, ids).unwrap();
+        let prefix = |ids: &[&str]| infs_listing_prefixes(&dir, ids).unwrap();
+        let hit = vec![(r"x64\net.inf".to_owned(), 1)];
+        assert_eq!(exact(&[r"PCI\VEN_1&DEV_2&SUBSYS_3"]), hit);
+        assert!(exact(&[r"PCI\VEN_1&DEV_2"]).is_empty());
+        assert_eq!(prefix(&[r"PCI\VEN_1&DEV_2"]), hit);
+        assert_eq!(prefix(&[r"PCI\VEN_1&DEV_2&SUBSYS_3"]), hit);
+        // Only at an `&` boundary.
+        assert!(prefix(&[r"PCI\VEN_1&DEV_"]).is_empty());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
