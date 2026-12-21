@@ -4,4 +4,5 @@
 //! feed build on [`source`]: one [`source::Indexer`] and one
 //! [`source::Fetcher`] per upstream.
 
+pub mod bundle;
 pub mod source;
