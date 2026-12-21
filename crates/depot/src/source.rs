@@ -130,7 +130,9 @@ impl IndexedOffer {
     /// [`IndexedOffer::title`].
     #[must_use]
     pub fn title_for(&self, hwid: &HardwareId) -> &str {
-        self.model_titles.get(hwid).map_or(&self.title, String::as_str)
+        self.model_titles
+            .get(hwid)
+            .map_or(&self.title, String::as_str)
     }
 }
 

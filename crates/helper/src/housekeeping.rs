@@ -290,12 +290,26 @@ mod tests {
         file(&dir.join("upstream-abc/a.inf"), 7);
         file(&dir.join("catalog-1/a.inf"), 3);
         let r = remove_staged(&dir, "upstream-ab");
-        assert_eq!(r, Removed { entries: 2, bytes: 15 });
+        assert_eq!(
+            r,
+            Removed {
+                entries: 2,
+                bytes: 15
+            }
+        );
         assert!(!dir.join("upstream-ab").exists());
         assert!(dir.join("upstream-abc/a.inf").exists());
         assert!(dir.join("catalog-1/a.inf").exists());
         // Not a plain name: nothing.
-        for bad in ["", ".", "..", "../catalog-1", "catalog-1/a.inf", "C:x", "a\\b"] {
+        for bad in [
+            "",
+            ".",
+            "..",
+            "../catalog-1",
+            "catalog-1/a.inf",
+            "C:x",
+            "a\\b",
+        ] {
             assert_eq!(remove_staged(&dir, bad), Removed::default(), "{bad}");
         }
         assert!(dir.join("catalog-1/a.inf").exists());
@@ -350,14 +364,24 @@ mod tests {
         let partial = dir.join("partial.zip.tmp");
         file(&partial, 50);
         age(&partial, Duration::from_secs(2 * 60 * 60));
-        let (old, mid, new) = (dir.join("old.zip"), dir.join("mid.zip"), dir.join("new.zip"));
+        let (old, mid, new) = (
+            dir.join("old.zip"),
+            dir.join("mid.zip"),
+            dir.join("new.zip"),
+        );
         for (p, mins) in [(&old, 50), (&mid, 30), (&new, 1)] {
             file(p, 40);
             age(p, Duration::from_secs(mins * 60));
         }
         // 120 bytes are fresh; at most 80 may stay: the oldest goes.
         let r = sweep_intake(&dir, SystemTime::now(), 80);
-        assert_eq!(r, Removed { entries: 3, bytes: 190 });
+        assert_eq!(
+            r,
+            Removed {
+                entries: 3,
+                bytes: 190
+            }
+        );
         assert!(!stale.exists() && !partial.exists() && !old.exists());
         assert!(mid.exists() && new.exists());
         // Under the cap, fresh files are kept.
@@ -379,7 +403,13 @@ mod tests {
         std::os::unix::fs::symlink(&outside, staging.join("upstream-x")).unwrap();
         std::os::unix::fs::symlink(outside.join("keep.txt"), staging.join("f")).unwrap();
         let r = clear(&staging);
-        assert_eq!(r, Removed { entries: 2, bytes: 0 });
+        assert_eq!(
+            r,
+            Removed {
+                entries: 2,
+                bytes: 0
+            }
+        );
         assert!(outside.join("keep.txt").exists());
         fs::remove_dir_all(&dir).unwrap();
     }

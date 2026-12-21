@@ -542,7 +542,10 @@ impl Inner {
             }
         }
         let n = state.unanswered.fetch_add(1, Ordering::Relaxed) + 1;
-        tracing::info!("{SERVICE}: {} for {query}, twice; skipped", parse::UNANSWERED);
+        tracing::info!(
+            "{SERVICE}: {} for {query}, twice; skipped",
+            parse::UNANSWERED
+        );
         let all = n >= MAX_UNANSWERED || (state.planned > 0 && n >= state.planned);
         if all && state.answered.load(Ordering::Relaxed) == 0 {
             return Err(SourceError::Unexpected {
