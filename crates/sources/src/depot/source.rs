@@ -367,16 +367,43 @@ impl DepotSource {
                 "The driver bundle was made for another offer.",
             ));
         }
-        let claim = Claim {
-            inf: man.inf,
-            hwid: hardware_id.as_str().to_owned(),
-            version: c.version,
-            date: c.date,
-            provider: c.provider.clone(),
-            class_guid: c.class_guid.clone(),
-        };
-        verify_package(&dir, &claim, &self.target)
-            .map_err(|e| e.into_failure(FailureKind::Verification))
+        // A bundle can hold several INFs (a vendor package with one per
+        // device family): install the first that passes every check,
+        // including listing this device's hardware id for this system.
+        let mut first_error = None;
+        for inf in &man.infs {
+            let claim = Claim {
+                inf: inf.clone(),
+                hwid: hardware_id.as_str().to_owned(),
+                version: c.version,
+                date: c.date,
+                provider: c.provider.clone(),
+                class_guid: c.class_guid.clone(),
+            };
+            match verify_package(&dir, &claim, &self.target) {
+                Ok(v) => return Ok(v),
+                Err(e) => {
+                    first_error.get_or_insert(e);
+                }
+            }
+        }
+        let e = first_error
+            .ok_or_else(|| verification("The driver bundle names no INF file."))?
+            .into_failure(FailureKind::Verification);
+        Err(if man.infs.len() > 1 {
+            Failure::new(
+                e.kind,
+                format!(
+                    "None of the driver bundle's {} INF files is for this device on this \
+                     version of Windows. The first: {}",
+                    man.infs.len(),
+                    e.message
+                ),
+                e.retryable,
+            )
+        } else {
+            e
+        })
     }
 
     /// The candidates the depot offers for `devices` (blocking).

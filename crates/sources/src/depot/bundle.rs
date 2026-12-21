@@ -212,6 +212,27 @@ pub struct Manifest {
     /// The INF's path relative to the folder, with `\` separators (as
     /// `detent_sdio::verify::Claim::inf` takes it).
     pub inf: String,
+    /// Every INF the bundle names, in the same form: [`Self::inf`] first,
+    /// then the rest of the manifest's `infs`, each once. The PC installs
+    /// the first that lists the device's hardware id for this system.
+    pub infs: Vec<String>,
+}
+
+/// The most INFs one bundle may name.
+const MAX_INFS: usize = 256;
+
+/// `name` as a safe relative `.inf` path with `\` separators.
+fn inf_path(name: &str) -> Result<String, DepotError> {
+    let rel = safe_entry_path(name)
+        .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("inf")))
+        .ok_or_else(|| {
+            DepotError::Verification("The driver bundle's manifest names no INF file.".into())
+        })?;
+    Ok(rel
+        .iter()
+        .map(|c| c.to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("\\"))
 }
 
 impl Manifest {
@@ -236,17 +257,24 @@ impl Manifest {
         let manifest: BundleManifest = serde_json::from_str(&text).map_err(|e| {
             DepotError::Verification(format!("The driver bundle's manifest is malformed: {e}."))
         })?;
-        let rel = safe_entry_path(&manifest.inf)
-            .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("inf")))
-            .ok_or_else(|| {
-                DepotError::Verification("The driver bundle's manifest names no INF file.".into())
-            })?;
-        let inf = rel
-            .iter()
-            .map(|c| c.to_string_lossy())
-            .collect::<Vec<_>>()
-            .join("\\");
-        Ok(Self { manifest, inf })
+        if manifest.infs.len() > MAX_INFS {
+            return Err(DepotError::Verification(
+                "The driver bundle's manifest names too many INF files.".into(),
+            ));
+        }
+        let inf = inf_path(&manifest.inf)?;
+        let mut infs = vec![inf.clone()];
+        for name in &manifest.infs {
+            let p = inf_path(name)?;
+            if !infs.iter().any(|q| q.eq_ignore_ascii_case(&p)) {
+                infs.push(p);
+            }
+        }
+        Ok(Self {
+            manifest,
+            inf,
+            infs,
+        })
     }
 }
 
@@ -276,11 +304,16 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn manifest_json(offer: &str, inf: &str) -> Vec<u8> {
+        manifest_json_infs(offer, inf, &[])
+    }
+
+    /// A manifest naming `inf` and, as its `infs` list, `infs`.
+    pub(crate) fn manifest_json_infs(offer: &str, inf: &str, infs: &[&str]) -> Vec<u8> {
         serde_json::to_vec(&BundleManifest {
             offer_id: offer.into(),
             upstream: UpstreamKind::Sdio,
             inf: inf.into(),
-            infs: Vec::new(),
+            infs: infs.iter().map(|&i| i.to_owned()).collect(),
             provenance: Provenance {
                 source: "test".into(),
                 upstream_sha256: None,
@@ -425,6 +458,30 @@ pub(crate) mod tests {
         let empty = d.join("none");
         fs::create_dir_all(&empty).unwrap();
         assert!(Manifest::read(&empty).is_err());
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn every_listed_inf_is_checked_and_listed_once() {
+        let d = scratch("infs");
+        fs::create_dir_all(&d).unwrap();
+        let read = |inf: &str, infs: &[&str]| {
+            fs::write(d.join(BUNDLE_MANIFEST), manifest_json_infs("x", inf, infs)).unwrap();
+            Manifest::read(&d)
+        };
+        assert_eq!(read("a/b.inf", &[]).unwrap().infs, [r"a\b.inf"]);
+        assert_eq!(
+            read("a/b.inf", &["a/b.inf", "c/d.inf", "A/B.INF", "c/e.inf"])
+                .unwrap()
+                .infs,
+            [r"a\b.inf", r"c\d.inf", r"c\e.inf"]
+        );
+        // One bad entry spoils the manifest.
+        assert!(read("a/b.inf", &["a/b.inf", "../d.inf"]).is_err());
+        assert!(read("a/b.inf", &["c/d.sys"]).is_err());
+        let many: Vec<String> = (0..=MAX_INFS).map(|i| format!("i{i}.inf")).collect();
+        let many: Vec<&str> = many.iter().map(String::as_str).collect();
+        assert!(read("a/b.inf", &many).is_err());
         fs::remove_dir_all(&d).unwrap();
     }
 }

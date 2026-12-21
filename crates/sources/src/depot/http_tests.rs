@@ -22,7 +22,7 @@ use sha2::{Digest, Sha256};
 
 use super::{
     DepotError, Endpoint, PairLink,
-    bundle::tests::{manifest_json, zip_of},
+    bundle::tests::{manifest_json, manifest_json_infs, zip_of},
     client::{Client, hex},
     mock::{MockDepot, MockState},
     notify,
@@ -252,6 +252,52 @@ fn a_ready_bundle_downloads_unpacks_and_verifies() {
     other.token = "depot-0000000000000000".into();
     assert!(src.verify_package(&c, &other).is_err());
     std::fs::remove_dir_all(&staging).unwrap();
+}
+
+#[test]
+fn a_bundle_with_several_infs_installs_the_one_for_the_device() {
+    let d = device();
+    // `inf` (another device family) comes first; this device's INF second.
+    let other = INF.replace(r"PCI\VEN_1&DEV_2", r"PCI\VEN_9&DEV_9");
+    let several = |infs: &[&str]| {
+        zip_of(&[
+            (
+                "detent-bundle.json",
+                &manifest_json_infs("sdio:a/x.inf", "acme/other/o.inf", infs),
+            ),
+            ("acme/other/o.inf", other.as_bytes()),
+            ("acme/other/x.cat", &cat("2:10.0")),
+            ("acme/x64/net.inf", INF.as_bytes()),
+            ("acme/x64/x.cat", &cat("2:10.0")),
+        ])
+    };
+    let good = several(&["acme/other/o.inf", "acme/x64/net.inf"]);
+    let none = several(&["acme/other/o.inf", "acme/other/o.inf"]);
+    for (bytes, picks) in [(good, true), (none, false)] {
+        let m = depot_with(vec![offer(&d, "sdio:a/x.inf", ready(&bytes))], vec![bytes]);
+        let staging = scratch(if picks { "infs-good" } else { "infs-none" });
+        let src = source(&m, staging.clone());
+        let c = candidate_for(&m.state().offers[0], std::slice::from_ref(&d)).unwrap();
+        let staged = src
+            .download_blocking(&c, &|_, _| {}, &AtomicBool::new(false))
+            .unwrap();
+        let got = src.verify_package(&c, &staged);
+        if picks {
+            assert!(got.unwrap().inf.ends_with("acme/x64/net.inf"));
+            let mut wrong = c.clone();
+            wrong.version = "9.9.9.9".parse().ok();
+            let e = src.verify_package(&wrong, &staged).unwrap_err();
+            assert!(
+                e.message
+                    .starts_with("None of the driver bundle's 2 INF files")
+            );
+        } else {
+            let e = got.unwrap_err();
+            assert_eq!(e.kind, FailureKind::Verification);
+            assert!(e.message.contains("not on a model line"), "{}", e.message);
+        }
+        std::fs::remove_dir_all(&staging).unwrap();
+    }
 }
 
 #[test]
