@@ -22,6 +22,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
 
 use crate::{
+    bundle::InfFacts,
     config::{parse_upstream, upstream_name},
     source::IndexedOffer,
 };
@@ -95,6 +96,10 @@ CREATE TABLE IF NOT EXISTS offer_bundles (
     offer_id TEXT PRIMARY KEY,
     offer_hash TEXT NOT NULL,
     sha256 TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS bundle_facts (
+    sha256 TEXT PRIMARY KEY,
+    json TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS fetch_failures (
     offer_id TEXT PRIMARY KEY,
@@ -606,6 +611,33 @@ impl Store {
         })
     }
 
+    /// Records what a bundle's INF says.
+    pub fn set_bundle_facts(&self, sha256: &str, facts: &InfFacts) -> DbResult<()> {
+        let json = serde_json::to_string(facts).map_err(|e| DbError::Corrupt(e.to_string()))?;
+        self.conn.execute(
+            "INSERT OR REPLACE INTO bundle_facts (sha256, json) VALUES (?1, ?2)",
+            params![sha256, json],
+        )?;
+        Ok(())
+    }
+
+    /// What the INF of the bundle serving `offer_id` (as it is now,
+    /// `offer_hash`) says, if the depot has that bundle.
+    pub fn facts_for_offer(&self, offer_id: &str, offer_hash: &str) -> DbResult<Option<InfFacts>> {
+        let json: Option<String> = self
+            .conn
+            .prepare_cached(
+                "SELECT f.json FROM offer_bundles ob JOIN bundle_facts f ON f.sha256 = ob.sha256
+                 WHERE ob.offer_id = ?1 AND ob.offer_hash = ?2",
+            )?
+            .query_row(params![offer_id, offer_hash], |r| r.get(0))
+            .optional()?;
+        json.map(|j| {
+            serde_json::from_str(&j).map_err(|e| DbError::Corrupt(format!("bundle facts: {e}")))
+        })
+        .transpose()
+    }
+
     /// One bundle.
     pub fn bundle(&self, sha256: &str) -> DbResult<Option<BundleRow>> {
         Ok(self
@@ -647,6 +679,7 @@ impl Store {
     pub fn remove_bundle(&mut self, sha256: &str) -> DbResult<()> {
         let tx = self.conn.transaction()?;
         tx.execute("DELETE FROM offer_bundles WHERE sha256 = ?1", [sha256])?;
+        tx.execute("DELETE FROM bundle_facts WHERE sha256 = ?1", [sha256])?;
         tx.execute("DELETE FROM bundles WHERE sha256 = ?1", [sha256])?;
         tx.commit()?;
         Ok(())
@@ -919,8 +952,16 @@ pub(crate) mod tests {
         assert_eq!(s.fetch_failure("p").unwrap().unwrap().attempts, 2);
         s.add_fetch_failure("p", "h3", "z", 3).unwrap();
         assert_eq!(s.fetch_failure("p").unwrap().unwrap().attempts, 1);
+        let facts = InfFacts {
+            version: Some("1.2.3.4".parse().unwrap()),
+            ..InfFacts::default()
+        };
+        s.set_bundle_facts("aa", &facts).unwrap();
+        assert_eq!(s.facts_for_offer("o", "h1").unwrap(), Some(facts));
+        assert_eq!(s.facts_for_offer("o", "h2").unwrap(), None);
         s.remove_bundle("aa").unwrap();
         assert!(s.bundle("aa").unwrap().is_none());
+        assert_eq!(s.facts_for_offer("o", "h1").unwrap(), None);
         assert!(s.bundle_for_offer("o", "h1").unwrap().is_none());
     }
 

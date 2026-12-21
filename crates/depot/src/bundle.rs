@@ -443,6 +443,45 @@ fn write_zip(
     Ok(())
 }
 
+/// What a bundle's INF says in `[Version]`: the values Windows ranks by,
+/// and that the PC checks. Some upstreams do not list them (AMD's feed has
+/// a release date but no driver version), so the depot reads them from the
+/// bundle once it has one.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct InfFacts {
+    /// `DriverVer` version.
+    pub version: Option<detent_core::version::DriverVersion>,
+    /// `DriverVer` date.
+    pub date: Option<detent_core::version::DriverDate>,
+    /// `Provider`.
+    pub provider: Option<String>,
+}
+
+/// Reads [`InfFacts`] from a bundle zip (its manifest names the INF).
+pub fn inf_facts(zip_path: &Path) -> Result<InfFacts, SourceError> {
+    let zerr = |e: zip::result::ZipError| bad(format!("bundle: {e}"));
+    let mut z = zip::ZipArchive::new(File::open(zip_path)?).map_err(zerr)?;
+    let manifest: BundleManifest = {
+        let mut buf = Vec::new();
+        z.by_name(BUNDLE_MANIFEST)
+            .map_err(zerr)?
+            .take(64 * 1024)
+            .read_to_end(&mut buf)?;
+        serde_json::from_slice(&buf).map_err(|e| bad(format!("bundle manifest: {e}")))?
+    };
+    let mut raw = Vec::new();
+    z.by_name(&manifest.inf)
+        .map_err(zerr)?
+        .take(MAX_INF_BYTES)
+        .read_to_end(&mut raw)?;
+    let v = detent_wu::inf::version_info(&Inf::parse(&decode(&raw)));
+    Ok(InfFacts {
+        version: v.version,
+        date: v.date,
+        provider: v.provider,
+    })
+}
+
 /// Lowercase hex SHA-256 and size of a file.
 pub fn hash_file(path: &Path) -> io::Result<(String, u64)> {
     let mut f = File::open(path)?;
@@ -594,6 +633,19 @@ Disk=\"Disk\"\r
             write(b.path(), &b.path().join("shelf")).unwrap().sha256,
             ba.sha256
         );
+    }
+
+    #[test]
+    fn facts_come_from_the_bundled_inf() {
+        let d = package(INF);
+        let b = write(d.path(), &d.path().join("shelf")).unwrap();
+        let f = inf_facts(&b.path).unwrap();
+        assert_eq!(f.version, Some("1.2.3.4".parse().unwrap()));
+        assert_eq!(
+            f.date,
+            Some(detent_core::version::DriverDate::new(2024, 1, 2).unwrap())
+        );
+        assert_eq!(f.provider.as_deref(), Some("Acme"));
     }
 
     #[test]

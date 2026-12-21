@@ -160,7 +160,9 @@ impl Fetcher for FakeUpstream {
                     format!(
                         "[Version]\r\nCatalogFile=wifi.cat\r\nDriverVer=01/01/2026,{}\r\n\
                          [SourceDisksFiles]\r\nwifi.sys=1\r\n",
-                        offer.version.unwrap()
+                        offer
+                            .version
+                            .map_or_else(|| "7.7.7.7".to_owned(), |v| v.to_string())
                     ),
                 )?;
                 std::fs::write(dir.join("wifi.cat"), b"cat")?;

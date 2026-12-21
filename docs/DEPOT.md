@@ -303,7 +303,12 @@ store = false                # Intel's default: PCs see its drivers but fetch th
 - **What it can deliver comes first.** The best offer is chosen among
   those the depot may store. A source whose payloads it does not store
   (Intel by default) is shown, as unavailable, only for devices nothing
-  else covers.
+  else covers. A source can say why it cannot slice a package (an
+  `unsliceable` reason in its payload locator); the PC sees that reason.
+- **The bundle's INF has the last word.** Once a bundle is on the shelf,
+  its INF's `DriverVer` replaces the version and date the source listed
+  (some sources, such as AMD, list no version), and its provider fills a
+  missing one. Until then an offer without a version is ranked by date.
 - **The feed.** A PC's generation goes up whenever its set of ready
   drivers changes; `new_since` lists the drivers that became ready after
   the generation the PC last saw.

@@ -523,7 +523,17 @@ impl Depot {
     /// The plan for `inv` against the current index.
     pub async fn compute_plan(&self, inv: Arc<Inventory>) -> DepotResult<Vec<Planned>> {
         let ids = plan::inventory_ids(&inv);
-        let offers = self.0.db.call(move |s| s.offers_for_hwids(&ids)).await?;
+        let offers = self
+            .0
+            .db
+            .call(move |s| {
+                let mut offers = s.offers_for_hwids(&ids)?;
+                for o in &mut offers {
+                    Self::apply_facts(s, o)?;
+                }
+                Ok(offers)
+            })
+            .await?;
         Ok(plan::plan(
             &inv,
             &offers,
@@ -594,11 +604,47 @@ impl Depot {
         Ok(pinned)
     }
 
+    /// Once the depot has an offer's bundle, the bundle's INF is the
+    /// authority on its `DriverVer` (what Windows ranks and the PC checks)
+    /// and fills in a missing provider. Upstreams that list no version (AMD)
+    /// are ranked by date until then.
+    fn apply_facts(s: &crate::store::Store, o: &mut IndexedOffer) -> Result<(), DbError> {
+        let Some(hash) = s.offer_hash(&o.offer_id)? else {
+            return Ok(());
+        };
+        if let Some(f) = s.facts_for_offer(&o.offer_id, &hash)? {
+            if f.version.is_some() {
+                o.version = f.version;
+            }
+            if f.date.is_some() {
+                o.date = f.date;
+            }
+            if o.provider.is_none() {
+                o.provider = f
+                    .provider
+                    .map(|p| UntrustedText::new(p).as_str().to_owned());
+            }
+        }
+        Ok(())
+    }
+
     /// An offer's payload state for a PC.
     fn payload(s: &crate::store::Store, p: &Planned) -> Result<Payload, DbError> {
         if !p.fetchable {
+            // An upstream may say why it cannot slice a package
+            // (`"unsliceable"` in its locator).
+            let why = p
+                .offer
+                .payload
+                .locator
+                .get("unsliceable")
+                .and_then(serde_json::Value::as_str)
+                .map(|r| UntrustedText::new(r).as_str().to_owned())
+                .filter(|r| !r.is_empty());
             return Ok(Payload::Unavailable {
-                reason: "This depot does not store this package; get it from its vendor.".into(),
+                reason: why.unwrap_or_else(|| {
+                    "This depot does not store this package; get it from its vendor.".into()
+                }),
             });
         }
         let Some(hash) = s.offer_hash(&p.offer.offer_id)? else {
@@ -677,7 +723,9 @@ impl Depot {
         if changed {
             tracing::info!("{id}: new inventory, {} devices", inv.devices.len());
             self.lookup_for(&inv);
-            self.0.gc.notify_one();
+            // Recomputes the pin set (other PCs' plans are unchanged, but
+            // this one's pins count from now), then collects the shelf.
+            self.0.replan.notify_one();
         }
         let offers = self.wire_offers(p).await?;
         let sid = id.to_owned();
@@ -762,7 +810,13 @@ impl Depot {
             let sid = id.to_owned();
             self.0
                 .db
-                .call(move |s| Ok((s.offer(&oid)?, s.subscriber(&sid)?)))
+                .call(move |s| {
+                    let mut current = s.offer(&oid)?;
+                    if let Some(o) = &mut current {
+                        Self::apply_facts(s, o)?;
+                    }
+                    Ok((current, s.subscriber(&sid)?))
+                })
                 .await?
         };
         let current = current.ok_or_else(not_found)?;
@@ -897,18 +951,29 @@ impl Depot {
             ));
         }
         let path = bundle.path.clone();
-        let (sha, size) = tokio::task::spawn_blocking(move || crate::bundle::hash_file(&path))
-            .await
-            .map_err(|e| e.to_string())?
-            .map_err(|e| format!("reading the bundle: {e}"))?;
+        let ((sha, size), facts) = tokio::task::spawn_blocking(move || {
+            let h = crate::bundle::hash_file(&path)?;
+            let facts = crate::bundle::inf_facts(&path);
+            Ok::<_, std::io::Error>((h, facts))
+        })
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| format!("reading the bundle: {e}"))?;
         if sha != bundle.sha256 || size != bundle.size_bytes {
             let _ = std::fs::remove_file(&bundle.path);
             return Err("the bundle's hash does not match its name".into());
         }
+        let facts = facts.unwrap_or_else(|e| {
+            tracing::warn!("{}: could not read the bundle's INF: {e}", offer.offer_id);
+            crate::bundle::InfFacts::default()
+        });
         let (oid, h) = (offer.offer_id.clone(), hash.to_owned());
         self.0
             .db
-            .call(move |s| s.add_bundle(&sha, size, &oid, &h, now()))
+            .call(move |s| {
+                s.set_bundle_facts(&sha, &facts)?;
+                s.add_bundle(&sha, size, &oid, &h, now())
+            })
             .await
             .map_err(|e| e.to_string())?;
         tracing::info!("{}: bundle ready ({size} bytes)", offer.offer_id);
@@ -1306,6 +1371,18 @@ mod tests {
         assert_eq!((ack.generation, ack.pending), (1, 0));
     }
 
+    /// Waits for `n` fetches and for their bundles to be recorded.
+    async fn wait_bundles(depot: &Depot, fake: &FakeUpstream, n: usize) {
+        fake.wait_fetches(n).await;
+        for _ in 0..500 {
+            if depot.db().call(|s| s.bundles()).await.unwrap().len() >= n {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("bundles were not recorded");
+    }
+
     async fn pair_req(depot: &Depot) -> PairRequest {
         PairRequest {
             code: depot.create_pair_code().await.unwrap().code,
@@ -1321,7 +1398,7 @@ mod tests {
         depot.refresh_upstream(UpstreamKind::Sdio).await.unwrap();
         let id = depot.pair(pair_req(&depot).await).await.unwrap().device_id;
         depot.post_inventory(&id, inventory()).await.unwrap();
-        fake.wait_fetches(1).await;
+        wait_bundles(&depot, &fake, 1).await;
         depot.replan_all().await.unwrap();
         let state = depot.collect_shelf().await.unwrap();
         assert!(state.pinned_bytes > 0);
@@ -1384,6 +1461,46 @@ mod tests {
         assert!(
             matches!(&m.offers[0].payload, Payload::Unavailable { reason } if reason.contains("boom"))
         );
+    }
+
+    #[tokio::test]
+    async fn a_versionless_offer_takes_its_bundles_driver_ver() {
+        let fake = FakeUpstream::new();
+        let mut o = crate::testing::fixture_offer(2, "2026-01-01");
+        o.version = None;
+        o.provider = None;
+        fake.set_offers(vec![o]);
+        let (depot, _dir) = test_depot(fake.clone()).await;
+        depot.refresh_upstream(UpstreamKind::Sdio).await.unwrap();
+        let id = depot.pair(pair_req(&depot).await).await.unwrap().device_id;
+        let ack = depot.post_inventory(&id, inventory()).await.unwrap();
+        assert_eq!(ack.pending, 1);
+        wait_bundles(&depot, &fake, 1).await;
+        depot.replan_all().await.unwrap();
+        let u = depot.updates(&id, 0, 0).await.unwrap();
+        assert_eq!(u.ready.len(), 1);
+        let ready = &u.ready[0];
+        assert_eq!(ready.version.unwrap().to_string(), "7.7.7.7");
+        assert_eq!(ready.date.unwrap().to_string(), "2026-01-01");
+        let o = depot.offer(&id, "sdio:wifi-2").await.unwrap();
+        assert_eq!(o.version.unwrap().to_string(), "7.7.7.7");
+    }
+
+    #[tokio::test]
+    async fn unsliceable_offers_say_why() {
+        let fake = FakeUpstream::new();
+        let mut o = crate::testing::fixture_offer(2, "2026-01-01");
+        o.payload.storable = false;
+        o.payload.locator =
+            serde_json::json!({ "unsliceable": "An installer, not a driver package" });
+        fake.set_offers(vec![o]);
+        let (depot, _dir) = test_depot(fake.clone()).await;
+        depot.refresh_upstream(UpstreamKind::Sdio).await.unwrap();
+        let m = depot.match_inventory(inventory()).await.unwrap();
+        assert!(matches!(
+            &m.offers[0].payload,
+            Payload::Unavailable { reason } if reason == "An installer, not a driver package"
+        ));
     }
 
     #[tokio::test]
