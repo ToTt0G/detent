@@ -194,26 +194,39 @@ window); on Windows by `scripts/win-tests/helper.ps1` (no admin, `--fake
   helper's own directory) when Windows reveals it; when it can't (protected
   processes), the ACL and the session check still apply. Clients that fail
   are disconnected and logged.
-- **Accepted risk:** a same-user process could create the pipe name before
-  the helper starts. The helper then refuses to start, and the client
-  reports that the helper could not start. A squatting server gains nothing
-  privileged: the client never sends secrets, and its identification-only
-  QoS rules out impersonation. The client does not yet check that the server
-  process is elevated (`GetNamedPipeServerProcessId` + token): follow-up.
+- **Squatting:** a same-user process could create the pipe name before
+  the helper starts. The helper then refuses to start (code 5). The client
+  checks **who serves the pipe before sending anything**
+  (`detent_ipc::pipe::server_identity`): the pipe must be owned by
+  Administrators or SYSTEM (what an elevated administrator's or SYSTEM's
+  objects get by default; an unelevated process cannot make either the
+  owner), or the server process must run at High or System integrity
+  (its token, read with `PROCESS_QUERY_LIMITED_INFORMATION`). Otherwise the
+  connection is dropped and the client reports that the program on the
+  pipe is not Detent's helper. The client opens the pipe with exactly the
+  mask the helper's DACL grants users (`0x120183`, which includes
+  `READ_CONTROL` for this check). Even without the check a squatter gained
+  nothing privileged (no secrets are sent; identification-only QoS), but it
+  could have shown a fake window or lied about results. The test pipe of
+  `--test-unelevated` is not checked (that helper is unelevated by
+  design).
 
 ### Requests (`server.rs`, `resolve.rs`, `checked.rs`) (T1, T3, T8)
 
 - The first frame must be `Hello` with the same protocol version. Malformed,
   oversized (checked from the header) or out-of-order frames get an `Error`
   frame and close **that connection only**.
-- `Install`: the helper reads the device list itself and **re-runs the
-  sources' scan** (for Windows Update, a fresh WUA search). It keeps only
-  candidates whose ids were requested and runs `policy::evaluate_all` with
-  its **own** options and blocklist. Every item must resolve, or nothing is
-  shown or installed.
+- `Install`: the helper reads the device list itself and **asks the
+  sources again**: a fresh WUA search for Windows Update, the update's
+  details page for the Microsoft Update Catalog (by id, not a full search),
+  NVIDIA's lookup on the requested channel, a scan of the pack folders. It
+  keeps only candidates whose ids were requested and runs
+  `policy::evaluate_all` with its **own** options and blocklist. Every item
+  must resolve, or nothing is shown or installed.
 - Preflight runs next (pending reboot, power, BitLocker, free space,
-  metered, Remote Desktop, Windows Update service). Blockers refuse with a
-  message; warnings appear in the confirmation window.
+  metered, Remote Desktop, Windows Update service). Blockers refuse with
+  the `Preflight` error code and a message; warnings appear in the
+  confirmation window.
 - `CheckedInstaller` reads the device again and **re-runs
   `policy::evaluate` right before every install**. A refusal fails that item
   with `Policy`, and nothing is installed for it.
@@ -222,7 +235,16 @@ window); on Windows by `scripts/win-tests/helper.ps1` (no admin, `--fake
   added. A second driver for a device already in the batch is refused.
 - `Rollback` is only allowed for a device the **journal** shows Detent
   changed (an undo target), and it is confirmed in the window. Other devices
-  get `NotFound`.
+  get `NotFound`. `RollbackEntry` undoes every device still undoable from
+  one journal entry after **one** window listing them all; each device is
+  undone and journaled in turn, and one failure does not stop the rest.
+- **Extension drivers** (INF class `Extension`) add to a device's driver
+  instead of replacing it. The journal records the device's extension from
+  the same provider before and after (not its function driver), and undo
+  removes the package Detent added (`DiUninstallDriverW` on its
+  `oemNN.inf`) instead of `DiRollbackDriver`, which would roll back the
+  *function* driver. A removal cannot itself be undone by Detent (it would
+  have to reinstall the package); that is refused with a reason.
 - `CreateRestorePoint` needs no confirmation (harmless; Windows limits it to
   one every 24 hours) and gets `Busy` while anything else runs.
 - One batch or rollback at a time on the whole PC: a `Global\` named
@@ -230,11 +252,52 @@ window); on Windows by `scripts/win-tests/helper.ps1` (no admin, `--fake
 - Each event subscriber gets its own writer thread and a bounded queue (4096
   events). A client that stops reading is dropped; the batch is never held up.
 
+### Driver packages (`packages.rs`, `sources.rs`) (T2, T3)
+
+Everything that is not a Windows Update install: driver packs, the
+Microsoft Update Catalog, NVIDIA.
+
+- **Downloads and extraction go to the admin-only staging folder**, and
+  the web sources run **without a cache** (a cache in a user-writable
+  folder would let the user's processes feed the helper answers). NVIDIA's
+  installer is never run: only its display driver folder is extracted.
+- **Pack folders** come from the session user's own settings file, found
+  through `HKLM\...\ProfileList\<SID>` (the helper's own `%LOCALAPPDATA%`
+  is not the person's). The file is user-writable and read as untrusted
+  text, at most 256 KiB: only local absolute folder paths are taken (no
+  UNC, device, verbatim or `..` paths), at most 16. It says where to look,
+  never what is safe: the packs are read as untrusted input, the needed
+  driver is extracted into staging, and only that copy is checked and
+  installed.
+- **Right before installing**, on the staged copy: the source re-verifies
+  the folder (the INF listing the claimed hardware id on a model line for
+  this OS and architecture; a catalog in the package whose `OSAttr` covers
+  this build; the INF's real `DriverVer`, `Provider`, `ClassGuid` against
+  the candidate); the device must have one of the ids the INF lists; the
+  INF's class decides function driver vs. extension and must match the
+  offer; **every file of the package that the INF names must hash into the
+  catalog**, and the catalog must pass `WinVerifyTrust` with the driver
+  policy for this Windows build. The **signer class comes from the signing
+  certificate's EKUs**, never from the candidate. Policy runs again with
+  the INF's version and date and that signer. Files an INF names that the
+  package does not ship are logged, not fatal (vendors list files for other
+  variants; Windows fails an install that needs one).
+- **Install**: a function driver with `SetupCopyOEMInfW` +
+  `DiInstallDevice` on exactly the chosen device (not
+  `UpdateDriverForPlugAndPlayDevices`, which would apply to every matching
+  device); an extension with `DiInstallDriverW`. The bound driver is read
+  back; if Windows bound a different version, the item fails and says what
+  Windows kept.
+
 ### The confirmation window (`confirm.rs`, `sys/dialog.rs`) (T1, T6)
 
 - A `TaskDialog` drawn by the elevated helper. It lists every driver
-  (device, old → new version, source, "firmware, cannot be undone"), whether
-  a restore point is made, the preflight warnings, and **who asked**
+  (device, old → new version, source, "firmware, cannot be undone",
+  extension drivers as such), whether a restore point is made, that
+  graphics drivers install last and the screen may go dark while one
+  installs, NVIDIA's licence link for NVIDIA drivers (shown as text; the
+  elevated helper never opens a browser), the preflight warnings, and
+  **who asked**
   ("An AI agent (detent mcp) asked for this" for MCP clients). All text comes
   from what the helper resolved. Device names are `UntrustedText`, with
   control and bidi characters stripped.
@@ -252,6 +315,12 @@ window); on Windows by `scripts/win-tests/helper.ps1` (no admin, `--fake
     very message UIPI blocks for the elevated window. That mode installs
     nothing.
   - The secure desktop remains an open question (§6).
+- **Accessibility:** the buttons are the TaskDialog's own command buttons.
+  UI Automation exposes them as buttons with the Invoke pattern (checked on
+  Windows 11 build 26200 with `uia_dump.exe`, `scripts/win-tests/integ-a.ps1`),
+  so screen readers, which run with `uiAccess`, can read and press them.
+  Ordinary medium-integrity UI Automation clients cannot press them on the
+  elevated window (UIPI), which is the point.
 
 ### Files (`journal_store.rs`, `sys/paths.rs`) (T2, T7)
 
@@ -273,16 +342,20 @@ window); on Windows by `scripts/win-tests/helper.ps1` (no admin, `--fake
 - The journal records items that **reached install** (installed or failed
   at install). Items cancelled, or failed before install (download or
   verify), changed nothing and are not recorded.
-- **Not yet:** nothing is staged in `staging` yet. Windows Update installs
-  from WUA's own protected cache. Pack installs refuse ("not available yet")
-  until `detent-sdio`'s `PackSource` copies into `DataDirs::staging` and
-  verifies there.
+- Driver packages (packs, catalog, NVIDIA) are downloaded or extracted
+  into `staging` and verified there (see *Driver packages*). Windows Update
+  installs from WUA's own protected cache.
 
 ### Re-attaching (T7)
 
 - Installs run in the helper. If the app dies (e.g. while the GPU driver
   is replaced), the batch continues. `HelperClient::attach()` re-subscribes
   and rebuilds the item list from `Status`.
+- A batch session that has already reached the helper keeps trying for
+  5 s when the pipe is momentarily absent or a connection closes during the
+  handshake (the helper re-creates pipe instances and ends subscriptions
+  after a decline), so it neither launches a second helper (another UAC
+  prompt) nor gives up on a running batch.
 - An idle batch that nobody watches is closed after 2 minutes. That leaves
   time to re-attach, and Retry stays possible while someone watches.
 

@@ -3,8 +3,13 @@
 Detent asks several **sources** for drivers and lets one policy (in
 `detent-core`) decide what to offer. Every source implements the same seam,
 `Source::{scan, download, verify}` (`crates/core/src/source.rs`), and every
-driver, whatever its source, is installed by the elevated helper the same
-way: restore point, `pnputil`-style INF install, journal, rollback.
+driver is installed by the elevated helper with the same safeguards:
+restore point, re-check of the request and policy, journal, rollback.
+Windows Update drivers install through WUA; every other driver package is
+staged in the helper's admin-only folder, checked again there (signature
+with `WinVerifyTrust`, signer from the certificate, the INF's real
+version) and installed as an INF on exactly the chosen device (see
+`crates/helper/src/packages.rs` and THREAT_MODEL §5, *Driver packages*).
 
 Detent never hosts or redistributes drivers. Each source points at the
 vendor's or Microsoft's own downloads, and the files come straight from
@@ -13,15 +18,38 @@ there to the user's PC.
 | Source | Crate | Covers | Files come from | Default |
 |---|---|---|---|---|
 | Windows Update | `detent-wu` | Everything Microsoft distributes to this PC | Windows Update (WUA) | on |
-| Microsoft Update Catalog | `detent-catalog` (`mucat`) | Drivers Microsoft publishes but doesn't push to this PC (OEM-specific, optional, older-OS products, ...) | `*.download.windowsupdate.com` | integration pending |
-| NVIDIA | `detent-catalog` (`nvidia`) | GeForce/RTX/Quadro GPUs: NVIDIA's newest Game Ready (or Studio) DCH driver | `us.download.nvidia.com` | integration pending |
-| Driver packs | `detent-sdio` | Snappy Driver Installer Origin packs **the user already has** | the user's disk | off |
+| Microsoft Update Catalog | `detent-catalog` (`mucat`) | Drivers Microsoft publishes but doesn't push to this PC (OEM-specific, optional, older-OS products, ...) | `*.download.windowsupdate.com` | on |
+| NVIDIA | `detent-catalog` (`nvidia`) | GeForce/RTX/Quadro GPUs: NVIDIA's newest Game Ready (or Studio) DCH driver | `us.download.nvidia.com` | on (Game Ready) |
+| Driver packs | `detent-sdio` | Snappy Driver Installer Origin packs **the user already has** | the user's disk | when folders are picked |
+
+The defaults are the person's settings (`detent-sources`,
+`%LOCALAPPDATA%\Detent\settings.json`).
 
 When two sources offer the same driver for a device, Detent keeps the one
-Windows trusts most: **Windows Update, then the catalog, then NVIDIA**
-(`detent_catalog::dedupe::prefer_trusted`, run on the merged scan before
-policy). Policy then picks at most one driver per device and never offers one
+Windows trusts most: **Windows Update, then the catalog, then NVIDIA, then
+driver packs** (`detent_catalog::dedupe::prefer_trusted`, run on the merged
+scan before policy). Policy then picks at most one driver per device and never offers one
 older than what is installed (see `crates/core/src/policy.rs`).
+
+### Extension drivers
+
+Some updates are **extension INFs** (setup class `Extension`): they add
+settings or software components to a device on top of its driver, e.g.
+"SteelSeries ApS Extension Driver Update" for a USB composite device. Detent
+reads each device's installed extensions
+(`DEVPKEY_Device_ExtendedConfigurationIds`), compares an extension offer
+only with the installed extension from the same provider, offers it next to
+(not instead of) a function-driver update for the same device, and undoes
+it by removing the package it added.
+
+### In the elevated helper
+
+The helper never trusts what the app found. For an install request it asks
+the sources again, by id where it can: a fresh WUA search; the catalog
+update's details page (`CatalogSource::resolve_update`, one request); NVIDIA's
+lookup on the requested channel; a scan of the person's pack folders (local
+folders from their settings file only). Its web sources run **without a
+cache** and download into `%ProgramData%\Detent\staging`.
 
 ## Windows Update (`detent-wu`)
 
@@ -152,9 +180,10 @@ For NVIDIA display adapters (`PCI\VEN_10DE`, setup class Display).
 Replacing the display driver blanks the screen for a few seconds, can crash
 programs that use the GPU (games, video players, browsers' GPU process, and
 Detent's own window: PLAN S1, the window re-attaches to the helper), and
-sometimes needs a restart. The helper installs GPU drivers last and one at a
-time; the UI should tell the user to close games first. Rollback uses the
-journal like any other driver.
+sometimes needs a restart. Batches install graphics drivers last (after
+everything but firmware, `detent_core::batch::plan`), one at a time, and
+the helper's confirmation window warns that the screen may go dark while
+one installs. Rollback uses the journal like any other driver.
 
 ## Driver packs (`detent-sdio`)
 
@@ -176,8 +205,8 @@ in, and never for storage controllers.
   that source is turned off; nothing else depends on it.
 - Driver licences are the vendor's and apply as they would to a manual
   download. Skipping NVIDIA's installer skips the screen where it shows its
-  licence, so the UI should link NVIDIA's licence before an NVIDIA install
-  (follow-up for the app/cli).
+  licence, so the helper's confirmation window names NVIDIA's licence and
+  its address before an NVIDIA driver is installed.
 - Hardware ids and the Windows build are the only facts about the PC sent to
   these services, and only as part of the lookup itself.
 
