@@ -11,10 +11,9 @@ use std::{fmt, sync::Arc, time::Duration};
 
 use detent_depot_proto::UpstreamKind;
 
-use crate::{
-    config::{Config, UpstreamSettings},
-    source::{Fetcher, Indexer},
-};
+#[cfg(feature = "server")]
+use crate::config::{Config, UpstreamSettings};
+use crate::source::{Fetcher, Indexer};
 
 // One `mod` line per upstream (cargo fmt keeps them sorted):
 pub mod amd;
@@ -89,6 +88,7 @@ impl fmt::Debug for Upstream {
     }
 }
 
+#[cfg(feature = "server")]
 impl Upstream {
     /// An upstream from one value that is both its indexer and its fetcher,
     /// with `depot.toml`'s switches for it applied (`default_schedule` unless
@@ -137,6 +137,7 @@ impl Upstream {
 
 /// Every upstream this build has, with `cfg`'s switches applied. Disabled
 /// ones are included (the status page lists them) but never run.
+#[cfg(feature = "server")]
 #[must_use]
 pub fn upstreams(cfg: &Config) -> Vec<Upstream> {
     let mut out: Vec<Upstream> = Vec::new();

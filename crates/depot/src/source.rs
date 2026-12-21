@@ -15,6 +15,44 @@ use detent_depot_proto::{Inventory, UpstreamKind};
 use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 
+/// Every upstream, in the order the status page lists them.
+pub const ALL_UPSTREAMS: [UpstreamKind; 9] = [
+    UpstreamKind::Sdio,
+    UpstreamKind::Catalog,
+    UpstreamKind::Nvidia,
+    UpstreamKind::Amd,
+    UpstreamKind::Intel,
+    UpstreamKind::Dell,
+    UpstreamKind::Hp,
+    UpstreamKind::Lenovo,
+    UpstreamKind::Asus,
+];
+
+/// An upstream's `snake_case` name (`sdio`, `catalog`, ...), as in
+/// `depot.toml` and on the wire.
+#[must_use]
+pub fn upstream_name(upstream: UpstreamKind) -> &'static str {
+    match upstream {
+        UpstreamKind::Sdio => "sdio",
+        UpstreamKind::Catalog => "catalog",
+        UpstreamKind::Nvidia => "nvidia",
+        UpstreamKind::Amd => "amd",
+        UpstreamKind::Intel => "intel",
+        UpstreamKind::Dell => "dell",
+        UpstreamKind::Hp => "hp",
+        UpstreamKind::Lenovo => "lenovo",
+        UpstreamKind::Asus => "asus",
+    }
+}
+
+/// The upstream named `name` (see [`upstream_name`]).
+#[must_use]
+pub fn parse_upstream(name: &str) -> Option<UpstreamKind> {
+    ALL_UPSTREAMS
+        .into_iter()
+        .find(|u| upstream_name(*u).eq_ignore_ascii_case(name.trim()))
+}
+
 /// An upstream failure.
 #[derive(Debug, thiserror::Error)]
 pub enum SourceError {

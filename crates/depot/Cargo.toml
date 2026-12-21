@@ -8,6 +8,39 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+# Two halves (docs/DEPOT.md, "Code"):
+# - `upstreams`: the upstream seam (`source`), bundles, every upstream's
+#   indexer and fetcher (`sources/*`) and the matching (`plan`), with their
+#   HTTP, archive and torrent dependencies. Detent itself uses this half to
+#   search every upstream without a depot (`detent-sources`).
+# - `server` (default): the `detent-depot` program: store, API, status page,
+#   shelf, feed, settings.
+[features]
+default = ["server"]
+upstreams = []
+server = [
+    "upstreams",
+    "dep:clap",
+    "dep:axum",
+    "dep:rusqlite",
+    "dep:tracing-subscriber",
+    "dep:toml",
+    "dep:tokio-util",
+    "dep:qrcode",
+    "dep:tower",
+    "dep:tower-http",
+    "dep:if-addrs",
+]
+
+[[bin]]
+name = "detent-depot"
+path = "src/main.rs"
+required-features = ["server"]
+
+[[example]]
+name = "sdio_live"
+required-features = ["server"]
+
 [dependencies]
 detent-core.workspace = true
 detent-depot-proto.workspace = true
@@ -17,15 +50,15 @@ serde_json.workspace = true
 thiserror.workspace = true
 # INF reader (sections, `[Strings]` substitution) for slicing bundles.
 detent-wu.workspace = true
-clap = { workspace = true, features = ["env"] }
+clap = { workspace = true, features = ["env"], optional = true }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "fs", "io-util", "sync", "time", "signal"] }
-tokio-util = { version = "0.7", features = ["io"] }
-axum = { version = "0.8", default-features = false, features = ["form", "http1", "json", "query", "tokio", "tracing"] }
+tokio-util = { version = "0.7", features = ["io"], optional = true }
+axum = { version = "0.8", default-features = false, features = ["form", "http1", "json", "query", "tokio", "tracing"], optional = true }
 # 0.41+ bundles SQLite 3.54+ (RUSTSEC-2026-0459).
-rusqlite = { version = "0.44", features = ["bundled"] }
+rusqlite = { version = "0.44", features = ["bundled"], optional = true }
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "ansi", "env-filter", "std"] }
-toml = { version = "0.8", default-features = false, features = ["parse", "display"] }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "ansi", "env-filter", "std"], optional = true }
+toml = { version = "0.8", default-features = false, features = ["parse", "display"], optional = true }
 # Bundles: deterministic zips named by SHA-256.
 zip = { version = "9.10", default-features = false, features = ["deflate"] }
 sha2 = "0.11"
@@ -34,12 +67,12 @@ tempfile = "3"
 rand = "0.9"
 time = { version = "0.3", features = ["formatting", "parsing"] }
 # The status page's pairing QR code, as SVG.
-qrcode = { version = "0.14", default-features = false, features = ["svg"] }
+qrcode = { version = "0.14", default-features = false, features = ["svg"], optional = true }
 # Bundle downloads with Range support (ServeFile).
-tower = { version = "0.5", default-features = false, features = ["util"] }
-tower-http = { version = "0.6", default-features = false, features = ["fs"] }
+tower = { version = "0.5", default-features = false, features = ["util"], optional = true }
+tower-http = { version = "0.6", default-features = false, features = ["fs"], optional = true }
 # Finding this machine's Tailscale address (100.64.0.0/10) to bind to.
-if-addrs = "0.13"
+if-addrs = { version = "0.13", optional = true }
 
 # SDIO upstream (sources/sdio): the SDIO_Update torrent through librqbit
 # (Apache-2.0), embedded. No TLS in librqbit's own HTTP (SDIO's trackers are

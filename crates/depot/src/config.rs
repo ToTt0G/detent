@@ -54,18 +54,7 @@ pub const TEMPLATE: &str = r#"# Detent depot settings. Every key is optional; th
 # refresh_hours = 24
 "#;
 
-/// Every upstream, in the order the status page lists them.
-pub const ALL_UPSTREAMS: [UpstreamKind; 9] = [
-    UpstreamKind::Sdio,
-    UpstreamKind::Catalog,
-    UpstreamKind::Nvidia,
-    UpstreamKind::Amd,
-    UpstreamKind::Intel,
-    UpstreamKind::Dell,
-    UpstreamKind::Hp,
-    UpstreamKind::Lenovo,
-    UpstreamKind::Asus,
-];
+pub use crate::source::{ALL_UPSTREAMS, parse_upstream, upstream_name};
 
 /// The depot's settings.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -349,31 +338,6 @@ impl Config {
     pub fn db_path(&self) -> PathBuf {
         self.data_dir.join("depot.sqlite")
     }
-}
-
-/// An upstream's `snake_case` name (`sdio`, `catalog`, ...), as in
-/// `depot.toml` and on the wire.
-#[must_use]
-pub fn upstream_name(upstream: UpstreamKind) -> &'static str {
-    match upstream {
-        UpstreamKind::Sdio => "sdio",
-        UpstreamKind::Catalog => "catalog",
-        UpstreamKind::Nvidia => "nvidia",
-        UpstreamKind::Amd => "amd",
-        UpstreamKind::Intel => "intel",
-        UpstreamKind::Dell => "dell",
-        UpstreamKind::Hp => "hp",
-        UpstreamKind::Lenovo => "lenovo",
-        UpstreamKind::Asus => "asus",
-    }
-}
-
-/// The upstream named `name` (see [`upstream_name`]).
-#[must_use]
-pub fn parse_upstream(name: &str) -> Option<UpstreamKind> {
-    ALL_UPSTREAMS
-        .into_iter()
-        .find(|u| upstream_name(*u).eq_ignore_ascii_case(name.trim()))
 }
 
 #[cfg(test)]

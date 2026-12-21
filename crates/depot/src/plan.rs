@@ -45,7 +45,7 @@ use detent_core::{
 };
 use detent_depot_proto::{Inventory, MatchTarget, UpstreamKind};
 
-use crate::{config::upstream_name, source::IndexedOffer};
+use crate::source::{IndexedOffer, upstream_name};
 
 /// Most devices in one inventory.
 pub const MAX_DEVICES: usize = 2_000;
@@ -346,7 +346,8 @@ fn candidate(device: &Device, offer: &IndexedOffer, hwid: &HardwareId) -> Option
     })
 }
 
-#[cfg(test)]
+// The tests build offers with the store's helpers (the `server` half).
+#[cfg(all(test, feature = "server"))]
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;

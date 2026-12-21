@@ -61,15 +61,15 @@ use swarm::{Swarm, SwarmConfig};
 use tokio::sync::{Mutex as AsyncMutex, OnceCell};
 
 use super::{TorrentStats, TorrentStatsSource};
-use crate::{
-    config::TorrentConfig,
-    source::{Bundle, Ctx, Fetcher, IndexBatch, IndexedOffer, Indexer, SourceError},
-};
+#[cfg(feature = "server")]
+use crate::config::TorrentConfig;
+use crate::source::{Bundle, Ctx, Fetcher, IndexBatch, IndexedOffer, Indexer, SourceError};
 
 /// How often SDIO's server is asked for a new torrent, at most.
 const CHECK_INTERVAL: Duration = Duration::from_secs(20 * 60 * 60);
 
 /// The swarm settings for `depot.toml`'s `[torrent]` section.
+#[cfg(feature = "server")]
 #[must_use]
 pub fn swarm_config(t: &TorrentConfig) -> SwarmConfig {
     SwarmConfig {
@@ -155,10 +155,17 @@ fn json<T: Serialize>(v: &T) -> Result<Vec<u8>, SourceError> {
 
 impl SdioUpstream {
     /// The upstream with `depot.toml`'s `[torrent]` settings.
+    #[cfg(feature = "server")]
     #[must_use]
     pub fn new(torrent: &TorrentConfig) -> Self {
+        Self::with_swarm(swarm_config(torrent))
+    }
+
+    /// The upstream with these torrent settings.
+    #[must_use]
+    pub fn with_swarm(config: SwarmConfig) -> Self {
         Self {
-            config: swarm_config(torrent),
+            config,
             prefer_web_seed: true,
             http: std::sync::OnceLock::new(),
             web_seed_bytes: Arc::new(AtomicU64::new(0)),
