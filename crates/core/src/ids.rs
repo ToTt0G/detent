@@ -97,7 +97,14 @@ fn printable_ascii(s: &str, max: usize) -> Result<(), &'static str> {
 
 fn validate_instance_id(s: &str) -> Result<String, &'static str> {
     printable_ascii(s, MAX_DEVICE_ID_LEN)?;
-    if s.contains("..") || s.contains('/') || s.contains(':') {
+    // Real instance ids contain ':' and '_' (e.g. `SWD\DAFUPNPPROVIDER\UUID:RINCON_…`),
+    // so only '..', '/', drive prefixes and ':\\' are refused. Instance ids are keys, never file paths:
+    // code that derives a path from one must sanitise it separately.
+    if s.contains("..")
+        || s.contains('/')
+        || s.contains(":\\")
+        || s.as_bytes().get(1) == Some(&b':')
+    {
         return Err("contains a path-like sequence");
     }
     Ok(s.to_ascii_uppercase())
@@ -262,5 +269,13 @@ mod tests {
     fn class_guids_are_braced_lowercase() {
         let g = ClassGuid::new("4D36E968-E325-11CE-BFC1-08002BE10318").unwrap();
         assert_eq!(g.as_str(), "{4d36e968-e325-11ce-bfc1-08002be10318}");
+    }
+
+    #[test]
+    fn instance_ids_with_colons_are_real() {
+        let id = "SWD\\DAFUPNPPROVIDER\\UUID:RINCON_B8E9375724CC01400_MR";
+        assert!(validate_instance_id(id).is_ok());
+        assert!(validate_instance_id("A\\..\\B").is_err());
+        assert!(validate_instance_id("A/B").is_err());
     }
 }

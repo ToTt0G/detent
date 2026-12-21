@@ -196,14 +196,26 @@ pub fn date_from_filetime(ft: u64) -> Option<DriverDate> {
 
 /// Parses the driver version from a Windows Update driver title.
 ///
-/// Microsoft's driver titles are `"<Provider> - <Class> - <version>"`, e.g.
+/// Microsoft's driver titles are `"<Provider> - <Class> - <version>"` (or end in
+/// `"(<version>)"` for extension drivers), e.g.
 /// `"NVIDIA - Display - 32.0.15.6094"`; printer titles add a date segment
 /// before the version. We take the **last** `" - "` segment and accept it only
 /// if it is a plain 2- to 4-part numeric version. Anything else is `None`, so
 /// policy never treats the candidate as newer on version (PLAN R:C4).
 #[must_use]
 pub fn version_from_title(title: &str) -> Option<DriverVersion> {
-    let (_, last) = title.trim().rsplit_once(" - ")?;
+    let title = title.trim();
+    // Extension/software-component titles end in "(<version>)", e.g.
+    // "SteelSeries ApS Extension Driver Update (1.0.19.0)".
+    let last = if let Some(inner) = title
+        .strip_suffix(')')
+        .and_then(|t| t.rsplit_once('('))
+        .map(|(_, v)| v)
+    {
+        inner
+    } else {
+        title.rsplit_once(" - ")?.1
+    };
     let last = last.trim();
     let parts: Vec<&str> = last.split('.').collect();
     if !(2..=4).contains(&parts.len())
@@ -711,6 +723,12 @@ mod tests {
         assert_eq!(v("Vendor - Firmware - 1.70000"), None);
         assert_eq!(v("Vendor - Firmware - v1.2"), None);
         assert_eq!(v("Vendor - Firmware - 1.2 (beta)"), None);
+        assert_eq!(
+            v("SteelSeries ApS Extension Driver Update (1.0.19.0)").as_deref(),
+            Some("1.0.19.0"),
+            "extension driver titles put the version in parentheses"
+        );
+        assert_eq!(v("Vendor Driver Update (beta)"), None);
     }
 
     #[test]
