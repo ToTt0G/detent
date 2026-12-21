@@ -1278,7 +1278,12 @@ dependencies = [
  "accesskit",
  "anyhow",
  "detent-core",
+ "detent-ipc",
+ "detent-sdio",
+ "detent-sources",
+ "detent-update",
  "detent-winres",
+ "detent-wu",
  "futures",
  "futures-timer",
  "gpui",
@@ -1312,6 +1317,7 @@ dependencies = [
  "clap",
  "detent-core",
  "detent-ipc",
+ "detent-sources",
  "detent-winres",
  "detent-wu",
  "futures",
@@ -1385,7 +1391,6 @@ dependencies = [
  "futures",
  "serde",
  "serde_json",
- "windows-registry",
 ]
 
 [[package]]
