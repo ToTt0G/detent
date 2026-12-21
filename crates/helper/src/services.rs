@@ -9,11 +9,16 @@
 //! | Installer | [`SystemInstaller`] → WUA, or [`PackageInstaller`] for packages | `FakeInstaller` |
 //!
 //! The confirmation window, preflight facts, batch lock and journal are the
-//! same in both modes; only their locations differ (see `main.rs`).
+//! same in both modes; only their locations differ (see `main.rs`). In
+//! real mode the batch lock empties the staging folder when it is released
+//! ([`crate::housekeeping`]).
 
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
+use std::{
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use detent_core::{
@@ -34,6 +39,7 @@ use crate::{
     checked::{DeviceReader, InventoryReader},
     confirm::Confirmer,
     depot::{DepotStore, MemoryDepot},
+    housekeeping::ClearingLock,
     journal_store::JournalStore,
     pack_folders::{MemoryPackFolders, PackFolderStore},
     packages::{PackageInstaller, PackageOps, WindowsPackageOps},
@@ -106,6 +112,9 @@ pub struct Services {
     pub depot: Arc<dyn DepotStore>,
     /// Driver backups (`None` in fake mode).
     pub backups: Option<Arc<Backups>>,
+    /// The admin-only staging folder (`None` in fake mode, which stages
+    /// nothing on disk).
+    pub staging: Option<PathBuf>,
 }
 
 impl std::fmt::Debug for Services {
@@ -165,7 +174,8 @@ impl Services {
             lookups: real.lookups,
             confirmer: p.confirmer,
             facts: p.facts,
-            batch_lock: p.batch_lock,
+            // Staging is emptied whenever the lock is released.
+            batch_lock: Arc::new(ClearingLock::new(p.batch_lock, cfg.staging.clone())),
             journal: p.journal,
             blocklist,
             policy,
@@ -178,6 +188,7 @@ impl Services {
                 store: Arc::new(WindowsDriverStore),
                 ops,
             })),
+            staging: Some(cfg.staging.clone()),
         }
     }
 
@@ -209,6 +220,7 @@ impl Services {
             pack_folders: Arc::new(MemoryPackFolders::default()),
             depot: Arc::new(MemoryDepot::default()),
             backups: None,
+            staging: None,
         }
     }
 }

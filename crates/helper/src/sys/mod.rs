@@ -153,10 +153,18 @@ pub fn run(args: &Args) -> i32 {
     } else {
         r"Local\Detent-Helper-Batch-Test"
     };
+    let batch_lock: Arc<dyn crate::services::BatchLock> =
+        Arc::new(NamedBatchLock(lock_name.into()));
+    // Leftovers of a helper or a Detent that stopped mid-batch.
+    crate::log::line(crate::housekeeping::at_startup(
+        &staging,
+        &dir.join(detent_ipc::files::INTAKE_DIR),
+        batch_lock.as_ref(),
+    ));
     let platform = Platform {
         confirmer: Arc::new(dialog::TaskDialogConfirmer),
         facts: Arc::new(facts::WindowsFacts),
-        batch_lock: Arc::new(NamedBatchLock(lock_name.into())),
+        batch_lock,
         journal,
     };
     let svc = if args.fake {

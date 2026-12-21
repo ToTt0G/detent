@@ -20,7 +20,7 @@
 //!
 //! It also writes the batch's restore-point status to the journal.
 
-use std::sync::Arc;
+use std::{path::PathBuf, sync::Arc};
 
 use detent_core::{
     device::{Candidate, Device, InstalledDriver},
@@ -77,6 +77,10 @@ pub struct CheckedInstaller {
     pub journal: Arc<JournalStore>,
     /// This batch's journal entry.
     pub entry: EntryId,
+    /// The staging folder: an item's staged files are removed after its
+    /// install attempt, unless a retry would install them again
+    /// ([`crate::housekeeping`]).
+    pub staging: Option<PathBuf>,
 }
 
 impl std::fmt::Debug for CheckedInstaller {
@@ -100,7 +104,23 @@ impl CheckedInstaller {
         }
     }
 
+    /// [`Self::install_journaled`], then removes the staged files unless a
+    /// retry may install them again (the batch's end removes those).
     async fn checked_install(
+        &self,
+        c: &Candidate,
+        staged: &Staged,
+    ) -> Result<InstallOutcome, Failure> {
+        let result = self.install_journaled(c, staged).await;
+        if let Some(root) = &self.staging
+            && !result.as_ref().is_err_and(|f| f.retryable)
+        {
+            crate::housekeeping::remove_staged(root, &staged.token);
+        }
+        result
+    }
+
+    async fn install_journaled(
         &self,
         c: &Candidate,
         staged: &Staged,
@@ -366,6 +386,7 @@ mod tests {
                 policy: PolicyOptions::default(),
                 journal,
                 entry,
+                staging: None,
             },
             c,
             dir,
@@ -428,6 +449,47 @@ mod tests {
         e.inf_name = "oem5.inf".into();
         d.extensions = vec![];
         assert_eq!(added_extension(&before, &d, &c), None);
+    }
+
+    /// A device reader that can't read right now.
+    struct Offline;
+
+    impl DeviceReader for Offline {
+        fn read(&self, _: &DeviceInstanceId) -> BoxFuture<'_, Result<Option<Device>, Failure>> {
+            futures::future::ready(Err(Failure::new(FailureKind::Other, "busy", true))).boxed()
+        }
+    }
+
+    #[test]
+    fn staged_files_go_after_the_install_unless_a_retry_needs_them() {
+        let (mut ci, c, dir) = setup(Blocklist::default());
+        let staging = dir.join("staging");
+        let st = staged(&c);
+        let stage = || std::fs::create_dir_all(staging.join(&st.token).join("display")).unwrap();
+        ci.staging = Some(staging.clone());
+        stage();
+        futures::executor::block_on(ci.install(&c, &st)).unwrap();
+        assert!(!staging.join(&st.token).exists());
+        // A failure a retry may fix keeps them (the batch's end removes them).
+        let inner = std::mem::replace(&mut ci.devices, Arc::new(Offline));
+        stage();
+        let e = futures::executor::block_on(ci.install(&c, &st)).unwrap_err();
+        assert!(e.retryable);
+        assert!(staging.join(&st.token).exists());
+        // A failure a retry can't fix doesn't.
+        ci.devices = inner;
+        ci.blocklist = Blocklist {
+            entries: vec![BlockEntry {
+                hardware_id_prefix: None,
+                provider: None,
+                versions: None,
+                reason: "test".into(),
+            }],
+        };
+        let e = futures::executor::block_on(ci.install(&c, &st)).unwrap_err();
+        assert!(!e.retryable);
+        assert!(!staging.join(&st.token).exists());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

@@ -18,6 +18,7 @@
 //! | [`preflight`] | pending reboot, power, BitLocker, disk, metered, Remote Desktop, WU service, one batch at a time |
 //! | [`journal_store`] | `%ProgramData%\Detent\journal.json`, written atomically |
 //! | [`services`] | the real (`detent-wu`) and fake (`--fake`) wiring |
+//! | [`housekeeping`] | empties staging after each batch and install, sweeps intake leftovers at start-up |
 //! | [`log`] | a small file log (the helper has no console) |
 //! | `sys` (Windows) | pipe server with the ACL, client checks, TaskDialog, preflight facts, ProgramData ACLs |
 
@@ -31,6 +32,7 @@ pub mod backup;
 pub mod checked;
 pub mod confirm;
 pub mod depot;
+pub mod housekeeping;
 pub mod journal_store;
 pub mod log;
 pub mod pack_folders;

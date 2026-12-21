@@ -585,6 +585,7 @@ impl Helper {
             policy: self.svc.policy,
             journal: self.svc.journal.clone(),
             entry,
+            staging: self.svc.staging.clone(),
         });
         let runner = LocalRunner::new(
             self.svc.sources.clone(),
