@@ -44,7 +44,10 @@
 //!   driver with a sentinel date is compared by version, unless the
 //!   candidate is a better kind of match (above).
 //! - A candidate whose date is unknown (e.g. an unparseable Windows Update
-//!   title) is never considered newer.
+//!   title) is never considered newer, unless it comes from the installed
+//!   driver's vendor: then its version decides (Intel's feed has versions
+//!   but no `DriverVer` dates). The vendor is the provider's first word,
+//!   so "Intel" and "Intel Corporation" are one vendor.
 //! - Unknown or missing signatures are never offered. An installed driver
 //!   whose signature Detent could not read (`Unknown`) does not make every
 //!   candidate "better signed": the signature step is then a tie.
@@ -304,6 +307,18 @@ fn match_kind(device: Option<&Device>, rank: Option<MatchRank>) -> MatchKind {
     }
 }
 
+/// Whether two INF providers are one vendor: the same first word, case
+/// ignored ("Intel" and "Intel Corporation", "Realtek" and "Realtek
+/// Semiconductor Corp.").
+fn same_vendor(a: &str, b: &str) -> bool {
+    let first = |s: &str| {
+        s.split(|ch: char| !ch.is_alphanumeric())
+            .find(|w| !w.is_empty())
+            .map(str::to_ascii_lowercase)
+    };
+    first(a).is_some_and(|w| Some(w) == first(b))
+}
+
 /// Compares a candidate with the installed driver of a working device (see
 /// module docs), knowing the match ranks but not the device's ids, so
 /// without the generic-id rules. [`evaluate`] uses [`rank_on`].
@@ -382,9 +397,18 @@ fn rank_kinds(installed: &InstalledDriver, c: &Candidate, device: Option<&Device
         _ => Err(RejectReason::UnknownDate),
     };
 
-    // 3. Date, with sentinels.
+    let same_provider = c
+        .provider
+        .as_deref()
+        .is_some_and(|p| same_vendor(p, &installed.provider));
+    // 3. Date, with sentinels. Without one, only the vendor's own version
+    //    numbers can tell.
     let Some(c_date) = c.date else {
-        return Err(RejectReason::UnknownDate);
+        return if same_provider {
+            compare_versions(false)
+        } else {
+            Err(RejectReason::UnknownDate)
+        };
     };
     let i_sentinel = installed.date.map(DriverDate::sentinel);
     match (c_date.sentinel(), i_sentinel) {
@@ -394,10 +418,6 @@ fn rank_kinds(installed: &InstalledDriver, c: &Candidate, device: Option<&Device
         (Some(_), _) => Err(RejectReason::SentinelDate),
         // Installed has no meaningful date.
         (None, None | Some(Some(_))) => {
-            let same_provider = c
-                .provider
-                .as_deref()
-                .is_some_and(|p| p.eq_ignore_ascii_case(&installed.provider));
             let generic =
                 matches!(i_sentinel, Some(Some(_))) || installed.signer == SignerClass::Inbox;
             if same_provider {
@@ -808,6 +828,28 @@ mod tests {
         let mut c = wu(Some("2024-01-01"), Some("1.0"), W);
         c.match_rank = Some(MatchRank::HardwareId(0));
         assert_eq!(rank(&i, &c), Ok(OfferReason::BetterMatch));
+    }
+
+    #[test]
+    fn undated_candidate_from_the_same_vendor_is_compared_by_version() {
+        // Intel's feed: Wi-Fi 6 AX200 (PCI\VEN_8086&DEV_2723), 24.20.2.1,
+        // no DriverVer date; the installed Netwtw driver's provider is
+        // "Intel", the feed's "Intel".
+        let mut i = installed("2024-03-01", "23.40.0.4", W);
+        i.provider = "Intel Corporation".into();
+        let mut c = wu(None, Some("24.20.2.1"), W);
+        c.provider = Some("Intel".into());
+        assert_eq!(rank(&i, &c), Ok(OfferReason::Newer));
+        i.version = Some(ver("24.20.2.1"));
+        assert_eq!(rank(&i, &c), Err(RejectReason::NotNewer));
+        i.version = Some(ver("24.30.0.5"));
+        assert_eq!(rank(&i, &c), Err(RejectReason::NotNewer));
+        // Another vendor's driver: without a date, never newer.
+        i.provider = "Killer Networking".into();
+        i.version = Some(ver("23.40.0.4"));
+        assert_eq!(rank(&i, &c), Err(RejectReason::UnknownDate));
+        assert!(same_vendor("Realtek Semiconductor Corp.", "realtek"));
+        assert!(!same_vendor("", ""));
     }
 
     #[test]

@@ -20,7 +20,8 @@
 //! id. The OS range is the lowest and highest Windows build the component's
 //! (or else the file's) release list names, open-ended when it names a
 //! Windows 11 release. The date is unknown: Intel's release date is not the
-//! INF's `DriverVer` date.
+//! INF's `DriverVer` date. Offers name Intel as their provider, so policy
+//! compares them by version with an installed Intel driver.
 //!
 //! **Stored by default**, like every upstream. Intel's terms (§9.3) forbid
 //! copying its software to another server; a depot is for its operator's
@@ -330,7 +331,10 @@ fn offers(json: &str, store: bool) -> Result<Vec<IndexedOffer>, SourceError> {
                             os: vec![range],
                             version,
                             date: None,
-                            provider: None,
+                            // Intel's own packages; policy compares an
+                            // undated offer by version only with a driver
+                            // from the same vendor.
+                            provider: Some("Intel".into()),
                             class_guid: (c.category == "Graphics")
                                 .then(|| shared::class(shared::DISPLAY_CLASS))
                                 .flatten(),
