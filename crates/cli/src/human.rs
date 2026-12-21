@@ -11,16 +11,22 @@ use crate::views::{
     UndoData, UpdatesData,
 };
 
-/// Removes control characters (escape sequences, newlines) and Unicode
-/// bidirectional controls from third-party text, so it can't move the
-/// cursor, fake lines, or reorder what a terminal shows (a device name with
+/// Removes control characters (escape sequences, newlines), Unicode
+/// bidirectional controls and other invisible formatting characters
+/// ([`detent_core::is_invisible`]) from third-party text, and turns line and
+/// paragraph separators into spaces, so it can't move the cursor, fake
+/// lines, hide text or reorder what a terminal shows (a device name with
 /// U+202E could make `Malware` read as something else).
 #[must_use]
 pub fn clean(s: &str) -> String {
     s.chars()
-        .filter(|c| {
-            !c.is_control()
-                && !matches!(c, '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+        .filter(|&c| !c.is_control() && !detent_core::is_invisible(c))
+        .map(|c| {
+            if matches!(c, '\u{2028}' | '\u{2029}') {
+                ' '
+            } else {
+                c
+            }
         })
         .collect()
 }
@@ -480,6 +486,10 @@ mod tests {
         assert_eq!(clean("evil\u{202E}gnp.exe"), "evilgnp.exe");
         assert_eq!(clean("x\u{2066}y\u{2069}\u{200F}"), "xy");
         assert_eq!(clean("Café – ™"), "Café – ™");
+        assert_eq!(
+            clean("Intel\u{2028}Wi\u{2060}-Fi\u{e0041}\u{3164}"),
+            "Intel Wi-Fi"
+        );
     }
 
     #[test]

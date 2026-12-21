@@ -128,17 +128,16 @@ impl Driver {
 }
 
 /// Third-party text (device names) as the app shows it: one plain line.
-/// [`detent_core::UntrustedText`] already drops control and bidi-override
-/// characters; this also drops the invisible format characters it keeps
-/// (word joiners, Arabic letter mark, tag and filler characters, variation
-/// selectors) and turns line and paragraph separators and every other kind
-/// of whitespace into single spaces, so a name can neither hide text, break
+/// [`detent_core::UntrustedText`] already drops control and invisible
+/// format characters (the same [`detent_core::is_invisible`] used here, for
+/// text that did not come through it); this also turns every run of
+/// whitespace into a single space, so a name can neither hide text, break
 /// onto a second line nor look like something it isn't.
 pub(crate) fn plain_text(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut space = false;
     for c in s.chars() {
-        if invisible(c) {
+        if detent_core::is_invisible(c) {
             continue;
         }
         if c.is_whitespace() || c.is_control() {
@@ -173,31 +172,6 @@ pub(crate) fn short_note(s: &str) -> String {
 
 /// Longest note shown or spoken.
 const NOTE_CHARS: usize = 200;
-
-/// Format and filler characters that draw nothing.
-fn invisible(c: char) -> bool {
-    matches!(
-        c,
-        '\u{ad}'
-            | '\u{34f}'
-            | '\u{61c}'
-            | '\u{115f}'
-            | '\u{1160}'
-            | '\u{17b4}'
-            | '\u{17b5}'
-            | '\u{180b}'..='\u{180f}'
-            | '\u{200b}'..='\u{200f}'
-            | '\u{202a}'..='\u{202e}'
-            | '\u{2060}'..='\u{206f}'
-            | '\u{3164}'
-            | '\u{fe00}'..='\u{fe0f}'
-            | '\u{feff}'
-            | '\u{ffa0}'
-            | '\u{fff0}'..='\u{fffb}'
-            | '\u{1d173}'..='\u{1d17a}'
-            | '\u{e0000}'..='\u{e0fff}'
-    )
-}
 
 /// Whether `d` holds the ring slot `o` belongs to: the same device, and
 /// both the function driver or both an extension (policy may offer one of

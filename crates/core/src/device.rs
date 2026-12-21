@@ -309,19 +309,67 @@ impl From<UntrustedText> for String {
     }
 }
 
+/// Whether `c` is a character that draws nothing but can change how text
+/// around it reads: Unicode format characters (general category Cf: bidi
+/// controls and marks, zero-width spaces and joiners, invisible operators,
+/// tag characters, …), Hangul and Khmer fillers, Mongolian and other
+/// variation selectors, the combining grapheme joiner and the soft hyphen.
+/// Line and paragraph separators (Zl, Zp) are not included: they are
+/// whitespace, which callers turn into a space.
+#[must_use]
+pub fn is_invisible(c: char) -> bool {
+    matches!(
+        c,
+        '\u{ad}'
+            | '\u{34f}'
+            | '\u{600}'..='\u{605}'
+            | '\u{61c}'
+            | '\u{6dd}'
+            | '\u{70f}'
+            | '\u{890}'..='\u{891}'
+            | '\u{8e2}'
+            | '\u{115f}'
+            | '\u{1160}'
+            | '\u{17b4}'
+            | '\u{17b5}'
+            | '\u{180b}'..='\u{180f}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}'
+            | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}'
+            | '\u{feff}'
+            | '\u{ffa0}'
+            | '\u{fff0}'..='\u{fffb}'
+            | '\u{110bd}'
+            | '\u{110cd}'
+            | '\u{13430}'..='\u{1343f}'
+            | '\u{1bca0}'..='\u{1bca3}'
+            | '\u{1d173}'..='\u{1d17a}'
+            | '\u{e0000}'..='\u{e0fff}'
+    )
+}
+
 impl UntrustedText {
     /// Maximum length kept, in chars.
     pub const MAX_CHARS: usize = 256;
 
-    /// Wraps `s`, stripping control and bidi-override characters and capping length.
+    /// Wraps `s`, stripping control characters and every invisible
+    /// formatting character ([`is_invisible`]: bidi controls, joiners, tag
+    /// and filler characters, …), turning line and paragraph separators
+    /// (U+2028, U+2029) into spaces, and capping length.
     #[must_use]
     pub fn new(s: impl AsRef<str>) -> Self {
         let cleaned: String = s
             .as_ref()
             .chars()
-            .filter(|c| {
-                !c.is_control()
-                    && !matches!(c, '\u{061c}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}')
+            .filter(|&c| !c.is_control() && !is_invisible(c))
+            .map(|c| {
+                if matches!(c, '\u{2028}' | '\u{2029}') {
+                    ' '
+                } else {
+                    c
+                }
             })
             .take(Self::MAX_CHARS)
             .collect();
@@ -362,6 +410,42 @@ mod tests {
         let long: UntrustedText =
             serde_json::from_str(&format!("\"{}\"", "y".repeat(500))).unwrap();
         assert_eq!(long.as_str().len(), UntrustedText::MAX_CHARS);
+    }
+
+    #[test]
+    fn untrusted_text_drops_invisible_formatting() {
+        // Line and paragraph separators become spaces; joiners, invisible
+        // operators, the Mongolian vowel separator, tags, Hangul fillers and
+        // other format characters go.
+        let t = UntrustedText::new(
+            "Intel\u{2028}Wi-Fi\u{2029}6 N\u{2060}V\u{2061}\u{2064}I\u{206a}D\u{206f}I\u{180e}A\u{e0001}\u{e0041}\u{e007f}",
+        );
+        assert_eq!(t.as_str(), "Intel Wi-Fi 6 NVIDIA");
+        let f = UntrustedText::new(
+            "\u{115f}\u{1160}a\u{3164}b\u{ffa0}c\u{ad}\u{fe0f}\u{feff}\u{600}\u{2029}",
+        );
+        assert_eq!(f.as_str(), "abc");
+        // Ordinary text, accents, CJK and emoji survive.
+        assert_eq!(
+            UntrustedText::new("Caf\u{e9} \u{4e2d} \u{1f600}").as_str(),
+            "Caf\u{e9} \u{4e2d} \u{1f600}"
+        );
+        // Every Cf character in the BMP is caught (spot list from Unicode 16).
+        for c in [
+            '\u{200b}',
+            '\u{200d}',
+            '\u{2066}',
+            '\u{2069}',
+            '\u{fff9}',
+            '\u{fffb}',
+            '\u{1d173}',
+            '\u{13430}',
+        ] {
+            assert!(is_invisible(c), "{:04x}", c as u32);
+        }
+        for c in ['a', ' ', '\u{a0}', '\u{2028}', '\u{1f600}', '\u{e9}'] {
+            assert!(!is_invisible(c), "{:04x}", c as u32);
+        }
     }
 
     #[test]

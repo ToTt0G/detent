@@ -37,7 +37,9 @@ pub mod version;
 
 pub use batch::{BatchPlan, Selection, SkipSet};
 pub use category::Category;
-pub use device::{Candidate, CandidateSource, Device, InstalledDriver, SignerClass, UntrustedText};
+pub use device::{
+    Candidate, CandidateSource, Device, InstalledDriver, SignerClass, UntrustedText, is_invisible,
+};
 pub use ids::{CandidateId, DeviceInstanceId, HardwareId, ManifestId, UpdateId};
 pub use pipeline::{Scheduler, SchedulerConfig};
 pub use policy::{OfferedUpdate, Tier};

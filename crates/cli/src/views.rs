@@ -37,22 +37,21 @@ pub const SCHEMA_VERSION: u32 = 1;
 /// in `--json` / MCP documents, matching `UntrustedText` and `docs/CLI.md`.
 const MAX_UNTRUSTED_LEN: usize = 256;
 
-/// Strips control characters, Unicode bidirectional overrides/isolates and
-/// zero-width formatting characters, and caps at [`MAX_UNTRUSTED_LEN`] scalar
-/// values, enforcing the `untrusted_fields` promise in `docs/CLI.md`.
+/// Strips control characters and invisible formatting characters (bidi
+/// controls, zero-width and tag characters, fillers: the same rule as
+/// [`detent_core::UntrustedText`]), turns line and paragraph separators
+/// into spaces, and caps at [`MAX_UNTRUSTED_LEN`] scalar values, enforcing
+/// the `untrusted_fields` promise in `docs/CLI.md`.
 #[must_use]
 pub(crate) fn sanitize_untrusted(s: &str) -> String {
     s.chars()
-        .filter(|c| {
-            !c.is_control()
-                && !matches!(
-                    c,
-                    '\u{061C}'
-                        | '\u{200B}'..='\u{200F}'
-                        | '\u{202A}'..='\u{202E}'
-                        | '\u{2066}'..='\u{2069}'
-                        | '\u{FEFF}'
-                )
+        .filter(|&c| !c.is_control() && !detent_core::is_invisible(c))
+        .map(|c| {
+            if matches!(c, '\u{2028}' | '\u{2029}') {
+                ' '
+            } else {
+                c
+            }
         })
         .take(MAX_UNTRUSTED_LEN)
         .collect()
@@ -1351,6 +1350,12 @@ mod tests {
         assert_eq!(clean.chars().count(), MAX_UNTRUSTED_LEN);
         assert!(clean.starts_with("ok[31mxxx"));
         assert!(!clean.chars().any(char::is_control));
+        assert_eq!(
+            sanitize_untrusted(
+                "Intel\u{2028}Wi\u{2060}-Fi\u{180E}\u{E0001}\u{E0041}\u{115F}\u{FFA0}"
+            ),
+            "Intel Wi-Fi"
+        );
 
         let err = Envelope::new(
             "test",

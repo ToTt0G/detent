@@ -66,11 +66,7 @@ pub fn read_capped(path: &Path) -> Result<String, String> {
 
 fn has_control_or_bidi(s: &str) -> bool {
     s.chars().any(|c| {
-        c.is_control()
-            || matches!(
-                c,
-                '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}'
-            )
+        c.is_control() || detent_core::is_invisible(c) || matches!(c, '\u{2028}' | '\u{2029}')
     })
 }
 
