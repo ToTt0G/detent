@@ -2,6 +2,9 @@
 # with the per-machine MSI, the Velopack package + feed, the SBOM and
 # build-provenance attestations. See docs/RELEASING.md.
 #
+# It builds nothing until CI has passed on the tagged commit (job
+# `ci-gate`); the lints and tests are CI's, not repeated here.
+#
 # Trust model (docs/THREAT_MODEL.md T5):
 # - Code signing (Authenticode) runs only when repository variables enable it
 #   (no certificate exists yet). Azure Artifact Signing uses OIDC; nothing is
@@ -30,10 +33,60 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  checks:
-    name: Checks, deny, SBOM
+  # The checks (fmt, clippy, tests on Linux and Windows, cargo-deny, icons)
+  # are not repeated here: the tagged commit must have passed CI as a push
+  # to main. That CI run shares a build cache, for its tests only; the
+  # binaries below come from a clean build without one (THREAT_MODEL T5).
+  ci-gate:
+    name: CI passed for the tagged commit
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    timeout-minutes: 50
+    permissions:
+      actions: read # list CI runs; nothing else
+    steps:
+      - name: Wait for a successful CI run (push to main) of this commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+          WAIT_MINUTES: "45" # a CI run takes 10-25 min
+          APPEAR_MINUTES: "3" # a tag pushed with its commit: CI may not be listed yet
+        run: |
+          set -euo pipefail
+          start=$(date +%s)
+          while :; do
+            runs="$(gh api -X GET "repos/$REPO/actions/workflows/ci.yml/runs" \
+              -f head_sha="$SHA" -f event=push -f branch=main -f per_page=100 \
+              --jq '[.workflow_runs[] | {id, status, conclusion, url: .html_url}]')"
+            ok="$(jq -r '[.[] | select(.conclusion == "success")][0].url // empty' <<<"$runs")"
+            if [ -n "$ok" ]; then
+              echo "CI passed for $SHA: $ok"
+              exit 0
+            fi
+            waited=$(( ($(date +%s) - start) / 60 ))
+            pending="$(jq '[.[] | select(.status != "completed")] | length' <<<"$runs")"
+            if [ "$(jq length <<<"$runs")" -eq 0 ]; then
+              if [ "$waited" -ge "$APPEAR_MINUTES" ]; then
+                echo "::error::No CI run for a push of $SHA to main. Tag a commit that is on main and has passed CI."
+                exit 1
+              fi
+            elif [ "$pending" -eq 0 ]; then
+              jq -r '.[] | "::error::CI run \(.url) ended: \(.conclusion)"' <<<"$runs"
+              echo "::error::No successful CI run for $SHA. Fix it or re-run CI (gh run rerun <id>), then re-run this workflow."
+              exit 1
+            fi
+            if [ "$waited" -ge "$WAIT_MINUTES" ]; then
+              echo "::error::CI for $SHA still not finished after $WAIT_MINUTES min; re-run this workflow once it passes."
+              exit 1
+            fi
+            echo "waiting for CI on $SHA ($pending run(s) not finished, $waited min so far)"
+            sleep 30
+          done
+
+  version:
+    name: Tag matches the workspace version
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
     permissions:
       contents: read
     steps:
@@ -46,11 +99,20 @@ jobs:
         run: |
           version="$(cargo metadata --no-deps --format-version 1 --locked | jq -r '.packages[] | select(.name=="detent-cli") | .version')"
           test "v$version" = "$GITHUB_REF_NAME" || { echo "tag $GITHUB_REF_NAME != v$version"; exit 1; }
-      - run: cargo fmt --all --check
-      - run: cargo clippy --workspace --exclude detent-app --all-targets --locked -- -D warnings
-      - run: cargo test --workspace --exclude detent-app --locked
-      - run: cargo xtask icons --check
-      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+
+  sbom:
+    name: SBOM
+    needs: [ci-gate, version]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Toolchain (from rust-toolchain.toml)
+        run: rustup show active-toolchain || rustup toolchain install
       - name: SBOM (CycloneDX)
         run: |
           cargo install --locked cargo-cyclonedx --version 0.5.10
@@ -64,7 +126,7 @@ jobs:
 
   build:
     name: Build, sign, pack (Windows)
-    needs: checks
+    needs: [ci-gate, version]
     runs-on: windows-2025
     timeout-minutes: 120
     environment: release # protected: required reviewers, tag-only
@@ -80,14 +142,8 @@ jobs:
       - name: Toolchain (from rust-toolchain.toml)
         run: rustup show active-toolchain || rustup toolchain install
       # No build cache in release builds: nothing from earlier runs gets in.
-      # The Windows-only code (helper, wu, cli's helper path, update) is
-      # tested here before anything is built for release; `checks` runs on
-      # Linux, where that code is not compiled.
-      - name: Clippy and tests (Windows)
-        run: |
-          cargo clippy --workspace --all-targets --locked -- -D warnings
-          cargo test --workspace --exclude detent-app --exclude detent-depot --locked
-          cargo test -p detent-depot --no-default-features --features upstreams --locked
+      # Clippy and the tests (Windows-only code included) ran in CI on this
+      # very commit; `ci-gate` checked that.
       - name: Build (fxc.exe from the runner's Windows SDK)
         run: cargo build --release --locked -p detent-app -p detent-cli -p detent-helper
       - name: Stage binaries
@@ -209,9 +265,9 @@ jobs:
 
   publish:
     name: Feed signature, attestations, draft release
-    needs: [checks, build, signpath]
+    needs: [sbom, build, signpath]
     # signpath is skipped unless enabled; run anyway when the rest succeeded.
-    if: always() && needs.checks.result == 'success' && needs.build.result == 'success' && needs.signpath.result != 'failure' && needs.signpath.result != 'cancelled'
+    if: always() && needs.sbom.result == 'success' && needs.build.result == 'success' && needs.signpath.result != 'failure' && needs.signpath.result != 'cancelled'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     environment: release
