@@ -449,6 +449,7 @@ impl Helper {
         Resolver {
             inventory: self.svc.inventory.as_ref(),
             sources: &self.svc.sources,
+            lookups: &self.svc.lookups,
             blocklist: &self.svc.blocklist,
             policy: self.svc.policy,
         }

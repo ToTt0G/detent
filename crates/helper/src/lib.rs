@@ -11,6 +11,8 @@
 //! | [`server`] | connection handling (handshake, framing), request dispatch, batch state, event fan-out, idle exit |
 //! | [`resolve`] | request ids → candidates: re-scans the sources and re-runs policy; the caller's word counts for nothing |
 //! | [`checked`] | the `Installer` wrapper that re-checks policy right before **every** install and journals before/after |
+//! | [`packages`] | installs driver packages (packs, catalog, NVIDIA): re-verify, signature from the certificate, policy with the INF's facts, install, read back |
+//! | [`sources`] | the helper's own sources: no cache, admin-only staging, by-id lookups, the person's pack folders |
 //! | [`confirm`] | what the helper's own confirmation window says |
 //! | [`preflight`] | pending reboot, power, BitLocker, disk, metered, Remote Desktop, WU service, one batch at a time |
 //! | [`journal_store`] | `%ProgramData%\Detent\journal.json`, written atomically |
@@ -28,10 +30,12 @@ pub mod checked;
 pub mod confirm;
 pub mod journal_store;
 pub mod log;
+pub mod packages;
 pub mod preflight;
 pub mod resolve;
 pub mod server;
 pub mod services;
+pub mod sources;
 
 #[cfg(windows)]
 pub mod sys;

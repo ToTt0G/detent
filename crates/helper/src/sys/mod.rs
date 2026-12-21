@@ -4,8 +4,8 @@
 //! 1. restrict DLL loading to System32, and keep the process's COM MTA
 //!    alive (see [`facts::keep_mta_alive`]);
 //! 2. require elevation (unless `--fake --test-unelevated`);
-//! 3. prepare `%ProgramData%\Detent` with locked ACLs (fake modes use
-//!    `%TEMP%\detent-helper-fake` and never touch it);
+//! 3. prepare `%ProgramData%\Detent` and its staging folder with locked
+//!    ACLs (fake modes use `%TEMP%\detent-helper-fake` and never touch it);
 //! 4. open the log and the journal (a journal from a newer Detent stops here);
 //! 5. find the session's interactive user, build the pipe ACL, and serve
 //!    `\\.\pipe\detent-helper-<session>` (the test pipe name in test mode);
@@ -15,6 +15,7 @@ pub mod dialog;
 pub mod facts;
 pub mod paths;
 pub mod pipe_server;
+pub mod profile;
 pub mod security;
 
 use std::{path::PathBuf, sync::Arc, time::Instant};
@@ -32,6 +33,7 @@ use crate::{
     journal_store::JournalStore,
     server::Helper,
     services::{BatchGuard, BatchLock, Platform, Services},
+    sources::SourceConfig,
 };
 
 /// One batch at a time on the PC: a named mutex object that exists while a
@@ -66,13 +68,15 @@ impl BatchLock for NamedBatchLock {
     }
 }
 
-fn dirs(args: &Args) -> std::io::Result<PathBuf> {
+/// The data folder and the staging folder.
+fn dirs(args: &Args) -> std::io::Result<(PathBuf, PathBuf)> {
     if args.fake {
         let d = std::env::temp_dir().join("detent-helper-fake");
         std::fs::create_dir_all(&d)?;
-        Ok(d)
+        Ok((d.clone(), d.join("staging")))
     } else {
-        Ok(paths::prepare()?.root)
+        let d = paths::prepare()?;
+        Ok((d.root, d.staging))
     }
 }
 
@@ -91,7 +95,7 @@ pub fn run(args: &Args) -> i32 {
         crate::log::line("detent-helper must run elevated (it is started through UAC by Detent)");
         return 3;
     }
-    let dir = match dirs(args) {
+    let (dir, staging) = match dirs(args) {
         Ok(d) => d,
         Err(e) => {
             crate::log::line(format!("could not prepare the data folder: {e}"));
@@ -143,7 +147,26 @@ pub fn run(args: &Args) -> i32 {
     let svc = if args.fake {
         Services::fake(platform, detent_core::fake::FakeConfig::demo())
     } else {
-        Services::real(platform)
+        let pack_folders = profile::user_pack_folders(&user_sid);
+        let facts = detent_wu::system::system_facts_blocking();
+        let target = detent_sdio::matcher::Target::for_system(
+            facts.build,
+            facts.laptop(),
+            facts.manufacturer.as_deref(),
+        );
+        crate::log::line(format!(
+            "sources: Windows {}, {} driver-pack folder(s)",
+            target.build,
+            pack_folders.len()
+        ));
+        Services::real(
+            platform,
+            &SourceConfig {
+                target,
+                staging,
+                pack_folders,
+            },
+        )
     };
     let helper = Helper::new(svc, env!("CARGO_PKG_VERSION"));
     let pipe = if args.test_unelevated {

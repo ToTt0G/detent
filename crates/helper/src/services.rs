@@ -5,8 +5,8 @@
 //! |---|---|---|
 //! | Inventory | `detent_wu::DeviceInventory` | `FakeInventory` (prototype scenario) |
 //! | Device read-back | `detent_wu::helper::read_device` | the fake inventory |
-//! | Sources | `detent_wu::WindowsUpdateSource` (driver packs: not yet) | `FakeSource` × 2 |
-//! | Installer | [`SystemInstaller`] → `detent_wu::helper` | `FakeInstaller` |
+//! | Sources | Windows Update, catalog, NVIDIA, driver packs ([`crate::sources`]) | `FakeSource` × 2 |
+//! | Installer | [`SystemInstaller`] → WUA, or [`PackageInstaller`] for packages | `FakeInstaller` |
 //!
 //! The confirmation window, preflight facts, batch lock and journal are the
 //! same in both modes; only their locations differ (see `main.rs`).
@@ -33,7 +33,10 @@ use crate::{
     checked::{DeviceReader, InventoryReader},
     confirm::Confirmer,
     journal_store::JournalStore,
+    packages::{PackageInstaller, WindowsPackageOps},
     preflight::FactSource,
+    resolve::ItemLookup,
+    sources::SourceConfig,
 };
 
 /// Held while a batch (or rollback) runs; released on drop.
@@ -75,6 +78,8 @@ pub struct Services {
     pub devices: Arc<dyn DeviceReader>,
     /// One source per kind.
     pub sources: Vec<Arc<dyn Source>>,
+    /// Direct lookups by id (a kind with one is not re-scanned).
+    pub lookups: Vec<Arc<dyn ItemLookup>>,
     /// Does the privileged work.
     pub installer: Arc<dyn Installer>,
     /// The helper's own confirmation window.
@@ -125,20 +130,34 @@ impl std::fmt::Debug for Platform {
 }
 
 impl Services {
-    /// The real Windows pieces from `detent-wu`.
+    /// The real Windows pieces: `detent-wu`, and the sources of
+    /// [`crate::sources::real`].
     #[must_use]
-    pub fn real(p: Platform) -> Self {
+    pub fn real(p: Platform, cfg: &SourceConfig) -> Self {
+        let real = crate::sources::real(cfg);
+        let devices: Arc<dyn DeviceReader> = Arc::new(WuDeviceReader);
+        let blocklist = Blocklist::default();
+        let policy = PolicyOptions::default();
         Self {
             inventory: Arc::new(detent_wu::DeviceInventory),
-            devices: Arc::new(WuDeviceReader),
-            sources: vec![Arc::new(detent_wu::WindowsUpdateSource::default())],
-            installer: Arc::new(SystemInstaller),
+            installer: Arc::new(SystemInstaller {
+                packages: PackageInstaller {
+                    checks: real.checks,
+                    ops: Arc::new(WindowsPackageOps),
+                    devices: devices.clone(),
+                    blocklist: blocklist.clone(),
+                    policy,
+                },
+            }),
+            devices,
+            sources: real.sources,
+            lookups: real.lookups,
             confirmer: p.confirmer,
             facts: p.facts,
             batch_lock: p.batch_lock,
             journal: p.journal,
-            blocklist: Blocklist::default(),
-            policy: PolicyOptions::default(),
+            blocklist,
+            policy,
             runner: RunnerOptions::default(),
         }
     }
@@ -153,6 +172,7 @@ impl Services {
             devices: Arc::new(InventoryReader(inventory.clone())),
             inventory,
             sources,
+            lookups: Vec::new(),
             installer,
             confirmer: p.confirmer,
             facts: p.facts,
@@ -175,12 +195,15 @@ impl DeviceReader for WuDeviceReader {
     }
 }
 
-/// The real installer: Windows Update through WUA, rollback through
-/// `DiRollbackDriver`, restore points through System Restore, all in
-/// `detent_wu::helper`. Driver-pack installs are not implemented yet and
-/// fail honestly.
+/// The real installer: Windows Update through WUA, every other source
+/// through [`PackageInstaller`], rollback through `DiRollbackDriver`,
+/// extension removal through `DiUninstallDriverW`, restore points through
+/// System Restore (`detent_wu::helper`).
 #[derive(Debug)]
-pub struct SystemInstaller;
+pub struct SystemInstaller {
+    /// Installs driver packages.
+    pub packages: PackageInstaller,
+}
 
 impl Installer for SystemInstaller {
     fn create_restore_point<'a>(
@@ -214,12 +237,7 @@ impl Installer for SystemInstaller {
             ),
             CandidateSource::Pack { .. }
             | CandidateSource::Catalog { .. }
-            | CandidateSource::Nvidia { .. } => futures::future::ready(Err(Failure::new(
-                FailureKind::Other,
-                "Installing drivers from this source is not available yet.",
-                false,
-            )))
-            .boxed(),
+            | CandidateSource::Nvidia { .. } => self.packages.install(candidate, staged).boxed(),
         }
     }
 

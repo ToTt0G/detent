@@ -22,7 +22,14 @@ path = "src/main.rs"
 detent-core = { workspace = true, features = ["fake"] }
 detent-ipc.workspace = true
 detent-wu.workspace = true
+# Catalog and NVIDIA downloads and package checks, and the driver-pack
+# source: the helper downloads, re-verifies and installs from them itself.
+detent-catalog = { path = "../catalog" }
+detent-sdio.workspace = true
 futures.workspace = true
+# The session user's settings file (pack folders only; see src/sources.rs).
+serde.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
 
 [target.'cfg(windows)'.dependencies]

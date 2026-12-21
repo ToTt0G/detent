@@ -2,8 +2,10 @@
 //! caller said (THREAT_MODEL T1).
 //!
 //! The helper reads the device list itself, asks each needed source to scan
-//! again (for Windows Update that is a fresh WUA search), keeps only the
-//! candidates whose ids were requested, and runs
+//! again (for Windows Update that is a fresh WUA search) or, for sources
+//! that can, looks the requested ids up directly ([`ItemLookup`]: the
+//! Microsoft Update Catalog by update id, NVIDIA for the requested channel),
+//! keeps only the candidates whose ids were requested, and runs
 //! [`detent_core::policy::evaluate_all`] on them. A request succeeds only if
 //! **every** requested item is found and offered by policy; otherwise nothing
 //! is shown or installed and the error names what changed (the UI rescans).
@@ -16,7 +18,22 @@ use detent_core::{
     source::{Failure, Inventory, Source},
 };
 use detent_ipc::{ErrorCode, InstallItem, IpcError};
-use futures::StreamExt;
+use futures::{StreamExt, future::BoxFuture};
+
+/// Finds the candidates for requested items directly, instead of a full
+/// scan of the source (which for a web source would repeat every search).
+pub trait ItemLookup: Send + Sync {
+    /// The source kind this looks up; replaces scanning sources of that kind.
+    fn kind(&self) -> SourceKind;
+
+    /// Candidates for those of `items` that are of [`ItemLookup::kind`],
+    /// among `devices`.
+    fn lookup<'a>(
+        &'a self,
+        items: &'a [InstallItem],
+        devices: &'a [Device],
+    ) -> BoxFuture<'a, Result<Vec<Candidate>, Failure>>;
+}
 
 /// Why a request could not be resolved.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -88,6 +105,8 @@ pub struct Resolver<'a> {
     pub inventory: &'a dyn Inventory,
     /// One source per kind.
     pub sources: &'a [Arc<dyn Source>],
+    /// Direct lookups; a kind with one is not scanned.
+    pub lookups: &'a [Arc<dyn ItemLookup>],
     /// Blocked driver/device pairs.
     pub blocklist: &'a Blocklist,
     /// Policy options.
@@ -140,7 +159,9 @@ pub fn matches(item: &InstallItem, c: &Candidate) -> bool {
     }
 }
 
-fn kind_of(item: &InstallItem) -> SourceKind {
+/// The source kind an item comes from.
+#[must_use]
+pub fn kind_of(item: &InstallItem) -> SourceKind {
     match item {
         InstallItem::InstallWindowsUpdate { .. } => SourceKind::WindowsUpdate,
         InstallItem::InstallPackDriver { .. } => SourceKind::Pack,
@@ -185,8 +206,24 @@ impl Resolver<'_> {
 
         let mut found: Vec<Candidate> = Vec::new();
         let mut scan_failure: Option<Failure> = None;
+        for lookup in self.lookups {
+            if !wanted.iter().any(|i| kind_of(i) == lookup.kind()) {
+                continue;
+            }
+            match lookup.lookup(&wanted, &devices).await {
+                Ok(cs) => found.extend(
+                    cs.into_iter()
+                        .filter(|c| wanted.iter().any(|i| matches(i, c))),
+                ),
+                Err(f) => {
+                    scan_failure.get_or_insert(f);
+                }
+            }
+        }
         for source in self.sources {
-            if !wanted.iter().any(|i| kind_of(i) == source.kind()) {
+            if !wanted.iter().any(|i| kind_of(i) == source.kind())
+                || self.lookups.iter().any(|l| l.kind() == source.kind())
+            {
                 continue;
             }
             let mut stream = source.scan(&devices);
@@ -270,6 +307,7 @@ mod tests {
         let r = Resolver {
             inventory: inv.as_ref(),
             sources: &sources,
+            lookups: &[],
             blocklist: &Blocklist::default(),
             policy: opts,
         };
@@ -333,6 +371,7 @@ mod tests {
         let r = Resolver {
             inventory: inv.as_ref(),
             sources: &sources,
+            lookups: &[],
             blocklist: &block,
             policy: PolicyOptions::default(),
         };
