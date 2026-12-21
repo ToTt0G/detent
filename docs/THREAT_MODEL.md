@@ -93,9 +93,16 @@ install its own malicious or vulnerable driver.
 
 ### T3. Old, signed, vulnerable drivers (BYOVD) and poisoned indexes
 
-- Candidates are checked against **Microsoft's vulnerable driver blocklist**
-  and **Detent's own signed blocklist** (fetched at scan time; signature key
-  held outside GitHub).
+- The helper checks **Microsoft's vulnerable driver blocklist** against the
+  files of every staged package (Authenticode hash, file name and version,
+  signer) and **Detent's own signed blocklist** against every candidate. It
+  fetches and verifies both itself; see docs/BLOCKLIST.md. Detent's list
+  needs a minisign signature by a compiled-in key (held outside GitHub), a
+  serial that never goes down and an expiry date. **No key is compiled in
+  yet, so Detent's own list is off.** Windows Update installs go through
+  Windows' own agent: Detent's list applies to them, Microsoft's can't be
+  checked against their files (Windows enforces its own copy at load time
+  when the blocklist is on).
 - Driver-pack indexes are **untrusted**: after staging, the helper re-reads
   version, date, provider and hardware ids from the real INF and its catalog,
   and verifies the catalog signature. A poisoned index can't present an old
@@ -300,7 +307,10 @@ Microsoft Update Catalog, NVIDIA.
   catalog**, and the catalog must pass `WinVerifyTrust` with the driver
   policy for this Windows build. The **signer class comes from the signing
   certificate's EKUs**, never from the candidate. Policy runs again with
-  the INF's version and date and that signer. Files an INF names that the
+  the INF's version and date and that signer, then **Microsoft's
+  vulnerable driver blocklist** is checked against the package's files and
+  catalog; a file that can't be read or parsed refuses the package. Files
+  an INF names that the
   package does not ship are logged, not fatal (vendors list files for other
   variants; Windows fails an install that needs one).
 - **Install**: a function driver with `SetupCopyOEMInfW` +
@@ -436,8 +446,8 @@ runs; an installed driver's staged files go as soon as it is installed.
 
 *What a malicious vendor feed or torrent can do:* serve a different
 package than its index described. Detent then offers what the INF says,
-or nothing; an older but signed driver is refused by policy (T3), and the
-blocklist applies when it exists.
+or nothing; an older but signed driver is refused by policy (T3), and both
+blocklists apply.
 
 ### Driver backups (`backup.rs`, `server/backups.rs`) (T2, T7, T8)
 
@@ -534,8 +544,8 @@ blocklist applies when it exists.
 
 ### Not yet implemented
 
-- The signed blocklist: the helper's `Blocklist` is empty until it is fetched
-  and verified (T3).
+- Detent's own signed blocklist is built but off: no public key is compiled
+  in (T3, docs/BLOCKLIST.md). Microsoft's list is on.
 - Non-interactive approvals for the CLI (T6): every install shows the window.
 - The helper's own policy options: it always uses the defaults (no pack
   drivers for working devices), whatever the UI's hidden setting says. That

@@ -68,7 +68,7 @@ Who works on what: [WORKPLAN.md](WORKPLAN.md).
 
 Further rules:
 - Among candidates, WHQL ranks above attestation-signed drivers. Against the installed driver they count as equal, because Windows cannot tell them apart once installed.
-- Candidates are checked against Microsoft's vulnerable-driver blocklist **and our own signed, remotely updated blocklist** of bad driver/device pairs → R:I4, R:I9
+- Candidates are checked against Microsoft's vulnerable-driver blocklist (against the package's files, in the helper) **and our own signed, remotely updated blocklist** of bad driver/device pairs (off until its signing key exists) → R:I4, R:I9; docs/BLOCKLIST.md
 - **After install:** read back what Windows actually bound. On the next scan, if Windows Update put the old driver back, say so, and offer (per item, never silently) to hide that one update (`IUpdate::IsHidden`). The global Windows Update driver policy is never changed → R:C4
 
 ### Batch pipeline: parallel downloads, one install at a time
