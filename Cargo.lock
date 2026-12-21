@@ -1349,6 +1349,7 @@ dependencies = [
  "detent-core",
  "detent-ipc",
  "detent-sdio",
+ "detent-update",
  "detent-winres",
  "detent-wu",
  "futures",
