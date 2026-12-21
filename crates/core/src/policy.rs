@@ -33,6 +33,10 @@
 //!   a new extension ([`OfferReason::AddsExtension`]), never ranked against
 //!   (or shown as a downgrade of) the function driver. A device can have one
 //!   function-driver offer and one extension offer at the same time.
+//! - A **depot** (the person's own driver server) repackages upstream
+//!   drivers like a driver pack, so its candidates are held to the pack
+//!   rules for boot-critical storage (Windows Update only) and firmware
+//!   (never). Unlike packs, it may update devices that already work.
 //! - The same source item offered for several identical devices gets a
 //!   device-qualified id ([`CandidateId::for_device`]) in
 //!   [`evaluate_all`], so each device is its own batch item.
@@ -106,7 +110,8 @@ pub enum RejectReason {
     Older,
     /// Same or lower version at the same date.
     NotNewer,
-    /// Boot-critical storage drivers come from Windows Update only.
+    /// Boot-critical storage drivers come from Windows Update only (refused
+    /// from driver packs and depots).
     StorageFromPack,
     /// Driver packs are offered for missing / problem devices only (default).
     PackForWorkingDevice,
@@ -201,14 +206,18 @@ pub fn evaluate(
         return Err(RejectReason::UntrustedSignature);
     }
     let tier = effective_tier(device, candidate);
-    let from_pack = candidate.source.kind() == SourceKind::Pack;
-    if from_pack && tier == Tier::BootCriticalStorage {
+    let kind = candidate.source.kind();
+    let from_pack = kind == SourceKind::Pack;
+    let repackaged = from_pack || kind == SourceKind::Depot;
+    if repackaged && tier == Tier::BootCriticalStorage {
         return Err(RejectReason::StorageFromPack);
     }
-    if from_pack && tier == Tier::Firmware {
-        return Err(RejectReason::Blocklisted(
-            "firmware updates cannot come from driver packs".into(),
-        ));
+    if repackaged && tier == Tier::Firmware {
+        return Err(RejectReason::Blocklisted(if from_pack {
+            "firmware updates cannot come from driver packs".into()
+        } else {
+            "firmware updates cannot come from a driver server".into()
+        }));
     }
     if candidate.is_extension() {
         if from_pack && !options.packs_for_working_devices && !device.needs_driver() {
@@ -765,6 +774,44 @@ mod tests {
             evaluate(&d, &c, &Blocklist::default(), PolicyOptions::default()),
             Err(RejectReason::StorageFromPack)
         );
+    }
+
+    fn depot(c: Candidate) -> Candidate {
+        let source = CandidateSource::Depot {
+            offer_id: crate::ids::DepotOfferId::new("sdio:x/y.inf").unwrap(),
+            bundle_sha256: None,
+            hardware_id: HardwareId::new(r"PCI\VEN_1&DEV_2").unwrap(),
+            upstream: "sdio".into(),
+        };
+        Candidate {
+            id: source.candidate_id(),
+            source,
+            ..c
+        }
+    }
+
+    #[test]
+    fn depot_follows_pack_rules_for_storage_and_firmware_only() {
+        let opts = PolicyOptions::default();
+        let none = Blocklist::default();
+        let storage = device("SCSIAdapter", None);
+        let c = depot(wu(Some("2025-01-01"), Some("2.0"), W));
+        assert_eq!(
+            evaluate(&storage, &c, &none, opts),
+            Err(RejectReason::StorageFromPack)
+        );
+        let fw = device("Firmware", None);
+        assert!(matches!(
+            evaluate(&fw, &c, &none, opts),
+            Err(RejectReason::Blocklisted(ref why)) if why.contains("driver server")
+        ));
+        // A working device may be updated from a depot (not from a pack).
+        let net = device("Net", Some(installed("2020-01-01", "1.0", W)));
+        assert_eq!(
+            evaluate(&net, &c, &none, opts),
+            evaluate(&net, &wu(Some("2025-01-01"), Some("2.0"), W), &none, opts)
+        );
+        assert!(evaluate(&net, &c, &none, opts).is_ok());
     }
 
     #[test]

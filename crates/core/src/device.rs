@@ -6,7 +6,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     category::{self, Category},
-    ids::{CandidateId, ClassGuid, DeviceInstanceId, HardwareId, ManifestId, UpdateId},
+    ids::{
+        CandidateId, ClassGuid, DepotOfferId, DeviceInstanceId, HardwareId, ManifestId,
+        Sha256Digest, UpdateId,
+    },
     policy::Tier,
     version::{DriverDate, DriverVersion},
 };
@@ -193,6 +196,24 @@ pub enum CandidateSource {
         /// `verify` requires the extracted INF to list it for this system.
         hardware_id: HardwareId,
     },
+    /// A driver from the person's own Detent depot (`docs/DEPOT.md`), a
+    /// self-hosted server that slices drivers out of upstream packages.
+    /// The depot is not trusted: the helper asks it for the offer again,
+    /// downloads the bundle itself and runs the same package checks as for
+    /// a driver pack (INF, catalog, Microsoft signature, policy).
+    Depot {
+        /// The depot's offer id.
+        offer_id: DepotOfferId,
+        /// SHA-256 of the bundle zip once the depot has it ready; `None`
+        /// while the depot is still fetching it (the download waits).
+        bundle_sha256: Option<Sha256Digest>,
+        /// The device id the depot matched. `verify` requires the bundle's
+        /// INF to list it for this system.
+        hardware_id: HardwareId,
+        /// Where the depot got it (`sdio`, `catalog`, `nvidia`, …). Display
+        /// only, as the depot said it.
+        upstream: String,
+    },
 }
 
 /// Short source label for the UI.
@@ -205,6 +226,8 @@ pub enum SourceKind {
     Catalog,
     /// NVIDIA's driver lookup.
     Nvidia,
+    /// The person's own Detent depot.
+    Depot,
 }
 
 impl CandidateSource {
@@ -216,6 +239,7 @@ impl CandidateSource {
             Self::Pack { .. } => SourceKind::Pack,
             Self::Catalog { .. } => SourceKind::Catalog,
             Self::Nvidia { .. } => SourceKind::Nvidia,
+            Self::Depot { .. } => SourceKind::Depot,
         }
     }
 
@@ -234,6 +258,7 @@ impl CandidateSource {
                 studio,
                 ..
             } => CandidateId::nvidia(*download_id, *studio),
+            Self::Depot { offer_id, .. } => CandidateId::depot(offer_id),
         }
     }
 }
@@ -468,6 +493,31 @@ mod tests {
         assert_eq!(j["kind"], "nvidia");
         assert_eq!(n.candidate_id().as_str(), "nvidia:280034");
         assert_eq!(serde_json::from_value::<CandidateSource>(j).unwrap(), n);
+    }
+
+    #[test]
+    fn depot_source_serializes_tagged_and_validates() {
+        let d = CandidateSource::Depot {
+            offer_id: DepotOfferId::new("sdio:DP_WLAN/intel/netwtw14.inf").unwrap(),
+            bundle_sha256: Some(Sha256Digest::new("ab".repeat(32)).unwrap()),
+            hardware_id: HardwareId::new(r"pci\ven_8086&dev_2723").unwrap(),
+            upstream: "sdio".into(),
+        };
+        let j = serde_json::to_value(&d).unwrap();
+        assert_eq!(j["kind"], "depot");
+        assert_eq!(d.kind(), SourceKind::Depot);
+        assert!(d.candidate_id().as_str().starts_with("depot:"));
+        assert_eq!(
+            serde_json::from_value::<CandidateSource>(j.clone()).unwrap(),
+            d
+        );
+        let mut bad = j;
+        bad["bundle_sha256"] = "../x".into();
+        assert!(serde_json::from_value::<CandidateSource>(bad).is_err());
+        assert_eq!(
+            serde_json::to_string(&SourceKind::Depot).unwrap(),
+            r#""depot""#
+        );
     }
 
     #[test]

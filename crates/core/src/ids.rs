@@ -167,6 +167,22 @@ fn validate_class_guid(s: &str) -> Result<String, &'static str> {
     validate_update_id(s).map(|g| format!("{{{g}}}"))
 }
 
+fn validate_depot_offer_id(s: &str) -> Result<String, &'static str> {
+    // Opaque to Detent: the depot names offers after its upstream's own ids
+    // (`sdio:<pack>/<folder>/<inf>`, `catalog:<guid>`), which may hold any
+    // printable character. It is only ever sent back to the depot, as one
+    // percent-encoded URL path segment.
+    printable_ascii(s, 256)?;
+    Ok(s.to_owned())
+}
+
+fn validate_sha256(s: &str) -> Result<String, &'static str> {
+    if s.len() != 64 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("not 64 hex digits");
+    }
+    Ok(s.to_ascii_lowercase())
+}
+
 string_id!(
     /// A PnP device instance id, e.g. `PCI\VEN_8086&DEV_51F0&...\3&11583659&0&A3`.
     /// Normalized to upper case (Windows compares them case-insensitively).
@@ -196,7 +212,8 @@ string_id!(
 string_id!(
     /// Stable id for an offered driver: `wu:<update-guid>:<rev>`,
     /// `pack:<manifest-id>`, `catalog:<update-guid>` or
-    /// `nvidia:<download-id>` (`nvidia-studio:<download-id>` for Studio drivers).
+    /// `nvidia:<download-id>` (`nvidia-studio:<download-id>` for Studio
+    /// drivers) or `depot:<16 hex digits>` (a hash of the depot's offer id).
     CandidateId,
     "candidate id",
     validate_candidate_id
@@ -206,6 +223,19 @@ string_id!(
     ClassGuid,
     "class guid",
     validate_class_guid
+);
+string_id!(
+    /// An offer's id at a Detent depot (`docs/DEPOT.md`): opaque printable
+    /// ASCII, at most 256 bytes. Never a path on the PC.
+    DepotOfferId,
+    "depot offer id",
+    validate_depot_offer_id
+);
+string_id!(
+    /// A SHA-256 digest: 64 hex digits, normalized to lower case.
+    Sha256Digest,
+    "sha-256 digest",
+    validate_sha256
 );
 
 impl CandidateId {
@@ -253,6 +283,19 @@ impl CandidateId {
         self.0
             .split_once(Self::DEVICE_SEPARATOR)
             .map_or(self.0.as_str(), |(b, _)| b)
+    }
+
+    /// The id of a depot candidate: `depot:` and a stable 64-bit hash
+    /// (FNV-1a) of the offer id, which may hold characters candidate ids
+    /// can't. The install request carries the offer id itself.
+    #[must_use]
+    pub fn depot(offer: &DepotOfferId) -> Self {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for b in offer.as_str().bytes() {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        Self(format!("depot:{h:016x}"))
     }
 
     /// The id of an NVIDIA driver-lookup candidate.
@@ -352,6 +395,28 @@ mod tests {
         assert_eq!(qa.for_device(&a), qa, "qualifying twice is idempotent");
         assert!(CandidateId::new(qa.as_str()).is_ok());
         assert_eq!(base.base(), base.as_str());
+    }
+
+    #[test]
+    fn depot_ids_validate_and_hash() {
+        let o = DepotOfferId::new("sdio:DP_WLAN_25071/intel/x64/Net Wtw14.inf").unwrap();
+        let c = CandidateId::depot(&o);
+        assert!(c.as_str().starts_with("depot:"));
+        assert_eq!(c.as_str().len(), "depot:".len() + 16);
+        assert!(CandidateId::new(c.as_str()).is_ok());
+        assert_eq!(c, CandidateId::depot(&o.clone()));
+        let other = DepotOfferId::new("sdio:DP_WLAN_25071/intel/x64/net.inf").unwrap();
+        assert_ne!(c, CandidateId::depot(&other));
+        assert!(DepotOfferId::new("").is_err());
+        assert!(DepotOfferId::new(r"sdio:pack\inf").is_ok());
+        assert!(DepotOfferId::new("a\nb").is_err());
+        assert!(DepotOfferId::new("a\u{7}b").is_err());
+        assert!(DepotOfferId::new("x".repeat(257)).is_err());
+        assert!(DepotOfferId::new("caf\u{e9}").is_err());
+        let d = Sha256Digest::new("AB".repeat(32)).unwrap();
+        assert_eq!(d.as_str(), "ab".repeat(32));
+        assert!(Sha256Digest::new("ab").is_err());
+        assert!(Sha256Digest::new("g".repeat(64)).is_err());
     }
 
     #[test]

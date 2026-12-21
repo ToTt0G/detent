@@ -401,6 +401,27 @@ mod tests {
         DeviceInstanceId::new(format!(r"HDAUDIO\FUNC_01\{n}")).unwrap()
     }
 
+    #[test]
+    fn depot_items_round_trip_and_old_journals_still_load() {
+        // Journals keep candidate ids as strings: a depot id is one more id,
+        // and a journal written before depots existed loads unchanged.
+        let old = Journal::from_json(&{
+            let mut j = Journal::default();
+            j.record_batch(batch());
+            j.to_json().unwrap()
+        })
+        .unwrap();
+        let mut b = batch();
+        b.items[0].candidate = CandidateId::depot(
+            &crate::ids::DepotOfferId::new("catalog:764a9445-cb87-4b73-9d7d-c23b4654d2e9").unwrap(),
+        );
+        let mut j = old.clone();
+        j.record_batch(b);
+        let back = Journal::from_json(&j.to_json().unwrap()).unwrap();
+        assert_eq!(back, j);
+        assert_eq!(back.entries.len(), old.entries.len() + 1);
+    }
+
     fn batch() -> BatchRecord {
         let item = |n: u8, outcome| BatchItem {
             device: dev(n),
