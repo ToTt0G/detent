@@ -77,7 +77,14 @@ jobs:
         if: ${{ !cancelled() }}
         run: cargo test -p detent-depot --no-default-features --features upstreams --locked --no-fail-fast
       - if: ${{ !cancelled() }}
-        run: cargo build --release --locked -p detent-app -p detent-cli -p detent-helper
+        run: cargo build --release --locked -p detent-app -p detent-cli -p detent-helper --bins --example pipe_probe
+      # 0.2.0's confirmation window stayed hidden when the helper was started
+      # hidden; scripts/win-tests/helper.ps1 checks more, but needs a
+      # non-elevated desktop session.
+      - name: Confirmation window of a helper started hidden
+        if: ${{ !cancelled() }}
+        shell: powershell
+        run: scripts/win-tests/hidden-window.ps1 -Helper target/release/detent-helper.exe -Probe target/release/examples/pipe_probe.exe
       - if: ${{ success() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
