@@ -12,7 +12,8 @@
 //! - [`scan`]: the sources those settings ask for, scanned together on
 //!   threads of their own, and merged into offers (dedupe across sources,
 //!   then `detent_core::policy`).
-//! - [`target`]: this PC as the matchers see it (Windows build, x64).
+//! - [`target`]: this PC as the matchers see it (Windows build, x64,
+//!   notebook or not, from `detent-wu`'s system facts).
 //!
 //! Unelevated code only. The helper re-runs policy on every item and must
 //! not read this crate's settings file as a statement of what is safe.

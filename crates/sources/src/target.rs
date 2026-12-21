@@ -2,41 +2,21 @@
 
 use detent_sdio::matcher::Target;
 
-/// Windows 11 24H2: used when the build can't be read (and off Windows).
-pub const FALLBACK_BUILD: i32 = 26100;
+/// Windows 11 24H2: the build assumed when it can't be read (and off Windows).
+pub const FALLBACK_BUILD: u32 = 26100;
 
-/// This PC: its Windows build, x64, not treated as a notebook (notebook-only
-/// pack drivers are then never offered, the conservative choice).
+/// This PC: its Windows build (from the registry), x64, and whether it is a
+/// notebook and whose (SMBIOS), so notebook-only pack drivers match only on
+/// notebooks of their vendor. Unknown chassis: not a notebook. Blocking
+/// (a registry read and one firmware-table call), fast.
 #[must_use]
 pub fn this_pc() -> Target {
-    Target::windows_x64(windows_build().unwrap_or(FALLBACK_BUILD))
-}
-
-/// The Windows build number (`CurrentBuildNumber` in the registry; unlike
-/// `GetVersionEx` it does not depend on the exe's manifest).
-#[cfg(windows)]
-#[must_use]
-pub fn windows_build() -> Option<i32> {
-    let key = windows_registry::LOCAL_MACHINE
-        .open(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion")
-        .ok()?;
-    parse_build(&key.get_string("CurrentBuildNumber").ok()?)
-}
-
-/// Off Windows there is no build to read.
-#[cfg(not(windows))]
-#[must_use]
-pub fn windows_build() -> Option<i32> {
-    None
-}
-
-/// `"26100"` → 26100; nonsense → `None`.
-#[must_use]
-pub fn parse_build(s: &str) -> Option<i32> {
-    s.trim()
-        .parse()
-        .ok()
-        .filter(|&b| (10_000..1_000_000).contains(&b))
+    let f = detent_wu::system::system_facts_blocking();
+    Target::for_system(
+        Some(f.build.unwrap_or(FALLBACK_BUILD)),
+        f.laptop(),
+        f.manufacturer.as_deref(),
+    )
 }
 
 #[cfg(test)]
@@ -44,10 +24,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn builds_parse() {
-        assert_eq!(parse_build(" 22631 "), Some(22631));
-        assert_eq!(parse_build("7601"), None);
-        assert_eq!(parse_build("x"), None);
-        assert_eq!(this_pc().major, 10);
+    fn this_pc_is_windows_10_or_later() {
+        let t = this_pc();
+        assert_eq!(t.major, 10);
+        assert!(t.build >= 10_000);
     }
 }
