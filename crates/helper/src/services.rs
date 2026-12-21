@@ -182,6 +182,9 @@ impl Services {
     #[must_use]
     pub fn fake(p: Platform, cfg: FakeConfig) -> Self {
         let (inventory, sources, installer) = FakeScenario::prototype().into_fakes(cfg);
+        // Each `--fake` helper is a new process: carry over what earlier
+        // runs installed or rolled back (the journal is on disk).
+        p.journal.read(|j| installer.replay(j));
         let inventory: Arc<dyn Inventory> = inventory;
         Self {
             devices: Arc::new(FakeDeviceReader {

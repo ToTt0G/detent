@@ -784,6 +784,37 @@ impl FakeInstaller {
         }
     }
 
+    /// Replays the installs and rollbacks `journal` records onto the fake
+    /// PC, so a fake helper started later (e.g. for `detent undo` after
+    /// `detent install`) sees the drivers earlier runs left, as Windows
+    /// would.
+    pub fn replay(&self, journal: &crate::journal::Journal) {
+        use crate::journal::{EntryKind, ItemOutcome};
+        let Ok(mut b) = self.bound.lock() else {
+            return;
+        };
+        for e in &journal.entries {
+            match &e.kind {
+                EntryKind::Batch(batch) => {
+                    for i in &batch.items {
+                        if let (ItemOutcome::Installed { .. }, Some(after)) = (&i.outcome, &i.after)
+                        {
+                            b.entry(i.device.clone()).or_default().push(after.clone());
+                        }
+                    }
+                }
+                EntryKind::Rollback(r) if r.succeeded => {
+                    if let Some(stack) = b.get_mut(&r.device)
+                        && stack.len() >= 2
+                    {
+                        stack.pop();
+                    }
+                }
+                EntryKind::Rollback(_) => {}
+            }
+        }
+    }
+
     /// The driver the fake PC has bound to `device` now.
     #[must_use]
     pub fn bound(&self, device: &DeviceInstanceId) -> Option<InstalledDriver> {
@@ -1048,6 +1079,72 @@ mod tests {
             );
             assert!(installer.rollback(&c.device).await.is_err());
         });
+    }
+
+    #[test]
+    fn a_new_fake_pc_replays_the_journal() {
+        use crate::journal::{BatchItem, BatchRecord, ItemOutcome, Journal, RollbackRecord};
+        let s = FakeScenario::prototype();
+        let c = s.candidates[3].clone(); // I2C
+        let (_, _, first) = s.clone().into_fakes(FakeConfig::instant());
+        let staged = Staged {
+            candidate: c.id.clone(),
+            token: String::new(),
+        };
+        let before = first.bound(&c.device);
+        let after = block_on(first.install(&c, &staged)).unwrap().bound_after;
+        let mut j = Journal::default();
+        let item = |outcome, after| BatchItem {
+            device: c.device.clone(),
+            device_name: crate::device::UntrustedText::new("I2C"),
+            candidate: c.id.clone(),
+            before: before.clone(),
+            after,
+            outcome,
+            extension: Some(false),
+        };
+        let batch = j.record_batch(BatchRecord {
+            started_at: crate::journal::Timestamp(1),
+            finished_at: Some(crate::journal::Timestamp(2)),
+            restore_point: RestorePointStatus::NotRequested,
+            items: vec![
+                // A failed first attempt, then the retry that installed.
+                item(
+                    ItemOutcome::Failed {
+                        message: "0x800f0247".into(),
+                    },
+                    before.clone(),
+                ),
+                item(
+                    ItemOutcome::Installed {
+                        reboot_required: false,
+                    },
+                    after.clone(),
+                ),
+            ],
+            reboot_pending: false,
+            boot_time: None,
+        });
+        // A later helper process (e.g. `detent undo`) sees the install.
+        let (_, _, second) = s.clone().into_fakes(FakeConfig::instant());
+        second.replay(&j);
+        assert_eq!(second.bound(&c.device), after);
+        // And after a rollback, the driver it had before.
+        j.record_rollback(RollbackRecord {
+            at: crate::journal::Timestamp(3),
+            undoes: batch,
+            device: c.device.clone(),
+            device_name: crate::device::UntrustedText::new("I2C"),
+            method: crate::journal::RollbackMethod::DiRollbackDriver,
+            before: after.clone(),
+            after: before.clone(),
+            succeeded: true,
+            message: None,
+            reboot_required: false,
+        });
+        let (_, _, third) = s.into_fakes(FakeConfig::instant());
+        third.replay(&j);
+        assert_eq!(third.bound(&c.device), before);
     }
 
     #[test]
