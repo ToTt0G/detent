@@ -36,7 +36,8 @@ use std::fmt;
 use detent_core::source::{Failure, FailureKind};
 pub use source::DepotSource;
 
-/// The depot's address: `http://host:port` or `https://host[:port]`.
+/// The depot's address: `https://host[:port]`, or `http://host[:port]`
+/// only for this PC or a private network address ([`plain_http_ok`]).
 /// Nothing after the authority (no user, path, query or fragment), so every
 /// request goes to this host and port only.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -112,6 +113,11 @@ impl Endpoint {
                 .filter(|&p| p != 0)
                 .ok_or_else(|| bad("bad port"))?,
         };
+        if !https && !plain_http_ok(&host) {
+            return Err(bad(
+                "use https:// (plain http:// only for this PC or a private network address)",
+            ));
+        }
         Ok(Self { https, host, port })
     }
 
@@ -148,6 +154,28 @@ impl fmt::Display for Endpoint {
 fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
     (s.len() >= prefix.len() && s[..prefix.len()].eq_ignore_ascii_case(prefix))
         .then(|| &s[prefix.len()..])
+}
+
+/// Whether plain `http://` may be used for `host` (as [`Endpoint`] keeps
+/// it: lower case, IPv6 in brackets): `localhost` or a literal loopback,
+/// private (10/8, 172.16/12, 192.168/16), CGNAT/Tailscale (100.64/10) or
+/// IPv6 unique-local (fd00::/8) address. A name is never enough: anyone on
+/// the path could answer for it.
+#[must_use]
+pub fn plain_http_ok(host: &str) -> bool {
+    use std::net::{Ipv4Addr, Ipv6Addr};
+    if host == "localhost" {
+        return true;
+    }
+    if let Some(v6) = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')) {
+        return v6
+            .parse::<Ipv6Addr>()
+            .is_ok_and(|a| a.is_loopback() || a.octets()[0] == 0xfd);
+    }
+    host.parse::<Ipv4Addr>().is_ok_and(|a| {
+        let [o0, o1, ..] = a.octets();
+        a.is_loopback() || a.is_private() || (o0 == 100 && (64..128).contains(&o1))
+    })
 }
 
 /// A pairing request: the depot and its one-time code.
@@ -315,16 +343,16 @@ mod tests {
 
     #[test]
     fn endpoints_are_host_and_port_only() {
-        let e = Endpoint::parse("http://depot.tail1234.ts.net:8740/").unwrap();
-        assert_eq!(e.base(), "http://depot.tail1234.ts.net:8740");
-        assert_eq!(e.host(), "depot.tail1234.ts.net");
+        let e = Endpoint::parse("https://drivers.example.org/").unwrap();
+        assert_eq!(e.base(), "https://drivers.example.org:443");
+        assert_eq!(e.host(), "drivers.example.org");
         assert_eq!(
-            Endpoint::parse("HTTP://Server").unwrap().base(),
-            "http://server:8740"
+            Endpoint::parse("HTTPS://Server:8443").unwrap().base(),
+            "https://server:8443"
         );
         assert_eq!(
-            Endpoint::parse("https://server").unwrap().base(),
-            "https://server:443"
+            Endpoint::parse("HTTP://192.168.1.20").unwrap().base(),
+            "http://192.168.1.20:8740"
         );
         assert_eq!(
             Endpoint::parse("http://100.64.0.7:9000")
@@ -339,6 +367,14 @@ mod tests {
         for bad in [
             "server:8740",
             "ftp://server",
+            // Plain http only for this PC or a private address.
+            "http://server",
+            "http://drivers.example.org:8740",
+            "http://depot.tail1234.ts.net",
+            "http://8.8.8.8",
+            "http://172.32.0.1",
+            "http://100.128.0.1",
+            "http://[2001:db8::1]",
             "http://",
             "http://user@server",
             "http://server/path",
@@ -356,6 +392,37 @@ mod tests {
     }
 
     #[test]
+    fn plain_http_only_for_this_pc_and_private_addresses() {
+        for ok in [
+            "localhost",
+            "127.0.0.1",
+            "10.1.2.3",
+            "172.16.0.1",
+            "172.31.255.255",
+            "192.168.0.10",
+            "100.64.0.1",
+            "100.127.255.254",
+            "[::1]",
+            "[fd7a:115c:a1e0::1]",
+        ] {
+            assert!(plain_http_ok(ok), "{ok}");
+        }
+        for no in [
+            "server",
+            "localhost.example.org",
+            "8.8.8.8",
+            "172.15.0.1",
+            "100.63.0.1",
+            "100.128.0.1",
+            "192.169.0.1",
+            "[2001:db8::1]",
+            "[fe80::1]",
+        ] {
+            assert!(!plain_http_ok(no), "{no}");
+        }
+    }
+
+    #[test]
     fn tokens_are_visible_ascii() {
         assert!(valid_token("dt_abc-123.XYZ"));
         assert!(!valid_token(""));
@@ -367,15 +434,20 @@ mod tests {
 
     #[test]
     fn pair_links_and_url_code_pairs() {
-        let l =
-            PairLink::parse("detent://pair?url=http%3A%2F%2Fdepot%3A8740&code=K7Q2-9XPM").unwrap();
-        assert_eq!(l.endpoint.base(), "http://depot:8740");
+        let l = PairLink::parse("detent://pair?url=https://drivers.example.org&code=K7Q2-9XPM")
+            .unwrap();
+        assert_eq!(l.endpoint.base(), "https://drivers.example.org:443");
         assert_eq!(l.code, "K7Q2-9XPM");
-        let l = PairLink::parse("  http://depot:8740   K7Q2-9XPM ").unwrap();
+        let l = PairLink::parse("detent://pair?url=http%3A%2F%2F10.0.0.5%3A8740&code=K7Q2-9XPM")
+            .unwrap();
+        assert_eq!(l.endpoint.base(), "http://10.0.0.5:8740");
+        let l = PairLink::parse("  https://depot   K7Q2-9XPM ").unwrap();
         assert_eq!(l.code, "K7Q2-9XPM");
+        // A public name over plain http is refused.
+        assert!(PairLink::parse("detent://pair?url=http://depot&code=K7Q2").is_err());
         assert!(PairLink::parse("detent://pair?url=http%3A%2F%2Fdepot").is_err());
         assert!(PairLink::parse("detent://open").is_err());
-        assert!(PairLink::parse("detent://pair?url=http://depot&code=a%20b").is_err());
+        assert!(PairLink::parse("detent://pair?url=https://depot&code=a%20b").is_err());
         assert!(PairLink::parse("detent://pair?url=%ZZ&code=x").is_err());
         assert!(PairLink::parse("http://depot").is_err());
         assert!(PairLink::parse("http://depot a b").is_err());

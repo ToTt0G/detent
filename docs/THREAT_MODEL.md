@@ -322,7 +322,9 @@ trusted no more than a driver pack.
   the helper's window first** (`Let Detent install drivers from this driver
   server?`, with who asked); a new token for the same server (pairing
   again) and clearing need no approval. The address must be
-  `http(s)://host[:port]` and nothing else; the token visible ASCII, at
+  `https://host[:port]` and nothing else (plain `http://` only for this PC
+  or a literal private, CGNAT or unique-local address; a name over plain
+  http could be answered by anyone on the path); the token visible ASCII, at
   most 512 bytes. The log records the address, never the token, and
   `DepotLogin`'s `Debug` leaves the token out.
 - **Requests are narrowed** (`InstallDepotDriver { offer_id, bundle_sha256,
@@ -331,7 +333,8 @@ trusted no more than a driver pack.
   device, the requested hardware id, and, when the request carried one, the
   same bundle hash; then policy runs on what the helper built, not on what
   the caller said. A withdrawn or changed offer is "no longer offered".
-- **Network**: the configured host and port only; redirects are refused,
+- **Network**: the configured host and port only, TLS checked against the
+  system's roots; redirects are refused,
   JSON answers are capped at 8 MiB, bundles at 4 GiB and must have exactly
   the size and SHA-256 the offer gave.
 - **Bundles** are untrusted archives, unpacked into the admin-only staging

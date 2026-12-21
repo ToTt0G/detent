@@ -751,7 +751,7 @@ fn a_new_driver_server_is_confirmed_a_new_token_and_clearing_are_not() {
         })
     };
     // Declined: nothing stored.
-    let r = c.set_depot(login("http://Depot/", "t1"));
+    let r = c.set_depot(login("https://Depot/", "t1"));
     assert!(
         matches!(r, Err(ClientError::Helper(ref x)) if x.code == ErrorCode::Declined),
         "{r:?}"
@@ -759,24 +759,25 @@ fn a_new_driver_server_is_confirmed_a_new_token_and_clearing_are_not() {
     assert_eq!(e.helper.svc.depot.url(), None);
     // Approved: stored in canonical form; the window named the server.
     assert_eq!(
-        c.set_depot(login("http://Depot/", "t1"))
+        c.set_depot(login("https://Depot/", "t1"))
             .unwrap()
             .as_deref(),
-        Some("http://depot:8740")
+        Some("https://depot:443")
     );
     let shown = e.script.shown();
     assert_eq!(shown[1].action, Action::TrustDepot);
-    assert_eq!(shown[1].lines[0].device.as_str(), "http://depot:8740");
+    assert_eq!(shown[1].lines[0].device.as_str(), "https://depot:443");
     assert!(shown[1].body().contains("command line"));
     // Pairing again with the same server: no window.
-    c.set_depot(login("http://depot:8740", "t2")).unwrap();
+    c.set_depot(login("https://depot", "t2")).unwrap();
     assert_eq!(e.script.shown().len(), 2);
     // Bad addresses and tokens are refused before any window.
     for (url, token) in [
-        ("http://depot/v1", "t"),
+        ("https://depot/v1", "t"),
+        ("http://depot", "t"),
         ("ftp://depot", "t"),
-        ("http://user@depot", "t"),
-        ("http://other", "bad token"),
+        ("https://user@depot", "t"),
+        ("https://other", "bad token"),
     ] {
         let r = c.set_depot(login(url, token));
         assert!(

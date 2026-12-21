@@ -278,7 +278,7 @@ mod tests {
         s.sources.driver_packs = true;
         s.sources.catalog = true;
         s.pair_depot(crate::settings::DepotSettings {
-            url: "http://depot:8740".into(),
+            url: "https://depot:443".into(),
             token: "t".into(),
             device_id: "pc".into(),
             name: String::new(),

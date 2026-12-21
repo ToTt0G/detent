@@ -128,9 +128,11 @@ Your own driver server (docs/DEPOT.md) keeps drivers for your PCs; Detent
 asks it alongside Windows Update.
 
 - `pair <link>` takes the `detent://pair?url=…&code=…` link the server
-  printed, or its address and code (`detent depot pair http://<server>:8740
-  ABCD-1234`). The code works once. Detent's helper then asks you, in its
-  own window, to allow the server; declining pairs nothing (exit 4). Pairing
+  printed, or its address and code (`detent depot pair https://<server>
+  ABCD-1234`). The address must be `https://`; plain `http://` is accepted
+  only for this PC or a private network address (10/8, 172.16/12,
+  192.168/16, 100.64/10, fd00::/8). The code works once. Detent's helper
+  then asks you, in its own window, to allow the server; declining pairs nothing (exit 4). Pairing
   turns the Update Catalog, NVIDIA and driver packs off in the settings file
   (the server covers them; turn them back on there or in the app) and sets up
   notifications (below). The helper keeps its own copy of the server and its

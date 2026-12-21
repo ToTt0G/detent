@@ -293,9 +293,10 @@ impl DepotStore for TrustedDepot {
     fn replace(&self, login: Option<DepotLogin>) -> Result<(), String> {
         let source = match &login {
             Some(l) => {
-                write_private(&self.file, &login_json(l))?;
+                let (_, l) = checked(l)?;
+                write_private(&self.file, &login_json(&l))?;
                 Some(
-                    self.build(l)
+                    self.build(&l)
                         .ok_or("The driver server's address is not valid.")?,
                 )
             }
@@ -438,12 +439,18 @@ mod tests {
 
     #[test]
     fn logins_are_checked_and_canonical() {
-        let (_, l) = checked(&login("HTTP://Depot/", "tok")).unwrap();
-        assert_eq!(l.url, "http://depot:8740");
-        assert!(checked(&login("http://depot/path", "tok")).is_err());
+        let (_, l) = checked(&login("HTTPS://Depot/", "tok")).unwrap();
+        assert_eq!(l.url, "https://depot:443");
+        // Plain http only for this PC or a private address.
+        assert!(checked(&login("http://depot", "tok")).is_err());
+        assert_eq!(
+            checked(&login("http://192.168.1.2", "tok")).unwrap().1.url,
+            "http://192.168.1.2:8740"
+        );
+        assert!(checked(&login("https://depot/path", "tok")).is_err());
         assert!(checked(&login("file://depot", "tok")).is_err());
-        assert!(checked(&login("http://depot", "a\nb")).is_err());
-        assert!(checked(&login("http://depot", "")).is_err());
+        assert!(checked(&login("https://depot", "a\nb")).is_err());
+        assert!(checked(&login("https://depot", "")).is_err());
     }
 
     #[test]
@@ -452,8 +459,8 @@ mod tests {
         let target = Target::for_system(Some(26100), Some(false), None);
         let d = TrustedDepot::open(&dir, target.clone(), dir.join("staging"));
         assert_eq!(d.url(), None);
-        d.replace(Some(login("http://depot:8740", "tok"))).unwrap();
-        assert_eq!(d.url().as_deref(), Some("http://depot:8740"));
+        d.replace(Some(login("https://depot", "tok"))).unwrap();
+        assert_eq!(d.url().as_deref(), Some("https://depot:443"));
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
@@ -465,7 +472,7 @@ mod tests {
         }
         // A new helper reads it back.
         let again = TrustedDepot::open(&dir, target.clone(), dir.join("staging"));
-        assert_eq!(again.url().as_deref(), Some("http://depot:8740"));
+        assert_eq!(again.url().as_deref(), Some("https://depot:443"));
         assert_eq!(read_login(&dir).unwrap().token, "tok");
         d.replace(None).unwrap();
         assert!(!dir.join(DEPOT_FILE).exists());

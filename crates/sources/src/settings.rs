@@ -409,7 +409,7 @@ mod tests {
 
     fn depot() -> DepotSettings {
         DepotSettings {
-            url: "http://depot:8740".into(),
+            url: "https://depot:443".into(),
             token: "tok".into(),
             device_id: "pc-1".into(),
             name: "Home".into(),
