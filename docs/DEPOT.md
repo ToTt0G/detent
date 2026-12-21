@@ -169,19 +169,140 @@ changes **and** the new bundles are ready.
 
 ## Running it
 
-- **Container:** `deploy/depot/` holds the Dockerfile and `compose.yaml`, with
-  one volume (`/data`). The container listens on port 8740 and holds the
-  SQLite file, the shelf, torrent state and `depot.toml`.
-- **On a home server:** run the Compose file (or deploy it with a tool such
-  as Dokploy), with a data folder on a big disk and the port bound to the
-  server's Tailscale address only. The status page is at
-  `http://<server>:8740/`.
-- **Torrent:** `librqbit` (Apache-2.0) with selective files.
-  - Upload is capped at 1 MB/s.
-  - Each file seeds until it reaches a 1.0 ratio or 24 h, whichever comes
-    first.
-  - The peer port is configurable and DHT is on.
-  - The depot seeds only files it holds.
+The depot is one program, `detent-depot`, with one data folder: `depot.toml`
+(optional settings), `depot.sqlite`, the shelf (`shelf/`), each source's
+working files (`upstreams/`) and the status page's `admin-token`. Run it on
+a machine that is on your tailnet, with the data folder on a disk with room
+for the shelf (100 GB by default).
+
+### With Docker Compose
+
+`deploy/depot/` holds a Dockerfile (Rust build, Debian slim runtime,
+non-root user, one `/data` volume) and `compose.yaml`. Compose publishes
+port 8740 on the address you give it, which should be the server's
+Tailscale address:
+
+```sh
+cd deploy/depot
+mkdir -p /var/lib/detent-depot        # any folder on a big disk
+cat > .env <<EOF
+DEPOT_BIND_IP=$(tailscale ip -4)
+DEPOT_DATA=/var/lib/detent-depot
+DEPOT_UID=$(id -u)
+DEPOT_GID=$(id -g)
+EOF
+docker compose up -d --build
+docker compose logs -f            # Ctrl-C stops following, not the depot
+```
+
+The first build takes a while: it compiles the server at the lowest CPU
+priority, two jobs at a time (the `CARGO_BUILD_JOBS` build argument changes
+that). Then:
+
+```sh
+docker compose exec depot detent-depot status     # sources, PCs, shelf, and the status page's admin link
+docker compose exec depot detent-depot pair       # a pairing code and link
+docker compose exec depot detent-depot devices list
+docker compose exec depot detent-depot devices revoke <id>
+docker compose exec depot detent-depot reindex sdio
+```
+
+To update, or to pick up sources added since the last build, run
+`git pull && docker compose up -d --build`. After editing
+`<data>/depot.toml`, run `docker compose restart`.
+
+Torrent peers use port 8741. By default it is published on the Tailscale
+address too, so the depot only makes outgoing peer connections (it still
+seeds over those). To accept incoming peers, set `DEPOT_PEER_BIND_IP=0.0.0.0`
+in `.env` and forward the port on your router. If you change `peer_port` in
+`depot.toml`, change the port mapping in `compose.yaml` to match.
+
+### Without Docker
+
+```sh
+cargo build --release -p detent-depot
+./target/release/detent-depot --data /var/lib/detent-depot serve
+```
+
+It binds the machine's Tailscale address (the first `100.64.0.0/10`
+address on any interface), or `127.0.0.1` without one. `bind` in
+`depot.toml` (or `--bind`) chooses another address; `0.0.0.0` and `::` are
+refused unless `allow_any_address = true`. The admin commands above work
+the same way, e.g. `detent-depot --data /var/lib/detent-depot status`. They use
+the database directly, so they work while the server runs.
+
+### The status page
+
+`http://<server>:8740/` shows the sources (offers, last index, last
+error), the paired PCs (last seen, ready and pending drivers), the shelf
+and the torrent's rates. Its "Pair a PC" button shows a pairing code, its
+link and a QR code.
+
+The page needs the admin token, made at first start and kept in
+`<data>/admin-token`. `detent-depot status` prints the admin link,
+`http://<server>:8740/?admin=<token>`. Opening it once stores the token as
+an `HttpOnly`, `SameSite=Strict` cookie in that browser and drops it from
+the address bar. The page is served only on the depot's own address
+(Tailscale or loopback). Treat the link like a password; to replace the
+token, delete `<data>/admin-token` and restart.
+
+### Settings (`<data>/depot.toml`)
+
+Every key is optional; unknown keys are an error.
+
+```toml
+name = "Home depot"
+# bind = "100.101.102.103"   # default: the Tailscale address, else 127.0.0.1
+port = 8740
+# url = "https://depot.example.ts.net"   # the address PCs use, for pairing links
+allow_any_address = false
+shelf_quota_gb = 100
+bundle_grace_days = 14
+
+[torrent]
+upload_limit_kib = 1024      # KiB/s
+seed_hours = 24
+seed_ratio = 1.0
+peer_port = 8741
+
+[upstreams.intel]            # any of sdio, catalog, nvidia, amd, intel, dell, hp, lenovo
+enabled = true
+store = false                # Intel's default: PCs see its drivers but fetch them from Intel
+# refresh_hours = 24
+```
+
+### Torrent
+
+- `librqbit` (Apache-2.0) with selective files.
+- Upload is capped at 1 MB/s.
+- Each file seeds until it reaches a 1.0 ratio or 24 h, whichever comes
+  first.
+- The peer port is configurable and DHT is on.
+- The depot seeds only files it holds.
+
+### How the depot decides
+
+- **Matching.** An offer matches a device when it lists one of the
+  device's hardware or compatible ids (the most specific one it lists sets
+  the match rank) and one of its OS ranges fits the PC's architecture and
+  build. Firmware is left out unless the PC asks for it.
+- **Ranking** uses `detent_core::policy`, the PC's own code: per device, at
+  most one function driver and one extension, each newer than what is
+  installed. The depot cannot check signatures (the PC does), so it ranks
+  every offer as attestation-signed. When policy finds two offers equal,
+  the Microsoft Update Catalog wins, then the device vendor's source, then
+  SDIO packs, lower SDIO score first.
+- **What it can deliver comes first.** The best offer is chosen among
+  those the depot may store. A source whose payloads it does not store
+  (Intel by default) is shown, as unavailable, only for devices nothing
+  else covers.
+- **The feed.** A PC's generation goes up whenever its set of ready
+  drivers changes; `new_since` lists the drivers that became ready after
+  the generation the PC last saw.
+- **Fetching** runs two downloads at a time per source and re-hashes every
+  bundle. A failed fetch is retried after 1 h, 2 h, 4 h and so on, up to a
+  day. After three failures the PC sees the driver as unavailable, with
+  the error, until a retry works.
 
 ## Code
 
