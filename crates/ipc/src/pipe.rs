@@ -256,35 +256,69 @@ mod win {
         if r.is_err() {
             return None;
         }
-        let s = sid_string(owner);
+        let s = if owner.is_invalid() {
+            None
+        } else {
+            sid_string(owner)
+        };
         // SAFETY: allocated by GetSecurityInfo.
         let _ = unsafe { LocalFree(Some(HLOCAL(sd.0))) };
         s
     }
 
     fn integrity_rid(pid: u32) -> Option<u32> {
-        // SAFETY: plain calls; every handle is closed by OwnedHandle.
+        // SAFETY: plain Win32 calls; every handle is closed by OwnedHandle;
+        // `buf` is 8-byte aligned for TOKEN_MANDATORY_LABEL and every pointer
+        // and length is checked before dereferencing.
         unsafe {
             let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
             let process = OwnedHandle::from_raw_handle(process.0);
             let mut token = HANDLE::default();
             OpenProcessToken(HANDLE(process.as_raw_handle()), TOKEN_QUERY, &raw mut token).ok()?;
             let token = OwnedHandle::from_raw_handle(token.0);
-            let mut buf = vec![0u8; 256];
+            let mut buf = [0u64; 32];
             let mut len = 0u32;
             GetTokenInformation(
                 HANDLE(token.as_raw_handle()),
                 TokenIntegrityLevel,
                 Some(buf.as_mut_ptr().cast()),
-                u32::try_from(buf.len()).ok()?,
+                u32::try_from(size_of_val(&buf)).ok()?,
                 &raw mut len,
             )
             .ok()?;
+            if (len as usize) < size_of::<TOKEN_MANDATORY_LABEL>() {
+                return None;
+            }
             let label = &*buf.as_ptr().cast::<TOKEN_MANDATORY_LABEL>();
             let sid = label.Label.Sid;
-            let count = *GetSidSubAuthorityCount(sid);
-            let last = u32::from(count.checked_sub(1)?);
-            Some(*GetSidSubAuthority(sid, last))
+            if sid.is_invalid() {
+                return None;
+            }
+            let count_ptr = GetSidSubAuthorityCount(sid);
+            if count_ptr.is_null() {
+                return None;
+            }
+            let last = u32::from((*count_ptr).checked_sub(1)?);
+            let sub_ptr = GetSidSubAuthority(sid, last);
+            if sub_ptr.is_null() {
+                return None;
+            }
+            Some(*sub_ptr)
+        }
+    }
+
+    /// Converts a Win32-facility HRESULT (`0x8007xxxx`) into its raw OS error
+    /// code, preserving non-Win32 HRESULTs intact.
+    #[allow(
+        clippy::needless_pass_by_value,
+        reason = "used as map_err(win32_error)"
+    )]
+    fn win32_error(e: windows::core::Error) -> io::Error {
+        let hr = e.code().0.cast_unsigned();
+        if (hr >> 16) & 0x1FFF == 7 {
+            io::Error::from_raw_os_error((hr & 0xFFFF).cast_signed())
+        } else {
+            io::Error::other(e)
         }
     }
 
@@ -332,8 +366,7 @@ mod win {
         };
         // SAFETY: `info` is fully initialized with cbSize set; the strings it
         // points to are NUL-terminated and outlive the call.
-        unsafe { ShellExecuteExW(&raw mut info) }
-            .map_err(|e| io::Error::from_raw_os_error(e.code().0 & 0xFFFF))?;
+        unsafe { ShellExecuteExW(&raw mut info) }.map_err(win32_error)?;
         if info.hProcess.is_invalid() {
             return Err(io::Error::other("Windows started no helper process"));
         }
@@ -387,7 +420,7 @@ mod win {
                 &raw mut info,
             )
         }
-        .map_err(|e| io::Error::from_raw_os_error(e.code().0 & 0xFFFF))?;
+        .map_err(win32_error)?;
         // SAFETY: CreateProcessW succeeded, so both handles are valid and
         // ours; the thread handle is not needed.
         unsafe {

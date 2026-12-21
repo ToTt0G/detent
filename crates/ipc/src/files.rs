@@ -64,8 +64,19 @@ pub fn read_capped(path: &Path) -> Result<String, String> {
 
 // ------------------------------------------------------------ pack folders
 
+fn has_control_or_bidi(s: &str) -> bool {
+    s.chars().any(|c| {
+        c.is_control()
+            || matches!(
+                c,
+                '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}'
+            )
+    })
+}
+
 /// Whether `p` is a plain local folder path: `X:\...`, absolute, with no
-/// `..`, not a UNC, device (`\\.\`) or verbatim (`\\?\`) path. Network
+/// `..` or `.`, not a UNC, device (`\\.\`) or verbatim (`\\?\`) path, and
+/// free of control/bidi characters or alternate data streams. Network
 /// folders are refused: their content can change between check and use,
 /// and reading them as an administrator is not what anyone expects.
 #[must_use]
@@ -76,16 +87,28 @@ pub fn local_folder_ok(p: &Path) -> bool {
         && b[0].is_ascii_alphabetic()
         && b[1] == b':'
         && (b[2] == b'\\' || b[2] == b'/');
-    if !drive || s.len() > 260 {
+    if !drive || s.len() > 260 || has_control_or_bidi(&s) {
+        return false;
+    }
+    if s[2..].contains([':', '*', '?', '"', '<', '>', '|']) {
         return false;
     }
     // On Windows also check what the path parser sees.
     let parsed_ok = p.components().all(|c| match c {
         Component::Prefix(px) => matches!(px.kind(), Prefix::Disk(_)),
-        Component::ParentDir => false,
-        Component::RootDir | Component::CurDir | Component::Normal(_) => true,
+        Component::ParentDir | Component::CurDir => false,
+        Component::RootDir | Component::Normal(_) => true,
     });
-    parsed_ok && !s.split(['\\', '/']).any(|part| part == "..")
+    parsed_ok && !s.split(['\\', '/']).any(|part| part == ".." || part == ".")
+}
+
+fn normalize_folder_key(p: &Path) -> String {
+    let s = p.to_string_lossy();
+    let parts = s
+        .split(['\\', '/'])
+        .filter(|seg| !seg.is_empty())
+        .map(str::to_lowercase);
+    parts.collect::<Vec<_>>().join("\\")
 }
 
 /// The folders of `folders` that are [`local_folder_ok`], without
@@ -115,13 +138,7 @@ pub fn clean_pack_folders<I: IntoIterator<Item = PathBuf>>(folders: I) -> Vec<Pa
 /// Whether two folder paths name the same folder (Windows paths ignore case).
 #[must_use]
 pub fn same_folder(a: &Path, b: &Path) -> bool {
-    let norm = |p: &Path| {
-        p.to_string_lossy()
-            .replace('/', "\\")
-            .trim_end_matches('\\')
-            .to_lowercase()
-    };
-    norm(a) == norm(b)
+    normalize_folder_key(a) == normalize_folder_key(b)
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -130,10 +147,13 @@ struct PackFoldersFile {
     folders: Vec<PathBuf>,
 }
 
-/// The list from `pack-folders.json`'s text: empty for anything unreadable.
+/// The list from `pack-folders.json`'s text: empty for anything unreadable
+/// or from an unknown schema version.
 #[must_use]
 pub fn parse_pack_folders(text: &str) -> Vec<PathBuf> {
     serde_json::from_str::<PackFoldersFile>(text)
+        .ok()
+        .filter(|f| f.version == 1)
         .map(|f| clean_pack_folders(f.folders))
         .unwrap_or_default()
 }
@@ -278,7 +298,10 @@ impl BackupManifest {
             id: self.id.clone(),
             at: self.at,
             drivers: self.drivers.len(),
-            bytes: self.drivers.iter().map(|d| d.bytes).sum(),
+            bytes: self
+                .drivers
+                .iter()
+                .fold(0u64, |acc, d| acc.saturating_add(d.bytes)),
         }
     }
 }
@@ -294,16 +317,34 @@ pub struct BackupInfo {
     pub bytes: u64,
 }
 
-/// Whether `s` is a plain file or folder name (no separators, no `..`).
+/// Whether `s` is a plain file or folder name safe on Windows (no separators,
+/// no `..`, no control/bidi/invalid chars, no trailing dots/spaces, no
+/// reserved device names).
 #[must_use]
 pub fn plain_name(s: &str) -> bool {
-    !s.is_empty() && s.len() <= 200 && s != "." && s != ".." && !s.contains(['\\', '/', ':', '\0'])
+    const RESERVED: [&str; 22] = [
+        "con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8",
+        "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
+    ];
+    if s.is_empty()
+        || s.len() > 200
+        || s == "."
+        || s == ".."
+        || s.starts_with(' ')
+        || s.ends_with(['.', ' '])
+        || has_control_or_bidi(s)
+        || s.contains(['\\', '/', ':', '*', '?', '"', '<', '>', '|'])
+    {
+        return false;
+    }
+    let stem = s.split('.').next().unwrap_or(s).to_ascii_lowercase();
+    !RESERVED.contains(&stem.as_str())
 }
 
 /// Reads one backup's manifest from `data_dir`.
 ///
 /// # Errors
-/// Missing, unreadable, or naming files outside its folder.
+/// Missing, unreadable, unknown schema version, or naming files outside its folder.
 pub fn read_backup(data_dir: &Path, id: &BackupId) -> Result<BackupManifest, String> {
     let path = data_dir
         .join(BACKUPS_DIR)
@@ -311,6 +352,13 @@ pub fn read_backup(data_dir: &Path, id: &BackupId) -> Result<BackupManifest, Str
         .join(BACKUP_MANIFEST);
     let m: BackupManifest = serde_json::from_str(&read_capped(&path)?)
         .map_err(|e| format!("{}: {e}", path.display()))?;
+    if m.version != 1 {
+        return Err(format!(
+            "{} uses unsupported backup schema version {}",
+            path.display(),
+            m.version
+        ));
+    }
     if &m.id != id {
         return Err(format!("{} names another backup", path.display()));
     }
@@ -359,6 +407,10 @@ mod tests {
             r"\\?\C:\SDIO",
             r"\\.\C:\SDIO",
             r"C:\SDIO\..\Windows",
+            r"C:\SDIO\.",
+            r"C:\SDIO:stream",
+            "C:\\SDIO\nfake",
+            "C:\\SDIO\u{202e}evil",
             r"SDIO",
             r"C:SDIO",
             "",
@@ -366,6 +418,10 @@ mod tests {
         ] {
             assert!(!local_folder_ok(Path::new(bad)), "{bad}");
         }
+        assert!(same_folder(
+            Path::new(r"C:\SDIO\\packs"),
+            Path::new("c:/sdio/packs/")
+        ));
     }
 
     #[test]
@@ -410,7 +466,9 @@ mod tests {
         }
         assert!(serde_json::from_str::<BackupId>(r#""..\\..""#).is_err());
         assert!(plain_name("oem12"));
-        for bad in ["..", "a\\b", "a/b", "C:x", ""] {
+        for bad in [
+            "..", ".", "a\\b", "a/b", "C:x", "con", "NUL.inf", "oem1.", "oem1 ", "a\nb", "",
+        ] {
             assert!(!plain_name(bad), "{bad}");
         }
     }

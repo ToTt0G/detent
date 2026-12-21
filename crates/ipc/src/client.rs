@@ -750,11 +750,17 @@ impl Session {
                         self.reject(Control::Dequeue(id), ActionError::UnknownItem);
                         continue;
                     };
-                    if let Some(item) = install_item_for_id(&id) {
-                        wanted.retain(|w| *w != item);
-                    }
                     self.items[pos].state = ItemState::Cancelled;
                     self.items[pos].failure_action = None;
+                    if let Some(item) = install_item_for_id(&id) {
+                        let still_needed = self.items.iter().any(|i| {
+                            !matches!(i.state, ItemState::Cancelled)
+                                && install_item_for_id(&i.id).as_ref() == Some(&item)
+                        });
+                        if !still_needed {
+                            wanted.retain(|w| *w != item);
+                        }
+                    }
                     let view = self.items[pos].clone();
                     self.emit(BatchEvent::Item(view));
                     if wanted.is_empty() {
@@ -1030,7 +1036,19 @@ impl Connector for PipeConnector {
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             match crate::pipe::connect(&self.pipe, Duration::from_secs(1)) {
-                Ok(_) => return Ok(()),
+                Ok(file) => {
+                    if !test {
+                        let id = crate::pipe::server_identity(&file);
+                        if !id.is_elevated() {
+                            return Err(ClientError::Launch(format!(
+                                "the program serving Detent's helper pipe (process {}) is not \
+                                 running as administrator, so it is not Detent's helper",
+                                id.pid
+                            )));
+                        }
+                    }
+                    return Ok(());
+                }
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                 Err(e) => return Err(ClientError::Launch(e.to_string())),
             }
