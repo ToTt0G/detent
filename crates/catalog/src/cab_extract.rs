@@ -301,7 +301,14 @@ struct ParsedCab {
     total_bytes: u64,
 }
 
-fn parse_cabinet(r: &mut (impl Read + Seek), cab: &Path) -> Result<ParsedCab, SourceError> {
+/// Parses the headers of `cab`, keeping the file entries whose normalised
+/// name (`/` separators, lower case) `select` accepts. Every entry's name is
+/// checked either way; overlaps are refused among the kept ones.
+fn parse_cabinet(
+    r: &mut (impl Read + Seek),
+    cab: &Path,
+    select: &dyn Fn(&str) -> bool,
+) -> Result<ParsedCab, SourceError> {
     let bad = |msg: &dyn std::fmt::Display| SourceError::Archive {
         path: cab.to_owned(),
         message: msg.to_string(),
@@ -371,6 +378,7 @@ fn parse_cabinet(r: &mut (impl Read + Seek), cab: &Path) -> Result<ParsedCab, So
     r.seek(SeekFrom::Start(u64::from(first_file_offset)))
         .map_err(|e| bad(&e))?;
     let mut total_bytes: u64 = 0;
+    let mut kept = 0usize;
     let mut seen_names = HashSet::with_capacity(num_files);
     for _ in 0..num_files {
         let uncompressed_size = read_u32_le(r).map_err(|e| bad(&e))?;
@@ -394,6 +402,10 @@ fn parse_cabinet(r: &mut (impl Read + Seek), cab: &Path) -> Result<ParsedCab, So
         let folder = folders
             .get_mut(folder_index)
             .ok_or_else(|| bad(&"cabinet file entry folder index out of bounds"))?;
+        if !select(&norm(&name)) {
+            continue;
+        }
+        kept += 1;
         total_bytes = total_bytes.saturating_add(u64::from(uncompressed_size));
         if total_bytes > MAX_EXTRACT_BYTES {
             return Err(bad(&"cabinet is implausibly large"));
@@ -426,7 +438,7 @@ fn parse_cabinet(r: &mut (impl Read + Seek), cab: &Path) -> Result<ParsedCab, So
     Ok(ParsedCab {
         data_reserve,
         folders,
-        total_files: num_files,
+        total_files: kept,
         total_bytes,
     })
 }
@@ -561,9 +573,22 @@ pub(crate) fn extract_cab(
     progress: &dyn Fn(u64, u64),
     cancel: &AtomicBool,
 ) -> Result<usize, SourceError> {
+    extract_cab_matching(cab, &|_| true, dest, progress, cancel)
+}
+
+/// Extracts the files of the cabinet `cab` whose normalised name `select`
+/// accepts into a fresh `dest`; the others are decoded only as far as a
+/// selected file needs, and never written.
+pub(crate) fn extract_cab_matching(
+    cab: &Path,
+    select: &dyn Fn(&str) -> bool,
+    dest: &Path,
+    progress: &dyn Fn(u64, u64),
+    cancel: &AtomicBool,
+) -> Result<usize, SourceError> {
     let file = fs::File::open(cab).map_err(|e| SourceError::io(cab, e))?;
     let mut reader = BufReader::new(file);
-    let parsed = parse_cabinet(&mut reader, cab)?;
+    let parsed = parse_cabinet(&mut reader, cab, select)?;
     let total_files = parsed.total_files;
     let total_bytes = parsed.total_bytes;
 

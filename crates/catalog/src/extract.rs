@@ -167,6 +167,21 @@ pub fn extract_cab(
     crate::cab_extract::extract_cab(cab, dest, progress, cancel)
 }
 
+/// Extracts the files of the cabinet `cab` whose name `select` accepts (it
+/// sees the name with `/` separators, lower case) into a fresh `dest`.
+/// Overlapping entries are refused only among the selected files, so one
+/// file can be read from a cabinet that stores others overlapping (WiX
+/// Burn's UX container does). Returns the number of files written.
+pub fn extract_cab_matching(
+    cab: &Path,
+    select: &dyn Fn(&str) -> bool,
+    dest: &Path,
+    progress: &dyn Fn(u64, u64),
+    cancel: &AtomicBool,
+) -> Result<usize, SourceError> {
+    crate::cab_extract::extract_cab_matching(cab, select, dest, progress, cancel)
+}
+
 /// A reader over `inner` that starts at `base` (the 7z archive inside an EXE).
 #[derive(Debug)]
 pub struct OffsetReader<R> {
@@ -762,6 +777,24 @@ pub(crate) mod tests {
             )
             .is_err()
         );
+        // Selecting one of the overlapping files reads it alone.
+        assert_eq!(
+            extract_cab_matching(
+                &ov_path,
+                &|n| n == "bye.txt",
+                &dir.join("ov-one"),
+                &|_, _| {},
+                &AtomicBool::new(false)
+            )
+            .unwrap(),
+            1
+        );
+        assert_eq!(
+            fs::read(dir.join("ov-one").join("bye.txt")).unwrap(),
+            // 16 bytes from offset 0, where the crafted entry now points.
+            b"Hello, world!\r\nS"
+        );
+        assert!(!dir.join("ov-one").join("hi.txt").exists());
         let _ = fs::remove_dir_all(dir);
     }
 
