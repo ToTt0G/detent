@@ -607,6 +607,64 @@ pub(crate) mod builder {
             off
         }
 
+        /// Appends one parsed INF the way `Driverpack::genindex` /
+        /// `indexinf` store it; `cats` are the OSAttr values of its catalogs.
+        pub(crate) fn add_inf(
+            &mut self,
+            path: &[u8],
+            name: &[u8],
+            inf: &crate::inf::InfIndex,
+            cats: &[Option<Vec<u8>>; field::COUNT],
+        ) {
+            let mut opt = |v: &Option<Vec<u8>>| v.as_deref().map_or(0, |v| self.str(v));
+            let fields = std::array::from_fn(|n| opt(&inf.fields[n]));
+            let cats = std::array::from_fn(|n| opt(&cats[n]));
+            let inf_index = u32::try_from(self.infs.len()).expect("small");
+            let infpath = self.str(path);
+            let inffilename = self.str(name);
+            self.infs.push(InfRec {
+                infpath,
+                inffilename,
+                fields,
+                cats,
+                version: inf.version,
+                infsize: inf.size,
+                infcrc: inf.crc,
+            });
+            for m in &inf.manufacturers {
+                let manufacturer = self.str(&m.name);
+                let names: Vec<u32> = m.sections.iter().map(|s| self.str(s)).collect();
+                let sections = self.ints(&names);
+                let manufacturer_index = u32::try_from(self.manufs.len()).expect("small");
+                self.manufs.push(ManufRec {
+                    inffile_index: inf_index,
+                    manufacturer,
+                    sections,
+                    sections_n: i32::try_from(names.len()).expect("small"),
+                });
+                for model in &m.models {
+                    let desc_index = u32::try_from(self.descs.len()).expect("small");
+                    let rec = DescRec {
+                        manufacturer_index,
+                        sect_pos: i32::try_from(model.sect_pos).expect("small"),
+                        desc: self.str(&model.desc),
+                        install: self.str(&model.install),
+                        install_picked: self.str(&model.install_picked),
+                        feature: model.feature,
+                    };
+                    self.descs.push(rec);
+                    for (pos, id) in model.hwids.iter().enumerate() {
+                        let hwid = self.str(id);
+                        self.hwids.push(HwidRec {
+                            desc_index,
+                            inf_pos: i32::try_from(pos).expect("small"),
+                            hwid,
+                        });
+                    }
+                }
+            }
+        }
+
         pub(crate) fn payload(&self) -> Vec<u8> {
             fn vec(out: &mut Vec<u8>, elem: usize, data: &[u8]) {
                 let n = data.len();

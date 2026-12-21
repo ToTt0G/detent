@@ -33,8 +33,14 @@
 
 #![cfg_attr(test, allow(clippy::unwrap_used))]
 pub mod catalog;
+pub mod collection;
 pub mod error;
+pub mod extract;
 pub mod index;
 pub mod inf;
 pub mod matcher;
 pub mod sdw;
+pub mod source;
+pub mod verify;
+
+pub use source::PackSource;

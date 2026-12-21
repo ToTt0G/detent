@@ -73,6 +73,13 @@ pub enum PackError {
 }
 
 impl PackError {
+    pub(crate) fn io(path: impl Into<PathBuf>, source: std::io::Error) -> Self {
+        Self::Io {
+            path: path.into(),
+            source,
+        }
+    }
+
     /// The matching [`Failure`] for the `Source` seam.
     #[must_use]
     pub fn into_failure(self, kind: FailureKind) -> Failure {

@@ -1,0 +1,34 @@
+detent-sdio
+===========
+
+This crate contains Rust ports of parts of Snappy Driver Installer Origin
+(SDIO), https://www.glenn.delahoy.com/snappy-driver-installer-origin/
+Copyright (C) Glenn Delahoy and contributors.
+SDIO is free software licensed under the GNU General Public License,
+version 3 or later; so is this crate.
+
+Ported from SDIO's C++ sources (revision r898):
+
+- indexing.cpp / indexing.h: the .bin index format and loader
+  (Driverpack::loadindex, the data_* records, getindexfilename), the INF
+  tokenizer and indexer (Parser, Driverpack::indexinf, indexinf_ansi),
+  findosattr, Collection::scanfolder.
+- common.cpp / common.h: decode (LZMA container), Txt, vector loading,
+  unicode2ansi.
+- matcher.cpp: the matcher and its ranking (MatcherImp::findHWIDs,
+  MatcherImp::sort, Hwidmatch::calc_* / cmp / isdup / isdrivervalid /
+  isvalidcat / pickcat) and its tables (nts, nts_version, nts_build,
+  nts_arch, nts_score, markers), State::genmarker.
+- enum.cpp: calc_identifierscore, calc_signature, calc_score.
+- manager.cpp: the default view of Manager::filter.
+
+Each ported source file names the C++ functions it follows. Deliberate
+differences are documented where they occur.
+
+File formats were cross-checked against the documentation (not the code) of
+Marc Brooks' sdigo project,
+https://github.com/IDisposable/snappy-driver-installer-origin
+
+Detent does not include or download SDIO's driver packs; it reads packs the
+user already has. The packs and the drivers in them belong to their
+respective owners.
