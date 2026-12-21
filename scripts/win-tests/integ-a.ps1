@@ -33,8 +33,21 @@ $id = [Security.Principal.WindowsIdentity]::GetCurrent()
 if ((New-Object Security.Principal.WindowsPrincipal $id).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
     Write-Host 'FAIL run this from a NON-elevated PowerShell'; exit 100
 }
-if (Get-Process detent, detent-helper -ErrorAction SilentlyContinue) {
-    Write-Host 'FAIL another Detent test is running (detent.exe / detent-helper.exe); run tests one after the other'; exit 101
+if (Get-Process detent, detent-app, detent-helper -ErrorAction SilentlyContinue) {
+    Write-Host 'FAIL another Detent program is running (detent, detent-app or detent-helper); close it, tests must run one at a time'; exit 101
+}
+
+# The process id of the test helper pipe_probe started from this folder
+# (0 if none appears within $seconds). uia_dump only looks at that
+# process's window, never at another Detent window that happens to be open.
+function Get-HelperPid([int]$seconds = 30) {
+    $deadline = (Get-Date).AddSeconds($seconds)
+    while ((Get-Date) -lt $deadline) {
+        $p = Get-Process detent-helper -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "$Dir*" } | Select-Object -First 1
+        if ($p) { return $p.Id }
+        Start-Sleep -Milliseconds 250
+    }
+    return 0
 }
 
 # 0. Binaries match SHA256SUMS.
@@ -96,7 +109,7 @@ $small = Get-ChildItem $repo -Directory | ForEach-Object {
     }
 } | Where-Object { $_.Dir -notmatch '\\nv_' } | Sort-Object Size | Select-Object -First 40
 Write-Host "  third-party store packages with a catalog: $(@($small).Count) (checking up to 8)"
-$checked = 0; $passed = 0; $tamperDir = $null
+$checked = 0; $passed = 0; $vendorOnly = 0; $tamperDir = $null
 foreach ($p in $small) {
     $o = .\pkg-check.exe verify $p.Inf
     $results += $o
@@ -104,10 +117,14 @@ foreach ($p in $small) {
     if ($r.stage -eq 'members') { continue }   # e.g. an inbox INF without CatalogFile
     $checked++
     if ($r.ok) { $passed++; if (-not $tamperDir) { $tamperDir = $p } }
+    # Older packages signed only by their vendor (cross-signed, not by
+    # Microsoft) are refused by the driver policy on purpose: Detent only
+    # installs Microsoft-signed drivers. That answer is right for them.
+    elseif ("$($r.error)" -match '0x800B0109') { $vendorOnly++ }
     if ($checked -ge 8) { break }
 }
 $results | Out-File -Encoding utf8 out\verify.jsonl
-Result 'verify: store packages pass' ($checked -gt 0 -and $passed -eq $checked) "($passed/$checked)"
+Result 'verify: store packages pass (or are vendor-only signed, refused on purpose)' ($passed -gt 0 -and $passed + $vendorOnly -eq $checked) "($passed passed, $vendorOnly vendor-only, of $checked)"
 if ($tamperDir) {
     $copy = Join-Path $env:TEMP 'detent-tamper-test'
     Remove-Item $copy -Recurse -Force -ErrorAction SilentlyContinue
@@ -125,7 +142,9 @@ if ($tamperDir) {
 # 4. Accessibility of the confirmation window (fake, unelevated helper).
 Remove-Item "$env:TEMP\detent-helper-fake" -Recurse -Force -ErrorAction SilentlyContinue
 $probe = Start-Process "$Dir\pipe_probe.exe" -ArgumentList 'install' -PassThru -NoNewWindow -RedirectStandardOutput "$Dir\out\probe-a11y.txt"
-$dump = .\uia_dump.exe --wait 60
+$hp = Get-HelperPid 60
+Result 'a11y: test helper started' ($hp -ne 0) "pid=$hp"
+$dump = .\uia_dump.exe --wait 60 --pid $hp
 $dump | Out-File -Encoding utf8 out\uia-dump.txt
 $buttons = @($dump | Where-Object { $_ -match '^ELEMENT' -and $_ -match 'invoke=true' })
 Write-Host ($dump -join "`n")
@@ -134,8 +153,8 @@ $install = $dump | Where-Object { $_ -match 'name="Install"' } | Select-Object -
 $cancel = $dump | Where-Object { $_ -match 'name="Cancel"' } | Select-Object -First 1
 Result 'a11y: Install is a button with Invoke' ($install -match 'id=50000' -and $install -match 'invoke=true') "$install"
 Result 'a11y: Cancel is a button with Invoke' ($cancel -match 'id=50000' -and $cancel -match 'invoke=true') "$cancel"
-$inv = .\uia_dump.exe --wait 5 --invoke Cancel | Select-Object -Last 1
-Result 'a11y: Cancel pressed through InvokePattern' ("$inv" -match 'OK') "$inv"
+$inv = .\uia_dump.exe --wait 5 --pid $hp --invoke Cancel | Select-Object -Last 1
+Result 'a11y: Cancel pressed through InvokePattern' ($LASTEXITCODE -eq 0 -and "$inv" -cmatch '^INVOKED ') "$inv"
 if (-not $probe.WaitForExit(60000)) { $probe.Kill() }
 $out = Get-Content "$Dir\out\probe-a11y.txt" -Raw
 Result 'a11y: helper saw the Cancel' ($out -match 'chose Cancel') ''

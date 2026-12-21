@@ -4,8 +4,12 @@
 //! through `InvokePattern`, the way assistive technology does.
 //!
 //! ```text
-//! uia_dump [--title Detent] [--invoke <button name>] [--wait <seconds>]
+//! uia_dump [--title Detent] [--pid <process id>] [--invoke <button name>] [--wait <seconds>]
 //! ```
+//!
+//! `--pid` only accepts a window owned by that process (the test helper), so
+//! another Detent window that happens to be open (the app has the same
+//! title) is never inspected or pressed by mistake.
 //!
 //! Exit codes: 0 found (and invoked, if asked), 1 window not found,
 //! 2 element not found, 3 the element has no InvokePattern / invoke failed.
@@ -83,6 +87,7 @@ mod win {
     pub(super) fn run() -> i32 {
         let args: Vec<String> = std::env::args().skip(1).collect();
         let title = arg(&args, "--title").unwrap_or_else(|| "Detent".into());
+        let pid = arg(&args, "--pid").and_then(|s| s.parse::<i32>().ok());
         let invoke = arg(&args, "--invoke");
         let wait = arg(&args, "--wait")
             .and_then(|s| s.parse().ok())
@@ -110,21 +115,25 @@ mod win {
                 let found = root.FindAll(TreeScope_Children, &all).ok().and_then(|arr| {
                     (0..arr.Length().unwrap_or(0))
                         .filter_map(|i| arr.GetElement(i).ok())
-                        .find(|e| s(e.CurrentName()) == title)
+                        .find(|e| {
+                            s(e.CurrentName()) == title
+                                && pid.is_none_or(|p| e.CurrentProcessId().ok() == Some(p))
+                        })
                 });
                 if let Some(w) = found {
                     break w;
                 }
                 if Instant::now() > deadline {
-                    eprintln!("no top-level window named {title:?}");
+                    eprintln!("no top-level window named {title:?} (pid filter {pid:?})");
                     return 1;
                 }
                 std::thread::sleep(Duration::from_millis(250));
             };
             println!(
-                "WINDOW name={:?} class={:?}",
+                "WINDOW name={:?} class={:?} pid={}",
                 s(window.CurrentName()),
-                s(window.CurrentClassName())
+                s(window.CurrentClassName()),
+                window.CurrentProcessId().unwrap_or(0)
             );
             let Ok(items) = window.FindAll(TreeScope_Descendants, &all) else {
                 return 1;
@@ -158,7 +167,7 @@ mod win {
                 .and_then(|p| p.Invoke())
             {
                 Ok(()) => {
-                    println!("INVOKE {name:?}: OK");
+                    println!("INVOKED {name:?}");
                     0
                 }
                 Err(e) => {

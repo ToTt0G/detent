@@ -71,7 +71,6 @@ use windows::{
                 WinVerifyTrust,
             },
         },
-        System::SystemInformation::{GetVersionExW, OSVERSIONINFOW},
     },
     core::{BOOL, HSTRING, PCWSTR},
 };
@@ -82,22 +81,38 @@ fn verification(msg: impl Into<String>) -> Failure {
     Failure::new(FailureKind::Verification, msg, false)
 }
 
-/// Running OS major/minor/build (kernel's view, not the manifest's).
+/// Running OS major/minor/build, read from
+/// `HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion`. Unlike
+/// `GetVersionExW` this does not depend on the executable's manifest: a
+/// program without one is told 6.2 (Windows 8), and `WinVerifyTrust` then
+/// rejects every Windows 10 driver catalog as "wrong OS" (0x47F).
 fn os_version() -> (u32, u32, u32) {
-    let mut v = OSVERSIONINFOW {
-        dwOSVersionInfoSize: u32::try_from(size_of::<OSVERSIONINFOW>()).unwrap_or(0),
-        ..Default::default()
+    use windows::{
+        Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RegGetValueW},
+        core::w,
     };
-    // RtlGetVersion would ignore manifests; the helper's manifest declares
-    // Windows 10/11 support, so GetVersionExW reports the real 10.0.build.
-    // SAFETY: `v` is initialized with its size and outlives the call.
-    #[allow(deprecated)]
-    let ok = unsafe { GetVersionExW(&raw mut v) }.is_ok();
-    if ok {
-        (v.dwMajorVersion, v.dwMinorVersion, v.dwBuildNumber)
-    } else {
-        (10, 0, 0)
-    }
+    let key = w!(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion");
+    let dword = |name: PCWSTR| {
+        let mut v = 0u32;
+        let mut len = 4u32;
+        // SAFETY: `v` is a 4-byte buffer and `len` its size.
+        let r = unsafe {
+            RegGetValueW(
+                HKEY_LOCAL_MACHINE,
+                key,
+                name,
+                RRF_RT_REG_DWORD,
+                None,
+                Some((&raw mut v).cast()),
+                Some(&raw mut len),
+            )
+        };
+        r.is_ok().then_some(v)
+    };
+    let major = dword(w!("CurrentMajorVersionNumber")).unwrap_or(10);
+    let minor = dword(w!("CurrentMinorVersionNumber")).unwrap_or(0);
+    let build = crate::system::windows_build().unwrap_or(0);
+    (major, minor, build)
 }
 
 /// An open `CryptCATAdmin` context for one hash algorithm.
@@ -189,13 +204,16 @@ fn ekus(cert: *const CERT_CONTEXT) -> Vec<String> {
 /// Checks that `member` hashes into `catalog` and that the catalog has a
 /// valid Microsoft driver signature for this OS. Returns the signer class
 /// from the signer certificate.
-fn verify_member(catalog: &Path, member: &Path) -> Result<SignerClass, Failure> {
+fn verify_member(
+    catalog: &Path,
+    member: &Path,
+    (major, minor, build): (u32, u32, u32),
+) -> Result<SignerClass, Failure> {
     let file = std::fs::File::open(member)
         .map_err(|e| verification(format!("{} could not be read: {e}", member.display())))?;
     let name = member
         .file_name()
         .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
-    let (major, minor, build) = os_version();
     let cat = HSTRING::from(catalog.as_os_str());
     let path = HSTRING::from(member.as_os_str());
     let mut last = 0i32;
@@ -217,7 +235,8 @@ fn verify_member(catalog: &Path, member: &Path) -> Result<SignerClass, Failure> 
         let mut ver = DRIVER_VER_INFO {
             cbStruct: u32::try_from(size_of::<DRIVER_VER_INFO>()).unwrap_or(0),
             dwPlatform: 2, // VER_PLATFORM_WIN32_NT
-            dwVersion: 2,  // OS version and build range below are set
+            // 2: the build range below is set too (0 if the build is unknown).
+            dwVersion: if build == 0 { 0 } else { 2 },
             sOSVersionLow: DRIVER_VER_MAJORMINOR {
                 dwMajor: major,
                 dwMinor: minor,
@@ -291,9 +310,10 @@ pub(crate) fn verify_signature(
     if members.is_empty() {
         return Err(verification("the package names no files to check"));
     }
+    let os = os_version();
     let mut class: Option<SignerClass> = None;
     for m in members {
-        let c = verify_member(catalog, m)?;
+        let c = verify_member(catalog, m, os)?;
         match class {
             None => class = Some(c),
             Some(prev) if prev == c => {}

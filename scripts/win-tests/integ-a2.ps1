@@ -34,9 +34,22 @@ if ((New-Object Security.Principal.WindowsPrincipal $me).IsInRole([Security.Prin
     Write-Host 'Run this from a normal PowerShell, not as administrator.' -ForegroundColor Red
     exit 99
 }
-if (Get-Process detent-helper -ErrorAction SilentlyContinue) {
-    Write-Host 'A detent-helper is already running; close it (or wait a minute) first.' -ForegroundColor Red
+if (Get-Process detent, detent-app, detent-helper -ErrorAction SilentlyContinue) {
+    Write-Host 'Another Detent program is running (detent, detent-app or detent-helper); close it first. Tests must run one at a time.' -ForegroundColor Red
     exit 98
+}
+
+# The process id of the test helper pipe_probe started from this folder
+# (0 if none appears within $seconds). uia_dump only looks at that
+# process's window, never at another Detent window that happens to be open.
+function Get-HelperPid([int]$seconds = 30) {
+    $deadline = (Get-Date).AddSeconds($seconds)
+    while ((Get-Date) -lt $deadline) {
+        $p = Get-Process detent-helper -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "$Dir*" } | Select-Object -First 1
+        if ($p) { return $p.Id }
+        Start-Sleep -Milliseconds 250
+    }
+    return 0
 }
 
 # 1. The first-install script parses.
@@ -47,8 +60,11 @@ Result 'first-real-install.ps1 parses' ($errs.Count -eq 0) (($errs | ForEach-Obj
 # Accepts every Detent window named $button until $probe exits.
 function Accept-All($probe, [string]$button, [string]$tag) {
     $n = 0; $dumps = @()
+    $hp = Get-HelperPid
+    Result "${tag}: test helper started" ($hp -ne 0) "pid=$hp"
+    if ($hp -eq 0) { $probe.Kill(); return ,$dumps }
     while (-not $probe.HasExited -and $n -lt 6) {
-        $d = .\uia_dump.exe --wait 20
+        $d = .\uia_dump.exe --wait 20 --pid $hp
         if ("$($d[0])" -notmatch '^WINDOW') { break }
         $dumps += $d
         if ($n -eq 0 -and $tag -eq 'install') {
@@ -57,8 +73,8 @@ function Accept-All($probe, [string]$button, [string]$tag) {
             Result 'identity: read the test helper''s owner and integrity' ("$id" -match '^OK identity') "$id"
             Result 'identity: test helper is NOT elevated' ("$id" -match 'elevated=false') ''
         }
-        $inv = .\uia_dump.exe --wait 5 --invoke $button | Select-Object -Last 1
-        Result "${tag}: pressed $button through InvokePattern" ("$inv" -match 'OK') "$inv"
+        $inv = .\uia_dump.exe --wait 5 --pid $hp --invoke $button | Select-Object -Last 1
+        Result "${tag}: pressed $button through InvokePattern" ($LASTEXITCODE -eq 0 -and "$inv" -cmatch '^INVOKED ') "$inv"
         $n++
         Start-Sleep -Seconds 2
     }
@@ -73,7 +89,8 @@ $probe = Start-Process "$Dir\pipe_probe.exe" -ArgumentList 'install' -PassThru -
 $d = Accept-All $probe 'Install' 'install'
 $out = Get-Content "$Dir\out\probe-install.txt" -Raw
 Write-Host $out
-Result 'install: batch finished' ($out -match 'FINISHED done=([1-9]\d*)') "$($Matches[0])"
+$m = [regex]::Match("$out", 'FINISHED done=[1-9]\d*')
+Result 'install: batch finished' $m.Success $m.Value
 $journal = "$env:TEMP\detent-helper-fake\journal.json"
 Result 'install: fake journal written' (Test-Path $journal)
 
@@ -85,8 +102,9 @@ $out = Get-Content "$Dir\out\probe-undo-entry.txt" -Raw
 Write-Host $out
 $windows = @($d | Where-Object { $_ -match '^WINDOW' })
 Result 'undo: exactly one confirmation window' ($windows.Count -eq 1) "$($windows.Count)"
-Result 'undo: all devices rolled back in one request' ($out -match 'OK undo-entry \d+: ([1-9]\d*) device') "$($Matches[0])"
-Result 'undo: no device failed' ($out -notmatch 'Failed') ''
+$m = [regex]::Match("$out", 'OK undo-entry \d+: [1-9]\d* device')
+Result 'undo: all devices rolled back in one request' $m.Success $m.Value
+Result 'undo: no device failed' ($m.Success -and "$out" -notmatch 'Failed') ''
 Get-Process detent-helper -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "$Dir*" } | Stop-Process -Force
 Copy-Item "$env:TEMP\detent-helper-fake\helper.log" out\fake-helper.log -ErrorAction SilentlyContinue
 

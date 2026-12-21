@@ -107,18 +107,13 @@ pub fn system_facts_blocking() -> SystemFacts {
     SystemFacts::default()
 }
 
+/// The Windows build (`CurrentBuildNumber`), independent of the manifest.
 #[cfg(windows)]
-fn windows_facts() -> SystemFacts {
+pub(crate) fn windows_build() -> Option<u32> {
     use windows::{
-        Win32::System::{
-            Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW},
-            SystemInformation::{FIRMWARE_TABLE_PROVIDER, GetSystemFirmwareTable},
-        },
+        Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW},
         core::w,
     };
-
-    let mut facts = SystemFacts::default();
-
     let mut buf = [0u16; 32];
     let mut len = u32::try_from(size_of_val(&buf)).unwrap_or(0);
     // SAFETY: the buffer and its byte length are valid for the call.
@@ -133,14 +128,27 @@ fn windows_facts() -> SystemFacts {
             Some(&raw mut len),
         )
     };
-    if r.is_ok() {
-        let n = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-        facts.build = String::from_utf16_lossy(&buf[..n])
-            .trim()
-            .parse()
-            .ok()
-            .filter(|b| (10_000..1_000_000).contains(b));
+    if r.is_err() {
+        return None;
     }
+    let n = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    String::from_utf16_lossy(&buf[..n])
+        .trim()
+        .parse()
+        .ok()
+        .filter(|b| (10_000..1_000_000).contains(b))
+}
+
+#[cfg(windows)]
+fn windows_facts() -> SystemFacts {
+    use windows::Win32::System::SystemInformation::{
+        FIRMWARE_TABLE_PROVIDER, GetSystemFirmwareTable,
+    };
+
+    let mut facts = SystemFacts {
+        build: windows_build(),
+        ..SystemFacts::default()
+    };
 
     let rsmb = FIRMWARE_TABLE_PROVIDER(u32::from_be_bytes(*b"RSMB"));
     // SAFETY: size query with no buffer.
