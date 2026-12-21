@@ -1,0 +1,28 @@
+{
+  "ADDL_VERSION": "1.0",
+  "DLL_URL": "NA",
+  "Consumer_Whql_Win10": {
+    "version": "26.20.31.05-261209a-206916C-AMD-Software-Adrenalin-Edition",
+    "url": "https://www2.ati.com/drivers/installer/json/DrvDldDetails_Consumer_WHQL_Win11.json"
+  },
+  "Consumer_Whql_Win10_AllAsics": {
+    "version": "26.20.31.05-261209a-206916C-AMD-Software-Adrenalin-Edition",
+    "url": "https://www2.ati.com/drivers/installer/json/DrvDldDetails_Consumer_WHQL_Win11_c.json"
+  },
+  "Consumer_Maintenance_Win10": {
+    "version": "25.10.45.35-261204a-206915C-AMD-Software-Adrenalin-Edition",
+    "url": "https://www2.ati.com/drivers/installer/json/DrvDldDetails_Consumer_RDNA1_RDNA2_Win11.json"
+  },
+  "Consumer_beta_Win10_AllAsics": {
+    "version": "26.20.15.16-261109a-206030E-AMD-Software-Adrenalin-Edition",
+    "url": "https://www2.ati.com/drivers/installer/json/DrvDldDetails_Consumer_Optional_Win11_c.json"
+  },
+  "Workstation_Whql_Win10": {
+    "version": "26.10.36.05-261116a-206298C-AMD-Software-PRO-Edition",
+    "url": "https://www2.ati.com/drivers/installer/json/drvdlddetails_ws_whql_win11.json"
+  },
+  "Falcon_Whql_Win10": {
+    "version": "21.30.45.22",
+    "url": "https://www2.ati.com/drivers/installer/json/DrvDldDetails_BootCamp_WHQL_Win10.json"
+  }
+}

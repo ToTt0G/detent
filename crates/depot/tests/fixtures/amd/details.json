@@ -1,0 +1,15 @@
+[
+  {
+    "buildhighlights": "https://www2.ati.com/drivers/installer/26.20/whql/buildhighlights-26.12.1.0.xml",
+    "edition": "AMD Software: Adrenalin Edition",
+    "externalbuildversion": "26.12.1",
+    "fullbuild": "https://www2.ati.com/drivers/whql-amd-software-adrenalin-edition-26.12.1-win11-c.exe",
+    "fullbuildfilesize": "1703.59048461914",
+    "internalbuildversion": "26.20.31.05-261209a-206916C-AMD-Software-Adrenalin-Edition",
+    "manifestfile": "https://www2.ati.com/drivers/installer/26.20/whql/cimmanifest-26.12.1.0.exe",
+    "minimalbuild": "https://www2.ati.com/drivers/installer/26.20/whql/amd-software-adrenalin-edition-26.12.1-combined-minimalsetup-261214_64bit.exe",
+    "releasedate": "12/16/2026",
+    "releasenotes": "https://www.amd.com/en/resources/support-articles/release-notes/rn-rad-win-26-12-1.html",
+    "skus": ["1114-00", "1114-C1", "73bf-c1", "73BF-C1", "bogus"]
+  }
+]
