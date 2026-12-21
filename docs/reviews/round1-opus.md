@@ -113,7 +113,7 @@ Verification:
 | M5 | Quadratic `%string%` substitution in wu's INF reader (helper, before the catalog check) | `crates/wu/src/inf.rs:69` | 8 MiB INF: `Provider` of 1.4 M `%a%` plus 1 M `[Strings]` lines gives about 10¹² comparisons, with the helper holding the batch mutex | Fixed `94b9203`: `[Strings]` indexed once, output capped at 32 KiB, source-file dedup by hash set. Test |
 | M6 | Super-linear sdio INF indexer (helper, before the signature check) | `crates/sdio/src/inf.rs:367`, `:623` | `find` scanned every section per lookup, and each `%a%%a%…` substitution was kept whole (terabytes for a 16 MB field) | Fixed `0b8d0bc`: section index, 64 KiB per substitution, 64 MiB in total (documented DEVIATION). Real-pack parity tests unchanged. Test |
 | M7 | Quadratic index validation | `crates/sdio/src/index.rs:327` | 200 MB unterminated text pool plus millions of records at offset 0: each offset was scanned to the next NUL, and `build_lookup` copied 200 MB per record | Fixed `291402a`: one scan for the last NUL; ids longer than `MAX_DEVICE_ID_LEN` not looked up |
-| M8 | Restore point "created" when Windows reused one | `crates/wu/src/privileged.rs:182` | Description is always "Detent driver update", so a second batch within 24 h matched Windows' reused point and reported `Created`. The journal and UI overstated the safety net | Fixed `d1de1c7`: the new point's sequence number must exceed every earlier one (WMI before BEGIN) |
+| M8 | Restore point "created" when Windows reused one | `crates/wu/src/privileged.rs:182` | Description is always "Detent driver update", so a second batch within 24 h matched Windows' reused point and reported `Created`. The journal and UI overstated the safety net | Fixed `d1de1c7`: the new point's sequence number must exceed every earlier one (WMI before BEGIN); if that query fails, not Created (`c291489`, X5) |
 | M9 | WUA jobs left running on early returns; no search timeout | `crates/wu/src/wua.rs:60`, `:184` | An error from `IsCompleted`/`GetProgress` returned without `RequestAbort`/`CleanUp`, so the next batch got `WU_E_OPERATIONINPROGRESS`. A stuck online search held the helper forever | Fixed `32ccc2a`: drop guard aborts and cleans up; 20 min search deadline, 60 s abort grace. Tested on Windows (search and cancel) |
 | M10 | One unreadable WUA entry failed the whole scan | `crates/wu/src/wua.rs:309` | `record(u)?`: one getter failing on one update meant "Windows Update failed" and no other update shown | Fixed `32ccc2a`: skipped; an error only if nothing could be read |
 | M11 | Catalog page timeout was 3 h | `crates/catalog/src/net.rs:150` | ureq's `timeout_recv_body` is a total, not a stall timer, and applied to pages too. Two trickling answers held both limiter slots and stalled the catalog scan for hours | Fixed `495c601`: pages 2 min, downloads 3 h (separate agents) |
@@ -194,6 +194,23 @@ Medium, not fixed (and not in the table, because they are parity choices):
 - **scripts:**
   - `fetch-fxc.py` checks SHA-256 against Microsoft's manifest.
   - `urlopen` has no timeout (cosmetic for a developer tool).
+
+## Cross-review: Gemini's findings in this scope
+
+Gemini (`docs/reviews/round1-gemini.md`) reported five findings in these
+crates. I checked each against the code:
+
+| # | Gemini's rating | Finding | Where | Verdict and status |
+|---|---|---|---|---|
+| X1 | High | The driver signature check never checked revocation, passed a NULL window, and read `CTL_USAGE` without size or null checks | `crates/wu/src/package.rs:176-266` | **Real; I rate it Medium.** Certificates in Windows' Disallowed store fail chain building anyway, and with `WTD_UI_NONE` no UI was shown. Fixed `8ea13e0`: revocation is checked for the whole chain except the root. When Windows can't tell (offline, CRL server down: `0x800B010E`, `0x80092013`, `0x80092012`), the check repeats without revocation, as PnP's own install check does. That happens once per package, so files don't each wait on the network. A revoked certificate (`0x80092010`, `0x800B010C`) fails. `INVALID_HANDLE_VALUE` is passed as the window. `ekus()` checks the size, caps the count to the buffer and skips null pointers. Checked on the real PC (online, non-elevated): 5 WHQL packages pass. NVIDIA, with 198 files, takes 10 s, which is hashing. A vendor-signed Arduino catalog is refused (`0x800B0109`) and a Windows 7/8-era Wacom catalog too (`0x47F`, wrong OS; its message now says so, `5e2cf36`). No revocation errors |
+| X2 | High | `source_files` skips `[SourceDisksFiles.ntamd64]` and OS-decorated sections; `package_members` follows links for the INF and catalog | `crates/wu/src/inf.rs:351`, `:405-419` | **Sections: not a bug.** Windows reads only `[SourceDisksFiles]` and `[SourceDisksFiles.<arch>]` (`.amd64` on x64). NT and OS-version decorations apply to Models and DDInstall sections, not to source media. Windows also checks every file it copies against the catalog during install. Reading extra sections would refuse valid packages that list other products' files there. **Links: real.** Fixed `b54b273`: the INF, its catalog and every folder on the way must be plain (no symlink or junction). Unix test |
+| X3 | Medium | An INF with no `Provider` passed when the source named one | `crates/catalog/src/package.rs:278-285` | **Real.** Fixed `81c4cd2`. Test. sdio compares Provider exactly and already caught this |
+| X4 | Medium | sdio `resolve` checked only the last component for links | `crates/sdio/src/verify.rs:185-204` | **Real** (our extractors write no links, so it only matters if someone else can write to the staging folder). Fixed `8a1d1c6`: each folder on the way must be a real folder. Unix test |
+| X5 | Low | `create_restore_point` reported Created when the WMI query failed | `crates/wu/src/privileged.rs:219-231` | **Partly real.** When WMI failed *before* BEGIN, a point reused from earlier that day (same description) counted as Created. Fixed `c291489`: Created only when the point is known to be new. Unknown means Skipped with a reason. If WMI fails only afterwards and the sequence number is new, the point is still Created. The logic moved to `parse::judge_restore_point`, tested on Linux |
+
+Also: Gemini's scheduler change (`ffa902d`, display drivers after network)
+changed the CLI's golden install order. The goldens were regenerated
+(`f143bd1`) after I checked that the only difference is that order.
 
 ## For the lead and the other areas
 
