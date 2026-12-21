@@ -1,0 +1,45 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  SignPath artifact configuration for the release workflow's "release-files"
+  artifact (see .github/workflows/release.yml, job "signpath", and
+  docs/RELEASING.md). Paste it into the SignPath project; this file is the
+  reviewed source of truth.
+
+  UNTESTED until the SignPath Foundation project exists. Check with
+  SignPath's validator before the first release.
+
+  Every PE file in the Velopack package must carry our signature, because
+  detent-update checks the publisher of EVERY executable in it (including
+  Velopack's Squirrel.exe and the execution stub), not only ours.
+-->
+<artifact-configuration xmlns="http://signpath.io/artifact-configuration/v1">
+  <zip-file>
+    <!-- The Velopack full package: a zip with the app under lib/app/. -->
+    <zip-file path="*-full.nupkg" min-matches="1" max-matches="1">
+      <directory path="lib/app">
+        <pe-file-set>
+          <include path="detent-app.exe" />
+          <include path="detent.exe" />
+          <include path="detent-helper.exe" />
+          <include path="Squirrel.exe" />
+          <include path="*_ExecutionStub.exe" />
+          <for-each>
+            <authenticode-sign />
+          </for-each>
+        </pe-file-set>
+      </directory>
+    </zip-file>
+    <!-- The per-machine MSI: its executables, then the MSI itself. -->
+    <msi-file path="*.msi" min-matches="1" max-matches="1">
+      <pe-file-set>
+        <include path="**/*.exe" />
+        <for-each>
+          <authenticode-sign />
+        </for-each>
+      </pe-file-set>
+      <authenticode-sign />
+    </msi-file>
+    <!-- Feeds and asset lists pass through unchanged; the workflow re-hashes
+         the feed (cargo xtask refresh-feed) and it is minisign-signed after. -->
+  </zip-file>
+</artifact-configuration>

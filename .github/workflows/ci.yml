@@ -8,6 +8,11 @@ on:
 permissions:
   contents: read
 
+# A newer push to the same branch or PR cancels the older run.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -36,6 +41,8 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       # fxc.exe comes from the Windows SDK on the runner; no GPUI_SHADERS_DIR needed.
       - run: cargo clippy -p detent-app -p detent-helper -p detent-wu --locked -- -D warnings
+      # detent-update's Authenticode/UAC code and its Windows self-test tool.
+      - run: cargo clippy -p detent-update --all-targets --locked -- -D warnings
       - run: cargo build --release --locked -p detent-app -p detent-cli -p detent-helper
       - run: cargo test --workspace --exclude detent-app --locked
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
