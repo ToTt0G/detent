@@ -106,6 +106,10 @@ fn load_secret(key: Option<&Path>) -> Result<SecretKey, String> {
             .map_err(|_| "give --key <file> or set DETENT_FEED_SECRET_KEY".to_owned())?,
     };
     let sk_box = SecretKeyBox::from_string(&text).map_err(|e| e.to_string())?;
+    // The dev key is unencrypted; minisign refuses to "decrypt" it.
+    if let Ok(sk) = SecretKey::from_unencrypted_box(sk_box.clone()) {
+        return Ok(sk);
+    }
     let password = std::env::var("DETENT_FEED_KEY_PASSWORD").ok();
     // Prompts on the terminal if the key is encrypted and no password is set.
     SecretKey::from_box(sk_box, password).map_err(|e| e.to_string())

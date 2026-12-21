@@ -3,10 +3,11 @@
 //! | Task | What |
 //! |---|---|
 //! | `build-windows` | `scripts/build-windows.sh`: the three .exe files into `dist/windows/` |
-//! | `dist [--no-build] [--bin-dir D] [--out D] [--channel C] [--release-notes F] [--sign-template T]` | Velopack package + feed (Linux), plus the per-machine MSI (Windows) |
+//! | `dist [--no-build] [--bin-dir D] [--out D] [--channel C] [--release-notes F] [--sign-template T] [--azure-sign-file F]` | Velopack package + feed (Linux), plus the per-machine MSI (Windows) |
 //! | `zip` | `dist/detent-<ver>-windows-x64.zip` of the bare binaries |
 //! | `icons [--check]` | PNGs + `detent.ico` from `assets/icon/*.svg` |
 //! | `keygen --dev` / `keygen --out DIR` | minisign feed key (dev / release ceremony) |
+//! | `refresh-feed FEED` | re-hash packages listed in FEED (after SignPath changed them) |
 //! | `sign-feed FEED [--key FILE] [--channel C]` | `FEED.minisig` with the trusted comment the updater requires |
 
 #![allow(clippy::print_stdout, reason = "a build tool prints")]
@@ -90,7 +91,7 @@ impl Args {
     }
 }
 
-const USAGE: &str = "usage: cargo xtask <build-windows | dist | zip | icons [--check] | keygen (--dev | --out DIR) | sign-feed FEED [--key FILE] [--channel C]>";
+const USAGE: &str = "usage: cargo xtask <build-windows | dist | zip | icons [--check] | refresh-feed FEED | keygen (--dev | --out DIR) | sign-feed FEED [--key FILE] [--channel C]>";
 
 fn main() -> ExitCode {
     let mut all = std::env::args().skip(1);
@@ -105,11 +106,17 @@ fn main() -> ExitCode {
                 bin_dir: a.value("--bin-dir")?.map(PathBuf::from),
                 out: a.value("--out")?.map(PathBuf::from),
                 sign_template: a.value("--sign-template")?,
+                azure_sign_file: a.value("--azure-sign-file")?.map(PathBuf::from),
                 channel: a.value("--channel")?,
                 release_notes: a.value("--release-notes")?.map(PathBuf::from),
             };
             a.done()?;
             dist::run_dist(&repo(), &opt)
+        }
+        Some("refresh-feed") => {
+            let feed = a.positional().ok_or("refresh-feed needs the feed file")?;
+            a.done()?;
+            dist::refresh_feed(Path::new(&feed))
         }
         Some("icons") => {
             let check = a.flag("--check");
