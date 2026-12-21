@@ -35,11 +35,58 @@ pub fn test_pipe_name(session_id: u32) -> String {
 }
 
 /// Access the client asks for when opening the pipe: read and write data and
-/// attributes, `SYNCHRONIZE`. Deliberately **not** `GENERIC_WRITE`, which
-/// includes `FILE_APPEND_DATA` (= `FILE_CREATE_PIPE_INSTANCE` on a pipe) and
-/// which the helper's DACL does not grant to users.
-pub const CLIENT_PIPE_ACCESS: u32 =
-    FILE_READ_DATA | FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | SYNCHRONIZE;
+/// attributes, `READ_CONTROL` (to read the pipe's owner, see
+/// [`ServerIdentity`]), `SYNCHRONIZE`. Deliberately **not** `GENERIC_WRITE`,
+/// which includes `FILE_APPEND_DATA` (= `FILE_CREATE_PIPE_INSTANCE` on a
+/// pipe) and which the helper's DACL does not grant to users.
+pub const CLIENT_PIPE_ACCESS: u32 = FILE_READ_DATA
+    | FILE_WRITE_DATA
+    | FILE_READ_ATTRIBUTES
+    | FILE_WRITE_ATTRIBUTES
+    | READ_CONTROL
+    | SYNCHRONIZE;
+
+const READ_CONTROL: u32 = 0x0002_0000;
+
+/// `BUILTIN\Administrators`.
+pub const SID_ADMINISTRATORS: &str = "S-1-5-32-544";
+/// `NT AUTHORITY\SYSTEM`.
+pub const SID_SYSTEM: &str = "S-1-5-18";
+/// `SECURITY_MANDATORY_HIGH_RID`: the integrity level of elevated processes.
+pub const HIGH_INTEGRITY_RID: u32 = 0x3000;
+
+/// Who serves a pipe, as far as an unelevated client can tell.
+///
+/// Before trusting the helper, the client checks that the pipe's server is
+/// elevated: a program running as the user could otherwise create the
+/// pipe first ("squat" it) and pose as the helper (THREAT_MODEL T8). Two
+/// facts are checked, either suffices:
+///
+/// - the pipe's **owner**: an elevated administrator's objects are owned by
+///   `Administrators` (Windows' default owner policy), SYSTEM's by SYSTEM.
+///   An unelevated process cannot make either the owner.
+/// - the server process's **integrity level** (its token, read with
+///   `PROCESS_QUERY_LIMITED_INFORMATION`): High or System.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerIdentity {
+    /// The server's process id.
+    pub pid: u32,
+    /// The pipe owner's SID string, if it could be read.
+    pub owner_sid: Option<String>,
+    /// The server's integrity RID, if its token could be read.
+    pub integrity_rid: Option<u32>,
+}
+
+impl ServerIdentity {
+    /// Whether the server is elevated (or SYSTEM).
+    #[must_use]
+    pub fn is_elevated(&self) -> bool {
+        self.owner_sid
+            .as_deref()
+            .is_some_and(|s| s == SID_ADMINISTRATORS || s == SID_SYSTEM)
+            || self.integrity_rid.is_some_and(|r| r >= HIGH_INTEGRITY_RID)
+    }
+}
 
 const FILE_READ_DATA: u32 = 0x0001;
 const FILE_WRITE_DATA: u32 = 0x0002;
@@ -59,7 +106,7 @@ pub const ERROR_CANCELLED: i32 = 1223;
 #[cfg(windows)]
 pub use win::{
     HelperProcess, allow_server_foreground, connect, current_session_id, launch_elevated,
-    spawn_test_helper,
+    server_identity, spawn_test_helper,
 };
 
 #[cfg(windows)]
@@ -83,13 +130,20 @@ mod win {
 
     use windows::{
         Win32::{
-            Foundation::{HANDLE, WAIT_OBJECT_0},
+            Foundation::{HANDLE, HLOCAL, LocalFree, WAIT_OBJECT_0},
+            Security::{
+                Authorization::{ConvertSidToStringSidW, GetSecurityInfo, SE_KERNEL_OBJECT},
+                GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation,
+                OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, TOKEN_MANDATORY_LABEL,
+                TOKEN_QUERY, TokenIntegrityLevel,
+            },
             System::{
                 Pipes::GetNamedPipeServerProcessId,
                 RemoteDesktop::ProcessIdToSessionId,
                 Threading::{
                     CREATE_UNICODE_ENVIRONMENT, CreateProcessW, GetCurrentProcessId,
-                    GetExitCodeProcess, PROCESS_INFORMATION, STARTUPINFOW, WaitForSingleObject,
+                    GetExitCodeProcess, OpenProcess, OpenProcessToken, PROCESS_INFORMATION,
+                    PROCESS_QUERY_LIMITED_INFORMATION, STARTUPINFOW, WaitForSingleObject,
                 },
             },
             UI::{
@@ -102,7 +156,7 @@ mod win {
         core::{PCWSTR, PWSTR},
     };
 
-    use super::{CLIENT_PIPE_ACCESS, ERROR_PIPE_BUSY};
+    use super::{CLIENT_PIPE_ACCESS, ERROR_PIPE_BUSY, ServerIdentity};
 
     /// `SECURITY_IDENTIFICATION`: the server may learn who we are but cannot
     /// impersonate us (protects the client against a squatting server).
@@ -153,6 +207,84 @@ mod win {
         if ok {
             // SAFETY: plain call with a process id; failure is harmless.
             let _ = unsafe { AllowSetForegroundWindow(pid) };
+        }
+    }
+
+    /// What can be learned about the server of `pipe` (see
+    /// [`ServerIdentity`]). Never fails: facts that can't be read are `None`.
+    pub fn server_identity(pipe: &File) -> ServerIdentity {
+        let handle = HANDLE(pipe.as_raw_handle());
+        let mut pid = 0u32;
+        // SAFETY: `handle` is the open pipe for the call; `pid` is writable.
+        let _ = unsafe { GetNamedPipeServerProcessId(handle, &raw mut pid) };
+        ServerIdentity {
+            pid,
+            owner_sid: pipe_owner(handle),
+            integrity_rid: (pid != 0).then(|| integrity_rid(pid)).flatten(),
+        }
+    }
+
+    fn sid_string(sid: PSID) -> Option<String> {
+        let mut text = PWSTR::null();
+        // SAFETY: `sid` is a valid SID; `text` receives a LocalAlloc'd string
+        // we free below.
+        unsafe { ConvertSidToStringSidW(sid, &raw mut text) }.ok()?;
+        // SAFETY: `text` is a NUL-terminated string from the call above.
+        let s = unsafe { text.to_string() }.ok();
+        // SAFETY: allocated by ConvertSidToStringSidW.
+        let _ = unsafe { LocalFree(Some(HLOCAL(text.0.cast()))) };
+        s
+    }
+
+    fn pipe_owner(handle: HANDLE) -> Option<String> {
+        let mut owner = PSID::default();
+        let mut sd = PSECURITY_DESCRIPTOR::default();
+        // SAFETY: `handle` is open with READ_CONTROL; `owner` points into
+        // `sd`, which we free after converting it.
+        let r = unsafe {
+            GetSecurityInfo(
+                handle,
+                SE_KERNEL_OBJECT,
+                OWNER_SECURITY_INFORMATION,
+                Some(&raw mut owner),
+                None,
+                None,
+                None,
+                Some(&raw mut sd),
+            )
+        };
+        if r.is_err() {
+            return None;
+        }
+        let s = sid_string(owner);
+        // SAFETY: allocated by GetSecurityInfo.
+        let _ = unsafe { LocalFree(Some(HLOCAL(sd.0))) };
+        s
+    }
+
+    fn integrity_rid(pid: u32) -> Option<u32> {
+        // SAFETY: plain calls; every handle is closed by OwnedHandle.
+        unsafe {
+            let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+            let process = OwnedHandle::from_raw_handle(process.0);
+            let mut token = HANDLE::default();
+            OpenProcessToken(HANDLE(process.as_raw_handle()), TOKEN_QUERY, &raw mut token).ok()?;
+            let token = OwnedHandle::from_raw_handle(token.0);
+            let mut buf = vec![0u8; 256];
+            let mut len = 0u32;
+            GetTokenInformation(
+                HANDLE(token.as_raw_handle()),
+                TokenIntegrityLevel,
+                Some(buf.as_mut_ptr().cast()),
+                u32::try_from(buf.len()).ok()?,
+                &raw mut len,
+            )
+            .ok()?;
+            let label = &*buf.as_ptr().cast::<TOKEN_MANDATORY_LABEL>();
+            let sid = label.Label.Sid;
+            let count = *GetSidSubAuthorityCount(sid);
+            let last = u32::from(count.checked_sub(1)?);
+            Some(*GetSidSubAuthority(sid, last))
         }
     }
 
@@ -277,12 +409,36 @@ mod tests {
         const GENERIC_WRITE: u32 = 0x4000_0000;
         assert_eq!(CLIENT_PIPE_ACCESS & FILE_CREATE_PIPE_INSTANCE, 0);
         assert_eq!(CLIENT_PIPE_ACCESS & GENERIC_WRITE, 0);
-        assert_eq!(CLIENT_PIPE_ACCESS, 0x0010_0183);
+        // Exactly what the helper's pipe DACL grants the session user
+        // (0x120183, `helper/src/sys/pipe_server.rs`), READ_CONTROL included.
+        assert_eq!(CLIENT_PIPE_ACCESS, 0x0012_0183);
     }
 
     #[test]
     fn test_pipe_never_collides_with_the_real_one() {
         assert_ne!(test_pipe_name(1), crate::pipe_name(1));
         assert_eq!(test_pipe_name(1), r"\\.\pipe\detent-helper-test-1");
+    }
+}
+
+#[cfg(test)]
+mod identity_tests {
+    use super::*;
+
+    #[test]
+    fn elevated_means_admin_or_system_owner_or_high_integrity() {
+        let id = |owner: Option<&str>, rid: Option<u32>| ServerIdentity {
+            pid: 1,
+            owner_sid: owner.map(Into::into),
+            integrity_rid: rid,
+        };
+        assert!(id(Some(SID_ADMINISTRATORS), None).is_elevated());
+        assert!(id(Some(SID_SYSTEM), None).is_elevated());
+        assert!(id(None, Some(0x3000)).is_elevated());
+        assert!(id(None, Some(0x4000)).is_elevated());
+        assert!(id(Some("S-1-5-21-1-2-3-1001"), Some(0x3000)).is_elevated());
+        // A program running as the user: owner is the user, Medium integrity.
+        assert!(!id(Some("S-1-5-21-1-2-3-1001"), Some(0x2000)).is_elevated());
+        assert!(!id(None, None).is_elevated());
     }
 }

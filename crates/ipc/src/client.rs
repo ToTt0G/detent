@@ -39,14 +39,15 @@ use std::{
     io,
     sync::{Arc, mpsc},
     thread,
+    time::{Duration, Instant},
 };
 
 use detent_core::{
     BatchPlan,
     device::{Candidate, CandidateSource},
-    ids::{CandidateId, DeviceInstanceId, ManifestId, UpdateId},
+    ids::{CandidateId, DeviceInstanceId, EntryId, ManifestId, UpdateId},
     journal::RestorePointStatus,
-    pipeline::{ActionError, ItemState, ItemView, Stage, summarize},
+    pipeline::{ActionError, ItemState, ItemView, Stage, StartFailure, summarize},
     policy::OfferedUpdate,
     runner::{BatchEvent, BatchReport, Control},
     source::{BatchHandle, BatchRunner, RollbackOutcome},
@@ -54,9 +55,9 @@ use detent_core::{
 use futures::{FutureExt, StreamExt, channel::mpsc::UnboundedSender, future::BoxFuture};
 
 use crate::{
-    ClientKind, ClientMessage, ErrorCode, FrameError, Hello, HelperEvent, HelperMessage,
-    HelperStatus, InstallItem, IpcError, PROTOCOL_VERSION, Request, RequestId, Response,
-    pipe::Stream, read_frame, write_frame,
+    ClientKind, ClientMessage, DeviceRollback, ErrorCode, FrameError, Hello, HelperEvent,
+    HelperMessage, HelperStatus, InstallItem, IpcError, PROTOCOL_VERSION, Request, RequestId,
+    Response, pipe::Stream, read_frame, write_frame,
 };
 
 /// How the client reaches the helper.
@@ -94,6 +95,28 @@ pub enum ClientError {
 }
 
 impl ClientError {
+    /// Why a batch did not start, for [`Stage::Start`].
+    #[must_use]
+    pub fn start_failure(&self) -> StartFailure {
+        match self {
+            Self::NotRunning | Self::Launch(_) => StartFailure::HelperNotStarted,
+            Self::ElevationDeclined => StartFailure::ElevationDeclined,
+            Self::Connection(_) => StartFailure::ConnectionLost,
+            Self::Protocol(_) => StartFailure::VersionMismatch,
+            Self::Helper(e) => match e.code {
+                ErrorCode::Declined => StartFailure::Declined,
+                ErrorCode::Busy => StartFailure::Busy,
+                ErrorCode::NotFound => StartFailure::NoLongerOffered,
+                ErrorCode::Policy => StartFailure::Refused,
+                ErrorCode::Preflight => StartFailure::PreflightBlocked,
+                ErrorCode::VersionMismatch => StartFailure::VersionMismatch,
+                ErrorCode::BadHandshake | ErrorCode::Invalid | ErrorCode::Internal => {
+                    StartFailure::HelperError
+                }
+            },
+        }
+    }
+
     /// Whether trying again can help.
     #[must_use]
     pub fn retryable(&self) -> bool {
@@ -116,10 +139,12 @@ impl From<FrameError> for ClientError {
 
 impl From<io::Error> for ClientError {
     fn from(e: io::Error) -> Self {
-        if e.kind() == io::ErrorKind::NotFound {
-            Self::NotRunning
-        } else {
-            Self::Connection(e.to_string())
+        match e.kind() {
+            io::ErrorKind::NotFound => Self::NotRunning,
+            // The pipe's server is not elevated (see `pipe::ServerIdentity`):
+            // not ours, and trying again won't change that.
+            io::ErrorKind::PermissionDenied => Self::Launch(e.to_string()),
+            _ => Self::Connection(e.to_string()),
         }
     }
 }
@@ -274,17 +299,45 @@ impl std::fmt::Debug for HelperClient {
     }
 }
 
+/// How long a batch session keeps trying to reach a helper it has already
+/// talked to. Between connections the helper re-creates its pipe instance,
+/// and it closes subscriptions when an install is declined, so for a moment
+/// the pipe can look absent or a fresh connection can close at once. A
+/// session must not take that for "the helper is gone": it would start a
+/// second helper (another UAC prompt) or give up on a running batch.
+pub const RECONNECT_PATIENCE: Duration = Duration::from_millis(5000);
+
+/// Pause between attempts within [`RECONNECT_PATIENCE`].
+const RECONNECT_STEP: Duration = Duration::from_millis(100);
+
 impl Inner {
     fn open(&self, launch: bool) -> Result<Conn, ClientError> {
-        let stream = match self.connector.connect() {
-            Ok(s) => s,
-            Err(e) if e.kind() == io::ErrorKind::NotFound && launch => {
-                self.connector.launch()?;
-                self.connector.connect()?
+        self.open_patient(launch, Duration::ZERO)
+    }
+
+    /// Like [`Inner::open`], but while `patience` lasts a missing pipe or a
+    /// connection that drops during the handshake is tried again before it
+    /// counts (and before a helper is launched).
+    fn open_patient(&self, launch: bool, patience: Duration) -> Result<Conn, ClientError> {
+        let deadline = Instant::now() + patience;
+        loop {
+            let attempt = match self.connector.connect() {
+                Ok(s) => Conn::handshake(s, self.kind),
+                Err(e) => Err(e.into()),
+            };
+            match attempt {
+                Err(ClientError::NotRunning | ClientError::Connection(_))
+                    if Instant::now() < deadline =>
+                {
+                    thread::sleep(RECONNECT_STEP);
+                }
+                Err(ClientError::NotRunning) if launch => {
+                    self.connector.launch()?;
+                    return Conn::handshake(self.connector.connect()?, self.kind);
+                }
+                other => return other,
             }
-            Err(e) => return Err(e.into()),
-        };
-        Conn::handshake(stream, self.kind)
+        }
     }
 }
 
@@ -337,6 +390,21 @@ impl HelperClient {
             .request(Request::CreateRestorePoint)?
         {
             Response::RestorePoint(s) => Ok(s),
+            other => Err(unexpected(&other)),
+        }
+    }
+
+    /// Undoes everything still undoable from journal entry `entry` (what
+    /// `detent undo <n>` and the app's Undo do), after one confirmation
+    /// window listing every device. Per-device results, newest change
+    /// first; a failed device does not stop the others.
+    pub fn rollback_entry(&self, entry: EntryId) -> Result<Vec<DeviceRollback>, ClientError> {
+        match self
+            .inner
+            .open(true)?
+            .request(Request::RollbackEntry { entry })?
+        {
+            Response::RollbackEntry { results } => Ok(results),
             other => Err(unexpected(&other)),
         }
     }
@@ -424,6 +492,8 @@ struct Session {
     started_sent: bool,
     closing: bool,
     idle: bool,
+    /// This session has talked to the helper (reconnects are patient).
+    reached: bool,
 }
 
 enum Outcome {
@@ -467,6 +537,7 @@ impl Session {
             started_sent: false,
             closing: false,
             idle: false,
+            reached: false,
         };
         (session, fut, BatchHandle { events, control })
     }
@@ -532,6 +603,7 @@ impl Session {
     /// `attach`: follow a batch the helper is already running.
     fn run_attached(mut self, sub: Conn, req: Conn) {
         self.started_sent = true;
+        self.reached = true;
         self.spawn_reader(sub);
         self.remote(req);
         self.finish();
@@ -540,10 +612,16 @@ impl Session {
     /// Subscribes, then asks the helper to install `wanted` (the helper
     /// shows its confirmation window; this blocks until the user answers).
     fn start(&mut self, wanted: &[InstallItem]) -> Result<Conn, ClientError> {
-        let mut sub = self.inner.open(true)?;
+        let patience = if self.reached {
+            RECONNECT_PATIENCE
+        } else {
+            Duration::ZERO
+        };
+        let mut sub = self.inner.open_patient(true, patience)?;
+        self.reached = true;
         sub.subscribe()?;
         self.spawn_reader(sub);
-        let mut req = self.inner.open(false)?;
+        let mut req = self.inner.open_patient(false, RECONNECT_PATIENCE)?;
         let body = Request::Install {
             items: wanted.to_vec(),
             restore_point: self.inner.restore_point,
@@ -577,6 +655,7 @@ impl Session {
         } else {
             err.to_string()
         };
+        let retryable = err.retryable() && err.start_failure().retryable();
         let live: Vec<CandidateId> = self
             .items
             .iter()
@@ -587,8 +666,8 @@ impl Session {
             if let Some(i) = self.items.iter_mut().find(|i| i.id == id) {
                 i.failures = i.failures.saturating_add(1);
                 i.state = ItemState::Failed {
-                    stage: Stage::Install,
-                    retryable: err.retryable(),
+                    stage: Stage::Start(err.start_failure()),
+                    retryable,
                     message: message.clone(),
                 };
                 i.failure_action = Some(detent_core::pipeline::FailureAction::Retry);
@@ -609,7 +688,7 @@ impl Session {
                     return Outcome::Abandoned;
                 }
                 Msg::Control(Some(Control::Retry(id))) => {
-                    if self.items.iter().any(|i| i.id == id) && err.retryable() {
+                    if self.items.iter().any(|i| i.id == id) && retryable {
                         self.requeue_all();
                         return Outcome::Retry;
                     }
@@ -787,11 +866,14 @@ impl Session {
         };
         let res = match req.request(body.clone()) {
             // The request connection broke: open another and try once more.
-            Err(ClientError::Connection(_)) => self.inner.open(false).and_then(|mut fresh| {
-                let r = fresh.request(body);
-                *req = fresh;
-                r
-            }),
+            Err(ClientError::Connection(_)) => self
+                .inner
+                .open_patient(false, RECONNECT_PATIENCE)
+                .and_then(|mut fresh| {
+                    let r = fresh.request(body);
+                    *req = fresh;
+                    r
+                }),
             other => other,
         };
         match res {
@@ -811,9 +893,9 @@ impl Session {
     /// Re-subscribes after the event connection dropped. `Ok(None)` if the
     /// helper is idle (the batch is over).
     fn reattach(&mut self) -> Result<Option<Conn>, ClientError> {
-        let mut sub = self.inner.open(false)?;
+        let mut sub = self.inner.open_patient(false, RECONNECT_PATIENCE)?;
         sub.subscribe()?;
-        let mut req = self.inner.open(false)?;
+        let mut req = self.inner.open_patient(false, RECONNECT_PATIENCE)?;
         match req.request(Request::Status)? {
             Response::Status(HelperStatus::Running { items }) => {
                 for v in &items {
@@ -836,6 +918,8 @@ pub struct PipeConnector {
     pipe: String,
     helper_exe: std::path::PathBuf,
     args: String,
+    /// The `--fake --test-unelevated` helper (not checked for elevation).
+    test: bool,
 }
 
 #[cfg(windows)]
@@ -848,6 +932,7 @@ impl PipeConnector {
             pipe: crate::pipe_name(session),
             helper_exe: std::env::current_exe()?.with_file_name("detent-helper.exe"),
             args: String::new(),
+            test: false,
         })
     }
 
@@ -859,6 +944,7 @@ impl PipeConnector {
             pipe: crate::pipe::test_pipe_name(session),
             helper_exe: std::env::current_exe()?.with_file_name("detent-helper.exe"),
             args: "--fake --test-unelevated".into(),
+            test: true,
         })
     }
 }
@@ -867,13 +953,28 @@ impl PipeConnector {
 impl Connector for PipeConnector {
     fn connect(&self) -> io::Result<Box<dyn Stream>> {
         let file = crate::pipe::connect(&self.pipe, std::time::Duration::from_secs(5))?;
+        // The test helper runs unelevated on its own pipe; the real one must
+        // be elevated, or someone else is posing as it.
+        if !self.test {
+            let id = crate::pipe::server_identity(&file);
+            if !id.is_elevated() {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!(
+                        "the program serving Detent's helper pipe (process {}) is not running \
+                         as administrator, so it is not Detent's helper; nothing was sent to it",
+                        id.pid
+                    ),
+                ));
+            }
+        }
         crate::pipe::allow_server_foreground(&file);
         Ok(Box::new(file))
     }
 
     fn launch(&self) -> Result<(), ClientError> {
         use std::time::{Duration, Instant};
-        let test = self.args.contains("--test-unelevated");
+        let test = self.test;
         let process = if test {
             crate::pipe::spawn_test_helper(&self.helper_exe, &self.args)
                 .map_err(|e| ClientError::Launch(e.to_string()))?
@@ -924,7 +1025,9 @@ mod tests {
         let id = CandidateId::windows_update(&u, 201);
         assert_eq!(
             install_item_for_id(&id),
-            Some(InstallItem::InstallWindowsUpdate { update_id: u.clone() })
+            Some(InstallItem::InstallWindowsUpdate {
+                update_id: u.clone()
+            })
         );
         let m = ManifestId::new("dp-wlan-1").unwrap();
         assert_eq!(
@@ -964,6 +1067,128 @@ mod tests {
         );
     }
 
+    /// A connector whose pipe is missing `misses` times, then answers the
+    /// handshake.
+    struct Flaky {
+        misses: std::sync::Mutex<u32>,
+        launches: std::sync::atomic::AtomicU32,
+    }
+
+    impl Flaky {
+        fn new(misses: u32) -> Arc<Self> {
+            Arc::new(Self {
+                misses: std::sync::Mutex::new(misses),
+                launches: std::sync::atomic::AtomicU32::new(0),
+            })
+        }
+    }
+
+    impl Connector for Flaky {
+        fn connect(&self) -> io::Result<Box<dyn Stream>> {
+            let mut m = self.misses.lock().unwrap();
+            if *m > 0 {
+                *m -= 1;
+                return Err(io::ErrorKind::NotFound.into());
+            }
+            let mut reply = Vec::new();
+            let ack = crate::accept_hello(&Hello::new(ClientKind::App), "test").unwrap();
+            write_frame(&mut reply, &HelperMessage::HelloAck(ack)).unwrap();
+            Ok(Box::new(Duplex(io::Cursor::new(reply))))
+        }
+
+        fn launch(&self) -> Result<(), ClientError> {
+            self.launches
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            *self.misses.lock().unwrap() = 0;
+            Ok(())
+        }
+    }
+
+    /// Reads canned bytes; swallows writes.
+    struct Duplex(io::Cursor<Vec<u8>>);
+
+    impl io::Read for Duplex {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.0.read(buf)
+        }
+    }
+
+    impl io::Write for Duplex {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn inner(c: Arc<Flaky>) -> Inner {
+        Inner {
+            connector: c,
+            kind: ClientKind::App,
+            restore_point: true,
+        }
+    }
+
+    #[test]
+    fn a_patient_reconnect_waits_instead_of_launching_a_second_helper() {
+        let c = Flaky::new(3);
+        assert!(
+            inner(c.clone())
+                .open_patient(true, RECONNECT_PATIENCE)
+                .is_ok()
+        );
+        assert_eq!(c.launches.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn an_impatient_open_launches_the_helper() {
+        let c = Flaky::new(1);
+        assert!(inner(c.clone()).open(true).is_ok());
+        assert_eq!(c.launches.load(std::sync::atomic::Ordering::SeqCst), 1);
+        // Without launching, a missing helper is NotRunning at once.
+        let c = Flaky::new(1);
+        assert!(matches!(inner(c).open(false), Err(ClientError::NotRunning)));
+    }
+
+    #[test]
+    fn start_failures_are_structured() {
+        let h = |code| {
+            ClientError::Helper(IpcError {
+                code,
+                message: String::new(),
+            })
+        };
+        assert_eq!(
+            h(ErrorCode::Declined).start_failure(),
+            StartFailure::Declined
+        );
+        assert_eq!(
+            h(ErrorCode::Preflight).start_failure(),
+            StartFailure::PreflightBlocked
+        );
+        assert_eq!(h(ErrorCode::Busy).start_failure(), StartFailure::Busy);
+        assert_eq!(
+            h(ErrorCode::NotFound).start_failure(),
+            StartFailure::NoLongerOffered
+        );
+        assert_eq!(h(ErrorCode::Policy).start_failure(), StartFailure::Refused);
+        assert_eq!(
+            ClientError::ElevationDeclined.start_failure(),
+            StartFailure::ElevationDeclined
+        );
+        assert_eq!(
+            ClientError::Connection(String::new()).start_failure(),
+            StartFailure::ConnectionLost
+        );
+        assert_eq!(
+            ClientError::NotRunning.start_failure(),
+            StartFailure::HelperNotStarted
+        );
+        assert!(!StartFailure::NoLongerOffered.retryable());
+    }
+
     #[test]
     fn retryable_errors() {
         assert!(ClientError::ElevationDeclined.retryable());
@@ -980,6 +1205,13 @@ mod tests {
             message: "update".into(),
         });
         assert!(!old.retryable());
+    }
+
+    #[test]
+    fn an_impostor_pipe_is_not_retried() {
+        let e: ClientError = io::Error::new(io::ErrorKind::PermissionDenied, "not elevated").into();
+        assert!(matches!(e, ClientError::Launch(_)));
+        assert_eq!(e.start_failure(), StartFailure::HelperNotStarted);
     }
 
     #[test]

@@ -8,7 +8,8 @@
 //! pack drivers *by manifest id* (from a manifest the helper verified),
 //! Microsoft Update Catalog drivers *by update id* and NVIDIA drivers *by
 //! download id* (the helper repeats the lookup and downloads itself), roll
-//! back a device, create a restore point, plus status/subscribe/cancel. No
+//! back a device or everything from one journal entry (one confirmation),
+//! create a restore point, plus status/subscribe/cancel. No
 //! paths, hashes or commands ever come from the caller, and every id is
 //! validated on deserialization (see `detent_core::ids`).
 //!
@@ -23,7 +24,7 @@ pub mod pipe;
 use std::io::{Read, Write};
 
 use detent_core::{
-    ids::{CandidateId, DeviceInstanceId, ManifestId, UpdateId},
+    ids::{CandidateId, DeviceInstanceId, EntryId, ManifestId, UpdateId},
     journal::RestorePointStatus,
     pipeline::ItemView,
     runner::BatchEvent,
@@ -33,7 +34,7 @@ use futures::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 /// Protocol version. Bump on any incompatible change to the messages below.
-pub const PROTOCOL_VERSION: u32 = 2;
+pub const PROTOCOL_VERSION: u32 = 3;
 
 /// Largest accepted frame payload (1 MiB). A 300-driver status fits easily.
 pub const MAX_FRAME_LEN: usize = 1 << 20;
@@ -108,6 +109,10 @@ pub enum Request {
     Rollback {
         device_instance_id: DeviceInstanceId,
     },
+    /// Undo everything still undoable from one journal entry (a batch or a
+    /// rollback), newest change first, after **one** confirmation window
+    /// that lists every device.
+    RollbackEntry { entry: EntryId },
     /// Create a restore point now.
     CreateRestorePoint,
     /// Current state.
@@ -147,8 +152,28 @@ pub enum Response {
     Status(HelperStatus),
     RestorePoint(RestorePointStatus),
     Rollback(RollbackOutcome),
+    /// One result per device of a [`Request::RollbackEntry`], in the order
+    /// they were undone. Some may have failed; the rest still ran.
+    RollbackEntry {
+        results: Vec<DeviceRollback>,
+    },
     Subscribed,
     Cancelled,
+}
+
+/// One device of a [`Request::RollbackEntry`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceRollback {
+    pub device_instance_id: DeviceInstanceId,
+    pub result: RollbackResult,
+}
+
+/// How one device's rollback went.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "result")]
+pub enum RollbackResult {
+    RolledBack(RollbackOutcome),
+    Failed { message: String },
 }
 
 /// Error codes.
@@ -167,6 +192,9 @@ pub enum ErrorCode {
     NotFound,
     /// Refused by policy (the helper re-evaluates every item).
     Policy,
+    /// A preflight check blocks installing now (pending restart, battery,
+    /// BitLocker, low disk space...); the message says which.
+    Preflight,
     /// Malformed request.
     Invalid,
     Internal,
@@ -417,6 +445,10 @@ mod tests {
                 body: Request::CreateRestorePoint,
             },
             ClientMessage::Request {
+                id: 8,
+                body: Request::RollbackEntry { entry: EntryId(4) },
+            },
+            ClientMessage::Request {
                 id: 3,
                 body: Request::Status,
             },
@@ -440,6 +472,35 @@ mod tests {
             let back: ClientMessage = read_frame(&mut Cursor::new(frame)).unwrap().unwrap();
             assert_eq!(back, r);
         }
+    }
+
+    #[test]
+    fn rollback_entry_replies_round_trip() {
+        let dev = DeviceInstanceId::new(r"USB\VID_1038&PID_12AA\1").unwrap();
+        let msg = HelperMessage::Response {
+            id: 3,
+            result: Ok(Response::RollbackEntry {
+                results: vec![
+                    DeviceRollback {
+                        device_instance_id: dev.clone(),
+                        result: RollbackResult::RolledBack(RollbackOutcome {
+                            method: detent_core::journal::RollbackMethod::RemoveAndRescan,
+                            bound_after: None,
+                            reboot_required: false,
+                        }),
+                    },
+                    DeviceRollback {
+                        device_instance_id: dev,
+                        result: RollbackResult::Failed {
+                            message: "no previous driver".into(),
+                        },
+                    },
+                ],
+            }),
+        };
+        let frame = encode(&msg).unwrap();
+        let back: HelperMessage = read_frame(&mut Cursor::new(frame)).unwrap().unwrap();
+        assert_eq!(back, msg);
     }
 
     #[test]
