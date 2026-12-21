@@ -34,7 +34,7 @@ use windows::{
             },
         },
     },
-    core::{BOOL, BSTR, Interface, w},
+    core::{BOOL, BSTR, Interface, PCWSTR, w},
 };
 
 use crate::{
@@ -176,6 +176,10 @@ pub(crate) fn create_restore_point(description: &str) -> Result<RestorePointStat
         llSequenceNumber: 0,
         szDescription: text,
     };
+    // Windows reuses a point made in the last 24 hours (ours too, with the
+    // same description): only a sequence number above every earlier one is
+    // a new point. `None`: unknown (WMI unavailable).
+    let newest_before = newest_restore_point_wmi().ok();
     let mut status = STATEMGRSTATUS::default();
     // SAFETY: both structs are fully initialized and live for the call.
     let ok = unsafe { SRSetRestorePointW(&raw const info, &raw mut status) }.as_bool();
@@ -207,13 +211,14 @@ pub(crate) fn create_restore_point(description: &str) -> Result<RestorePointStat
             reason: format!("System Restore returned an invalid sequence number {sequence}"),
         });
     };
+    if let Some(Some(before)) = newest_before
+        && seq <= before
+    {
+        return Ok(reused(seq));
+    }
     Ok(match restore_point_description_wmi(seq) {
         Ok(Some(found)) if found == desc => RestorePointStatus::Created { sequence: seq },
-        Ok(Some(_)) => RestorePointStatus::Skipped {
-            reason: format!(
-                "Windows reused restore point {seq}: it makes at most one every 24 hours"
-            ),
-        },
+        Ok(Some(_)) => reused(seq),
         Ok(None) => RestorePointStatus::Skipped {
             reason: format!("Windows reported restore point {seq}, but it does not exist"),
         },
@@ -222,8 +227,35 @@ pub(crate) fn create_restore_point(description: &str) -> Result<RestorePointStat
     })
 }
 
+fn reused(seq: u32) -> RestorePointStatus {
+    RestorePointStatus::Skipped {
+        reason: format!("Windows reused restore point {seq}: it makes at most one every 24 hours"),
+    }
+}
+
 /// The description of restore point `seq` from WMI (`root\default:SystemRestore`).
 fn restore_point_description_wmi(seq: u32) -> Result<Option<String>, Failure> {
+    Ok(system_restore_column(
+        &format!("SELECT Description FROM SystemRestore WHERE SequenceNumber = {seq}"),
+        w!("Description"),
+    )?
+    .into_iter()
+    .next())
+}
+
+/// The highest restore-point sequence number now (`None`: there is none).
+fn newest_restore_point_wmi() -> Result<Option<u32>, Failure> {
+    Ok(system_restore_column(
+        "SELECT SequenceNumber FROM SystemRestore",
+        w!("SequenceNumber"),
+    )?
+    .iter()
+    .filter_map(|s| s.trim().parse::<u32>().ok())
+    .max())
+}
+
+/// One column of every row a WQL query on `root\default` returns, as text.
+fn system_restore_column(query: &str, column: PCWSTR) -> Result<Vec<String>, Failure> {
     let f = failure("checking the restore point");
     // SAFETY: (whole block) COM is initialized on this thread; every
     // interface is used on it; VARIANT and CoTaskMem strings are freed below.
@@ -255,29 +287,31 @@ fn restore_point_description_wmi(seq: u32) -> Result<Option<String>, Failure> {
         let rows = services
             .ExecQuery(
                 &BSTR::from("WQL"),
-                &BSTR::from(format!(
-                    "SELECT Description FROM SystemRestore WHERE SequenceNumber = {seq}"
-                )),
+                &BSTR::from(query),
                 WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY,
                 None,
             )
             .map_err(&f)?;
-        let mut row: [Option<IWbemClassObject>; 1] = [None];
-        let mut n = 0u32;
-        rows.Next(WBEM_INFINITE, &mut row, &raw mut n)
-            .ok()
-            .map_err(&f)?;
-        let Some(obj) = row[0].take().filter(|_| n == 1) else {
-            return Ok(None);
-        };
-        let mut v = VARIANT::default();
-        obj.Get(w!("Description"), 0, &raw mut v, None, None)
-            .map_err(&f)?;
-        let text = VariantToStringAlloc(&raw const v);
-        let _ = VariantClear(&raw mut v);
-        let p = text.map_err(&f)?;
-        let s = p.to_string().unwrap_or_default();
-        CoTaskMemFree(Some(p.0.cast_const().cast()));
-        Ok(Some(s))
+        let mut out = Vec::new();
+        // System Restore keeps a few dozen points at most; the cap only
+        // bounds a misbehaving provider.
+        for _ in 0..4096 {
+            let mut row: [Option<IWbemClassObject>; 1] = [None];
+            let mut n = 0u32;
+            rows.Next(WBEM_INFINITE, &mut row, &raw mut n)
+                .ok()
+                .map_err(&f)?;
+            let Some(obj) = row[0].take().filter(|_| n == 1) else {
+                break;
+            };
+            let mut v = VARIANT::default();
+            obj.Get(column, 0, &raw mut v, None, None).map_err(&f)?;
+            let text = VariantToStringAlloc(&raw const v);
+            let _ = VariantClear(&raw mut v);
+            let p = text.map_err(&f)?;
+            out.push(p.to_string().unwrap_or_default());
+            CoTaskMemFree(Some(p.0.cast_const().cast()));
+        }
+        Ok(out)
     }
 }
