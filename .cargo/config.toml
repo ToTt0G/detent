@@ -1,0 +1,13 @@
+[alias]
+xtask = "run --quiet --package xtask --"
+
+[env]
+# Builds of detent-app for Windows from Linux need precompiled GPUI shaders;
+# scripts/build-windows.sh sets GPUI_SHADERS_DIR. See docs/BUILDING.md.
+
+[target.x86_64-pc-windows-msvc]
+# Link the C runtime statically: no VCRUNTIME140.dll dependency on the user's PC.
+rustflags = ["-C", "target-feature=+crt-static"]
+
+[target.aarch64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

@@ -1,0 +1,7 @@
+[toolchain]
+# GPUI tracks the latest stable Rust and makes no MSRV promise, so we pin an
+# exact stable release and bump it deliberately (CI and every dev box match).
+channel = "1.100.0"
+components = ["rustfmt", "clippy"]
+targets = ["x86_64-pc-windows-msvc"]
+profile = "minimal"

@@ -1,0 +1,657 @@
+//! Policy: which candidates may be offered, and why.
+//!
+//! The helper enforces this too (PLAN §3: "where policy is enforced, not the
+//! UI"); the UI only uses it to show the same answer early.
+//!
+//! # Ranking
+//! Windows picks a driver by **signature → match quality → date → version**
+//! (lower rank wins; ties broken by newer date, then higher version). We offer
+//! a candidate only if it would outrank the installed driver under that order,
+//! with these deliberate deviations, each stricter than Windows:
+//!
+//! - WHQL ranks above attestation-signed (Windows treats them alike).
+//! - A candidate with an **older date** is never offered, even if it has a
+//!   better signature or match (UniGetUI #6016: Windows Update offering a 2017
+//!   driver over a 2022 one).
+//! - Sentinel dates (2006-06-21 inbox, 1968/1970 Intel placeholders) carry no
+//!   information: a sentinel-dated candidate never wins on date; an installed
+//!   driver with a sentinel date is compared by version (same provider) or
+//!   replaced by a real vendor driver (different provider).
+//! - A candidate whose date is unknown (e.g. an unparseable Windows Update
+//!   title) is never considered newer.
+//! - Unknown or missing signatures are never offered.
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    category::Category,
+    device::{Candidate, Device, InstalledDriver, SignerClass, SourceKind},
+    ids::{CandidateId, DeviceInstanceId, HardwareId},
+    version::{DriverDate, DriverVersion, SentinelDate},
+};
+
+/// Policy tiers (PLAN §3), in install order.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum Tier {
+    /// Everything else.
+    #[default]
+    Normal,
+    /// Network adapters: installed after all downloads finish; warns over Remote Desktop.
+    Network,
+    /// Storage controllers and disks: Windows Update only, installed last, restore point required.
+    BootCriticalStorage,
+    /// UEFI / device firmware: never in "Update all"; AC power; cannot be undone.
+    Firmware,
+}
+
+/// Why a candidate is offered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OfferReason {
+    /// The device has no working driver.
+    MissingDriver,
+    /// Newer date (or same date, higher version).
+    Newer,
+    /// Same date/version, stronger signature (e.g. WHQL over attestation).
+    BetterSignature,
+    /// Same date/version, more specific hardware-id match.
+    BetterMatch,
+    /// Replaces an inbox/placeholder-dated driver with a vendor driver.
+    ReplacesGeneric,
+}
+
+/// Why a candidate is not offered.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "reason", content = "detail")]
+pub enum RejectReason {
+    /// The candidate names a different device.
+    WrongDevice,
+    /// On Microsoft's vulnerable-driver blocklist or Detent's own blocklist.
+    Blocklisted(String),
+    /// Signature unknown or unsigned.
+    UntrustedSignature,
+    /// Weaker signature than the installed driver.
+    WeakerSignature,
+    /// Matches a less specific id than the installed driver.
+    WorseMatch,
+    /// Date unknown (e.g. unparseable title): never newer.
+    UnknownDate,
+    /// Placeholder date: never wins on date.
+    SentinelDate,
+    /// Older than the installed driver.
+    Older,
+    /// Same or lower version at the same date.
+    NotNewer,
+    /// Boot-critical storage drivers come from Windows Update only.
+    StorageFromPack,
+    /// Driver packs are offered for missing / problem devices only (default).
+    PackForWorkingDevice,
+}
+
+/// Verdict for one candidate.
+pub type Verdict = Result<OfferReason, RejectReason>;
+
+/// User-adjustable policy options (hidden settings).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct PolicyOptions {
+    /// Offer pack drivers for devices that already work. Default `false`.
+    pub packs_for_working_devices: bool,
+}
+
+/// A bad driver/device pair. Fields left `None` match anything.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlockEntry {
+    /// Device hardware-id prefix (upper case), e.g. `PCI\VEN_10EC&DEV_8168`.
+    pub hardware_id_prefix: Option<String>,
+    /// Provider (case-insensitive).
+    pub provider: Option<String>,
+    /// Inclusive version range.
+    pub versions: Option<(DriverVersion, DriverVersion)>,
+    /// Shown to the user.
+    pub reason: String,
+}
+
+/// Blocked driver/device pairs: Microsoft's vulnerable-driver list plus Detent's
+/// signed, remotely updated list. Fetching and signature checks live elsewhere;
+/// this is the matcher.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Blocklist {
+    /// Entries.
+    pub entries: Vec<BlockEntry>,
+}
+
+impl Blocklist {
+    /// The first entry blocking `candidate` on `device`.
+    #[must_use]
+    pub fn find(&self, device: &Device, candidate: &Candidate) -> Option<&BlockEntry> {
+        self.entries.iter().find(|e| {
+            let hw_ok = e.hardware_id_prefix.as_ref().is_none_or(|p| {
+                let p = p.to_ascii_uppercase();
+                device
+                    .hardware_ids
+                    .iter()
+                    .any(|h: &HardwareId| h.as_str().starts_with(&p))
+            });
+            let prov_ok = e.provider.as_ref().is_none_or(|p| {
+                candidate
+                    .provider
+                    .as_ref()
+                    .is_some_and(|cp| cp.eq_ignore_ascii_case(p))
+            });
+            let ver_ok = e
+                .versions
+                .is_none_or(|(lo, hi)| candidate.version.is_some_and(|v| (lo..=hi).contains(&v)));
+            hw_ok && prov_ok && ver_ok
+        })
+    }
+}
+
+/// Decides whether `candidate` should be offered for `device`.
+pub fn evaluate(
+    device: &Device,
+    candidate: &Candidate,
+    blocklist: &Blocklist,
+    options: PolicyOptions,
+) -> Verdict {
+    if candidate.device != device.instance_id {
+        return Err(RejectReason::WrongDevice);
+    }
+    if let Some(entry) = blocklist.find(device, candidate) {
+        return Err(RejectReason::Blocklisted(entry.reason.clone()));
+    }
+    if candidate.signer.trust() == 0 {
+        return Err(RejectReason::UntrustedSignature);
+    }
+    let from_pack = candidate.source.kind() == SourceKind::Pack;
+    if from_pack && device.tier() == Tier::BootCriticalStorage {
+        return Err(RejectReason::StorageFromPack);
+    }
+    if device.needs_driver() {
+        return Ok(OfferReason::MissingDriver);
+    }
+    if from_pack && !options.packs_for_working_devices {
+        return Err(RejectReason::PackForWorkingDevice);
+    }
+    match &device.installed {
+        Some(installed) => rank(installed, candidate),
+        None => Ok(OfferReason::MissingDriver),
+    }
+}
+
+/// Compares a candidate with the installed driver (see module docs).
+pub fn rank(installed: &InstalledDriver, c: &Candidate) -> Verdict {
+    use std::cmp::Ordering::{Equal, Greater, Less};
+
+    if c.signer.trust() == 0 {
+        return Err(RejectReason::UntrustedSignature);
+    }
+    // 1. Signature.
+    let sig = c.signer.trust().cmp(&installed.signer.trust());
+    if sig == Less {
+        return Err(RejectReason::WeakerSignature);
+    }
+    // 2. Match quality (only when both are known; smaller MatchRank is better).
+    let matched = match (c.match_rank, installed.match_rank) {
+        (Some(cm), Some(im)) => im.cmp(&cm), // Greater = candidate better
+        _ => Equal,
+    };
+    if matched == Less {
+        return Err(RejectReason::WorseMatch);
+    }
+    let strictly_better = || {
+        if sig == Greater {
+            Ok(OfferReason::BetterSignature)
+        } else if matched == Greater {
+            Ok(OfferReason::BetterMatch)
+        } else {
+            Err(RejectReason::NotNewer)
+        }
+    };
+    let newer_version = |reject: RejectReason| match (c.version, installed.version) {
+        (Some(cv), Some(iv)) if cv > iv => Ok(OfferReason::Newer),
+        (Some(_), Some(_)) => Err(reject),
+        _ => Err(RejectReason::UnknownDate),
+    };
+
+    // 3. Date, with sentinels.
+    let Some(c_date) = c.date else {
+        return Err(RejectReason::UnknownDate);
+    };
+    let i_sentinel = installed.date.map(DriverDate::sentinel);
+    match (c_date.sentinel(), i_sentinel) {
+        // Both placeholder-dated (e.g. Intel INF 1968 over Intel INF 1968): versions decide.
+        (Some(cs), Some(Some(is))) if cs == is => {
+            newer_version(RejectReason::NotNewer).or_else(|_| strictly_better())
+        }
+        // A placeholder-dated candidate never beats anything on date.
+        (Some(_), _) => Err(RejectReason::SentinelDate),
+        // Installed has no meaningful date.
+        (None, None | Some(Some(_))) => {
+            let same_provider = c
+                .provider
+                .as_deref()
+                .is_some_and(|p| p.eq_ignore_ascii_case(&installed.provider));
+            if same_provider {
+                newer_version(RejectReason::NotNewer).or_else(|_| strictly_better())
+            } else if matches!(i_sentinel, Some(Some(SentinelDate::MicrosoftInbox)))
+                || installed.signer == SignerClass::Inbox
+                || matches!(i_sentinel, Some(Some(SentinelDate::Placeholder)))
+            {
+                Ok(OfferReason::ReplacesGeneric)
+            } else {
+                // Unknown installed date, different provider: we can't prove it's newer.
+                Err(RejectReason::UnknownDate)
+            }
+        }
+        (None, Some(None)) => {
+            let i_date = installed.date.unwrap_or(c_date);
+            match c_date.cmp(&i_date) {
+                Less => Err(RejectReason::Older),
+                Greater => Ok(OfferReason::Newer),
+                Equal => match (c.version, installed.version) {
+                    (Some(cv), Some(iv)) if cv > iv => Ok(OfferReason::Newer),
+                    _ => strictly_better(),
+                },
+            }
+        }
+    }
+}
+
+/// A candidate that passed policy, ready for the UI list and batch planning.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OfferedUpdate {
+    /// The candidate.
+    pub candidate: Candidate,
+    /// Device name (untrusted text, copied for display).
+    pub device_name: crate::device::UntrustedText,
+    /// The installed driver's version, for "566.36 → 581.42".
+    pub installed_version: Option<DriverVersion>,
+    /// UI group.
+    pub category: Category,
+    /// Policy tier.
+    pub tier: Tier,
+    /// Why it's offered.
+    pub reason: OfferReason,
+}
+
+/// Result of evaluating every candidate from a scan.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Evaluation {
+    /// At most one offer per device (the best), in input order.
+    pub offered: Vec<OfferedUpdate>,
+    /// Everything else, with the reason.
+    pub rejected: Vec<(CandidateId, RejectReason)>,
+}
+
+/// Evaluates candidates against the device list; keeps the best offer per device.
+#[must_use]
+pub fn evaluate_all(
+    devices: &[Device],
+    candidates: impl IntoIterator<Item = Candidate>,
+    blocklist: &Blocklist,
+    options: PolicyOptions,
+) -> Evaluation {
+    let by_id: BTreeMap<&DeviceInstanceId, &Device> =
+        devices.iter().map(|d| (&d.instance_id, d)).collect();
+    let mut out = Evaluation::default();
+    let mut best: BTreeMap<DeviceInstanceId, usize> = BTreeMap::new();
+    for c in candidates {
+        let Some(device) = by_id.get(&c.device) else {
+            out.rejected.push((c.id.clone(), RejectReason::WrongDevice));
+            continue;
+        };
+        match evaluate(device, &c, blocklist, options) {
+            Err(r) => out.rejected.push((c.id.clone(), r)),
+            Ok(reason) => {
+                let offer = OfferedUpdate {
+                    device_name: device.name.clone(),
+                    installed_version: device.installed.as_ref().and_then(|i| i.version),
+                    category: device.category(),
+                    tier: device.tier(),
+                    reason,
+                    candidate: c,
+                };
+                if let Some(&i) = best.get(&offer.candidate.device) {
+                    let prev = &out.offered[i];
+                    let newer = (offer.candidate.date, offer.candidate.version)
+                        > (prev.candidate.date, prev.candidate.version);
+                    let (keep, drop) = if newer {
+                        (offer, prev.clone())
+                    } else {
+                        (prev.clone(), offer)
+                    };
+                    out.rejected
+                        .push((drop.candidate.id.clone(), RejectReason::NotNewer));
+                    out.offered[i] = keep;
+                } else {
+                    best.insert(offer.candidate.device.clone(), out.offered.len());
+                    out.offered.push(offer);
+                }
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        device::{CandidateSource, MatchRank, UntrustedText},
+        ids::{ClassGuid, ManifestId, UpdateId},
+        version::DriverDate,
+    };
+
+    fn date(s: &str) -> DriverDate {
+        DriverDate::parse(s).unwrap()
+    }
+    fn ver(s: &str) -> DriverVersion {
+        s.parse().unwrap()
+    }
+
+    fn installed(d: &str, v: &str, signer: SignerClass) -> InstalledDriver {
+        InstalledDriver {
+            inf_name: "oem1.inf".into(),
+            provider: "Contoso".into(),
+            version: Some(ver(v)),
+            date: Some(date(d)),
+            signer,
+            match_rank: Some(MatchRank::HardwareId(1)),
+        }
+    }
+
+    fn device(class: &str, inst: Option<InstalledDriver>) -> Device {
+        Device {
+            instance_id: DeviceInstanceId::new(r"PCI\VEN_1234&DEV_5678\0").unwrap(),
+            hardware_ids: vec![HardwareId::new(r"PCI\VEN_1234&DEV_5678").unwrap()],
+            compatible_ids: vec![],
+            class_guid: None,
+            class_name: Some(class.into()),
+            name: UntrustedText::new("Test device"),
+            manufacturer: None,
+            installed: inst,
+            problem_code: None,
+        }
+    }
+
+    fn wu(d: Option<&str>, v: Option<&str>, signer: SignerClass) -> Candidate {
+        let source = CandidateSource::WindowsUpdate {
+            update_id: UpdateId::new("0b4a5f2e-1c3d-4e5f-8a9b-0c1d2e3f4a5b").unwrap(),
+            revision: 1,
+        };
+        Candidate {
+            id: source.candidate_id(),
+            device: DeviceInstanceId::new(r"PCI\VEN_1234&DEV_5678\0").unwrap(),
+            source,
+            version: v.map(ver),
+            date: d.map(date),
+            provider: Some("Contoso".into()),
+            size_bytes: 1,
+            signer,
+            match_rank: Some(MatchRank::HardwareId(1)),
+            class_guid: None::<ClassGuid>,
+            title: UntrustedText::new("Contoso - Display - 1.0"),
+            reboot_likely: false,
+        }
+    }
+
+    fn pack(c: Candidate) -> Candidate {
+        let source = CandidateSource::Pack {
+            pack: "DP_Test.7z".into(),
+            inf_path: "x/y.inf".into(),
+            manifest_id: ManifestId::new("dp-test-y").unwrap(),
+        };
+        Candidate {
+            id: source.candidate_id(),
+            source,
+            ..c
+        }
+    }
+
+    const W: SignerClass = SignerClass::Whql;
+    const A: SignerClass = SignerClass::Attestation;
+
+    #[test]
+    fn newer_date_is_offered() {
+        let i = installed("2024-01-01", "1.0.0.0", W);
+        assert_eq!(
+            rank(&i, &wu(Some("2024-06-01"), Some("1.1"), W)),
+            Ok(OfferReason::Newer)
+        );
+    }
+
+    #[test]
+    fn date_beats_version() {
+        // Windows ranks by date before version: newer date, lower version still wins.
+        let i = installed("2024-01-01", "30.0.0.0", W);
+        assert_eq!(
+            rank(&i, &wu(Some("2024-06-01"), Some("27.0"), W)),
+            Ok(OfferReason::Newer)
+        );
+    }
+
+    #[test]
+    fn same_date_higher_version_is_offered() {
+        let i = installed("2024-01-01", "1.0.0.0", W);
+        assert_eq!(
+            rank(&i, &wu(Some("2024-01-01"), Some("1.0.0.1"), W)),
+            Ok(OfferReason::Newer)
+        );
+        assert_eq!(
+            rank(&i, &wu(Some("2024-01-01"), Some("1.0.0.0"), W)),
+            Err(RejectReason::NotNewer)
+        );
+    }
+
+    #[test]
+    fn unigetui_6016_older_driver_from_windows_update_is_rejected() {
+        // WU offered a 2017 driver while a 2022 one was installed.
+        let i = installed("2022-05-10", "27.20.100.9999", W);
+        let c = wu(Some("2017-03-01"), Some("21.20.16.4590"), W);
+        assert_eq!(rank(&i, &c), Err(RejectReason::Older));
+    }
+
+    #[test]
+    fn older_date_rejected_even_with_better_signature() {
+        let i = installed("2022-05-10", "2.0", SignerClass::Authenticode);
+        assert_eq!(
+            rank(&i, &wu(Some("2021-01-01"), Some("3.0"), W)),
+            Err(RejectReason::Older)
+        );
+    }
+
+    #[test]
+    fn whql_beats_attestation() {
+        let i = installed("2024-01-01", "1.0", A);
+        assert_eq!(
+            rank(&i, &wu(Some("2024-01-01"), Some("1.0"), W)),
+            Ok(OfferReason::BetterSignature)
+        );
+        // An attestation-signed candidate cannot replace a WHQL driver, even if newer.
+        let i = installed("2024-01-01", "1.0", W);
+        assert_eq!(
+            rank(&i, &wu(Some("2025-01-01"), Some("2.0"), A)),
+            Err(RejectReason::WeakerSignature)
+        );
+    }
+
+    #[test]
+    fn unknown_or_unsigned_never_offered() {
+        let i = installed("2024-01-01", "1.0", SignerClass::Unknown);
+        for s in [SignerClass::Unknown, SignerClass::Unsigned] {
+            assert_eq!(
+                rank(&i, &wu(Some("2025-01-01"), Some("2.0"), s)),
+                Err(RejectReason::UntrustedSignature)
+            );
+        }
+    }
+
+    #[test]
+    fn worse_match_rejected_better_match_offered() {
+        let i = installed("2024-01-01", "1.0", W);
+        let mut c = wu(Some("2025-01-01"), Some("2.0"), W);
+        c.match_rank = Some(MatchRank::CompatibleId(0));
+        assert_eq!(rank(&i, &c), Err(RejectReason::WorseMatch));
+        let mut c = wu(Some("2024-01-01"), Some("1.0"), W);
+        c.match_rank = Some(MatchRank::HardwareId(0));
+        assert_eq!(rank(&i, &c), Ok(OfferReason::BetterMatch));
+    }
+
+    #[test]
+    fn unparseable_title_never_newer() {
+        let i = installed("2024-01-01", "1.0", W);
+        assert_eq!(rank(&i, &wu(None, None, W)), Err(RejectReason::UnknownDate));
+        // Same date but version unknown: not newer.
+        assert_eq!(
+            rank(&i, &wu(Some("2024-01-01"), None, W)),
+            Err(RejectReason::NotNewer)
+        );
+    }
+
+    #[test]
+    fn inbox_sentinel_installed_is_replaced_by_vendor_driver() {
+        let mut i = installed("2006-06-21", "10.0.22621.1", SignerClass::Inbox);
+        i.provider = "Microsoft".into();
+        assert_eq!(
+            rank(&i, &wu(Some("2023-01-01"), Some("6.0.1"), W)),
+            Ok(OfferReason::ReplacesGeneric)
+        );
+    }
+
+    #[test]
+    fn intel_placeholder_candidate_never_wins_on_date() {
+        let i = installed("2023-01-01", "1.0", W);
+        assert_eq!(
+            rank(&i, &wu(Some("1968-07-18"), Some("10.1.99.9"), W)),
+            Err(RejectReason::SentinelDate)
+        );
+        // 1970 too.
+        assert_eq!(
+            rank(&i, &wu(Some("1970-01-01"), Some("10.1.99.9"), W)),
+            Err(RejectReason::SentinelDate)
+        );
+    }
+
+    #[test]
+    fn intel_placeholder_both_sides_compares_versions() {
+        let i = installed("1968-07-18", "10.1.18.1", W);
+        assert_eq!(
+            rank(&i, &wu(Some("1968-07-18"), Some("10.1.19.4"), W)),
+            Ok(OfferReason::Newer)
+        );
+        assert_eq!(
+            rank(&i, &wu(Some("1968-07-18"), Some("10.1.17.0"), W)),
+            Err(RejectReason::NotNewer)
+        );
+    }
+
+    #[test]
+    fn missing_driver_offered_but_packs_not_for_working_devices() {
+        let d = device("Biometric", None);
+        let c = pack(wu(Some("2023-01-01"), Some("3.12.804.1"), W));
+        assert_eq!(
+            evaluate(&d, &c, &Blocklist::default(), PolicyOptions::default()),
+            Ok(OfferReason::MissingDriver)
+        );
+        let d = device("Biometric", Some(installed("2020-01-01", "1.0", W)));
+        assert_eq!(
+            evaluate(&d, &c, &Blocklist::default(), PolicyOptions::default()),
+            Err(RejectReason::PackForWorkingDevice)
+        );
+        let opts = PolicyOptions {
+            packs_for_working_devices: true,
+        };
+        assert_eq!(
+            evaluate(&d, &c, &Blocklist::default(), opts),
+            Ok(OfferReason::Newer)
+        );
+    }
+
+    #[test]
+    fn problem_device_counts_as_missing() {
+        let mut d = device("System", Some(installed("2024-01-01", "1.0", W)));
+        d.problem_code = Some(crate::device::CM_PROB_FAILED_INSTALL);
+        let c = wu(Some("2020-01-01"), Some("0.9"), W);
+        assert_eq!(
+            evaluate(&d, &c, &Blocklist::default(), PolicyOptions::default()),
+            Ok(OfferReason::MissingDriver)
+        );
+    }
+
+    #[test]
+    fn storage_never_from_packs() {
+        let d = device("SCSIAdapter", None);
+        let c = pack(wu(Some("2025-01-01"), Some("2.0"), W));
+        assert_eq!(
+            evaluate(&d, &c, &Blocklist::default(), PolicyOptions::default()),
+            Err(RejectReason::StorageFromPack)
+        );
+    }
+
+    #[test]
+    fn blocklist_matches_hwid_provider_and_version() {
+        let d = device("Net", Some(installed("2020-01-01", "1.0", W)));
+        let c = wu(Some("2025-01-01"), Some("2.5"), W);
+        let bl = Blocklist {
+            entries: vec![BlockEntry {
+                hardware_id_prefix: Some(r"pci\ven_1234".into()),
+                provider: Some("contoso".into()),
+                versions: Some((ver("2.0"), ver("2.9"))),
+                reason: "BSOD on resume".into(),
+            }],
+        };
+        assert_eq!(
+            evaluate(&d, &c, &bl, PolicyOptions::default()),
+            Err(RejectReason::Blocklisted("BSOD on resume".into()))
+        );
+        let c = wu(Some("2025-01-01"), Some("3.0"), W);
+        assert_eq!(
+            evaluate(&d, &c, &bl, PolicyOptions::default()),
+            Ok(OfferReason::Newer)
+        );
+    }
+
+    #[test]
+    fn wrong_device_rejected() {
+        let mut d = device("Net", None);
+        d.instance_id = DeviceInstanceId::new(r"PCI\OTHER\1").unwrap();
+        let c = wu(Some("2025-01-01"), Some("3.0"), W);
+        assert_eq!(
+            evaluate(&d, &c, &Blocklist::default(), PolicyOptions::default()),
+            Err(RejectReason::WrongDevice)
+        );
+    }
+
+    #[test]
+    fn evaluate_all_keeps_best_offer_per_device() {
+        let d = device("Display", Some(installed("2020-01-01", "1.0", W)));
+        let mut a = wu(Some("2024-01-01"), Some("2.0"), W);
+        let mut b = wu(Some("2025-01-01"), Some("3.0"), W);
+        a.id = CandidateId::new("wu:a:1").unwrap();
+        b.id = CandidateId::new("wu:b:1").unwrap();
+        let old = wu(Some("2019-01-01"), Some("0.5"), W);
+        let ev = evaluate_all(
+            std::slice::from_ref(&d),
+            [a, b, old],
+            &Blocklist::default(),
+            PolicyOptions::default(),
+        );
+        assert_eq!(ev.offered.len(), 1);
+        assert_eq!(ev.offered[0].candidate.id.as_str(), "wu:b:1");
+        assert_eq!(ev.offered[0].category, Category::Display);
+        assert_eq!(ev.rejected.len(), 2);
+    }
+
+    #[test]
+    fn tiers_from_class() {
+        assert_eq!(device("Net", None).tier(), Tier::Network);
+        assert_eq!(device("Firmware", None).tier(), Tier::Firmware);
+        assert_eq!(device("hdc", None).tier(), Tier::BootCriticalStorage);
+        assert_eq!(device("MEDIA", None).tier(), Tier::Normal);
+    }
+}

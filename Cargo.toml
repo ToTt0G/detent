@@ -1,0 +1,75 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/core",
+    "crates/wu",
+    "crates/sdio",
+    "crates/helper",
+    "crates/ipc",
+    "crates/cli",
+    "crates/app",
+    "xtask",
+]
+default-members = ["crates/core", "crates/ipc", "crates/sdio", "crates/cli"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/detent-app/detent"
+publish = false
+
+[workspace.dependencies]
+detent-core = { path = "crates/core" }
+detent-ipc = { path = "crates/ipc" }
+detent-wu = { path = "crates/wu" }
+detent-sdio = { path = "crates/sdio" }
+
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+futures = { version = "0.3", default-features = false, features = ["std", "async-await", "executor"] }
+futures-timer = "3"
+clap = { version = "4", features = ["derive"] }
+anyhow = "1"
+gpui = "0.3.0"
+gpui_platform = "0.3.0"
+windows = "0.101"
+
+[workspace.lints.rust]
+unsafe_code = "deny"           # wu, helper and app opt out at crate root, with a reason
+missing_debug_implementations = "warn"
+unreachable_pub = "warn"
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[workspace.lints.clippy]
+# Every unsafe block needs a `// SAFETY:` comment explaining why it is sound.
+undocumented_unsafe_blocks = "deny"
+# Selective pedantic: the ones that catch real bugs, not style.
+cast_possible_truncation = "warn"
+cast_sign_loss = "warn"
+cast_lossless = "warn"
+checked_conversions = "warn"
+explicit_iter_loop = "warn"
+implicit_clone = "warn"
+inefficient_to_string = "warn"
+manual_let_else = "warn"
+match_same_arms = "warn"
+needless_pass_by_value = "warn"
+redundant_closure_for_method_calls = "warn"
+semicolon_if_nothing_returned = "warn"
+unnested_or_patterns = "warn"
+dbg_macro = "warn"
+todo = "warn"
+unwrap_used = "warn"           # tests may allow it
+print_stdout = "warn"          # cli opts out
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+debug = false
+
+[profile.dev.package."*"]
+opt-level = 1                  # GPUI is painfully slow at opt-level 0
