@@ -47,21 +47,22 @@ use detent_core::{
 use windows::{
     Win32::{
         Devices::DeviceAndDriverInstallation::{
-            DIIDFLAG_NOFINISHINSTALLUI, DiInstallDevice, DiInstallDriverW, DiUninstallDriverW,
-            DI_ENUMSINGLEINF, DI_QUIETINSTALL, SP_COPY_STYLE, SP_DEVINSTALL_PARAMS_W,
-            SP_DRVINFO_DATA_V2_W, SPDIT_COMPATDRIVER, SPOST_PATH, SetupCopyOEMInfW,
-            SetupDiBuildDriverInfoList, SetupDiGetDeviceInstallParamsW,
-            SetupDiGetSelectedDriverW, SetupDiSelectBestCompatDrv,
-            SetupDiSetDeviceInstallParamsW, DIINSTALLDRIVER_FLAGS, DIUNINSTALLDRIVER_FLAGS,
+            DI_ENUMSINGLEINF, DI_QUIETINSTALL, DIIDFLAG_NOFINISHINSTALLUI, DIINSTALLDRIVER_FLAGS,
+            DIUNINSTALLDRIVER_FLAGS, DiInstallDevice, DiInstallDriverW, DiUninstallDriverW,
+            SP_COPY_STYLE, SP_DEVINSTALL_PARAMS_W, SP_DRVINFO_DATA_V2_W, SPDIT_COMPATDRIVER,
+            SPOST_PATH, SetupCopyOEMInfW, SetupDiBuildDriverInfoList,
+            SetupDiGetDeviceInstallParamsW, SetupDiGetSelectedDriverW, SetupDiSelectBestCompatDrv,
+            SetupDiSetDeviceInstallParamsW,
         },
         Foundation::{HANDLE, HWND},
         Security::{
             Cryptography::{
-                CERT_CONTEXT, CTL_USAGE, CertFreeCertificateContext, CertGetEnhancedKeyUsage,
+                CERT_CONTEXT, CTL_USAGE,
                 Catalog::{
                     CryptCATAdminAcquireContext2, CryptCATAdminCalcHashFromFileHandle2,
                     CryptCATAdminReleaseContext,
                 },
+                CertFreeCertificateContext, CertGetEnhancedKeyUsage,
             },
             WinTrust::{
                 DRIVER_ACTION_VERIFY, DRIVER_VER_INFO, DRIVER_VER_MAJORMINOR,
@@ -116,13 +117,7 @@ impl CatAdmin {
         let subsystem = DRIVER_ACTION_VERIFY;
         // SAFETY: valid out-pointer and GUID; the algorithm name outlives the call.
         unsafe {
-            CryptCATAdminAcquireContext2(
-                &raw mut h,
-                Some(&raw const subsystem),
-                &alg,
-                None,
-                None,
-            )
+            CryptCATAdminAcquireContext2(&raw mut h, Some(&raw const subsystem), &alg, None, None)
         }
         .map_err(failure("preparing the signature check"))?;
         Ok(Self(h))
@@ -132,7 +127,9 @@ impl CatAdmin {
         let handle = HANDLE(file.as_raw_handle());
         let mut len = 0u32;
         // SAFETY: size query on an open file handle.
-        let _ = unsafe { CryptCATAdminCalcHashFromFileHandle2(self.0, handle, &raw mut len, None, None) };
+        let _ = unsafe {
+            CryptCATAdminCalcHashFromFileHandle2(self.0, handle, &raw mut len, None, None)
+        };
         if len == 0 || len > 64 {
             return Err(verification("could not hash a package file"));
         }
@@ -155,10 +152,11 @@ impl CatAdmin {
 
 fn hex_upper(b: &[u8]) -> String {
     use std::fmt::Write as _;
-    b.iter().fold(String::with_capacity(b.len() * 2), |mut s, x| {
-        let _ = write!(s, "{x:02X}");
-        s
-    })
+    b.iter()
+        .fold(String::with_capacity(b.len() * 2), |mut s, x| {
+            let _ = write!(s, "{x:02X}");
+            s
+        })
 }
 
 /// The EKU OIDs of a certificate.
@@ -192,9 +190,8 @@ fn ekus(cert: *const CERT_CONTEXT) -> Vec<String> {
 /// valid Microsoft driver signature for this OS. Returns the signer class
 /// from the signer certificate.
 fn verify_member(catalog: &Path, member: &Path) -> Result<SignerClass, Failure> {
-    let file = std::fs::File::open(member).map_err(|e| {
-        verification(format!("{} could not be read: {e}", member.display()))
-    })?;
+    let file = std::fs::File::open(member)
+        .map_err(|e| verification(format!("{} could not be read: {e}", member.display())))?;
     let name = member
         .file_name()
         .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
@@ -248,11 +245,12 @@ fn verify_member(catalog: &Path, member: &Path) -> Result<SignerClass, Failure> 
         let mut action = DRIVER_ACTION_VERIFY;
         // SAFETY: every pointer in `data` (catalog info, strings, hash,
         // version info) lives until after the CLOSE call below.
-        let status = unsafe {
-            WinVerifyTrust(HWND::default(), &raw mut action, (&raw mut data).cast())
-        };
+        let status =
+            unsafe { WinVerifyTrust(HWND::default(), &raw mut action, (&raw mut data).cast()) };
         let signer = if status == 0 && !ver.pcSignerCertContext.is_null() {
-            Some(crate::parse::signer_from_ekus(&ekus(ver.pcSignerCertContext)))
+            Some(crate::parse::signer_from_ekus(&ekus(
+                ver.pcSignerCertContext,
+            )))
         } else {
             None
         };
@@ -262,9 +260,7 @@ fn verify_member(catalog: &Path, member: &Path) -> Result<SignerClass, Failure> 
         }
         data.dwStateAction = WTD_STATEACTION_CLOSE;
         // SAFETY: closes the state opened by the VERIFY call above.
-        let _ = unsafe {
-            WinVerifyTrust(HWND::default(), &raw mut action, (&raw mut data).cast())
-        };
+        let _ = unsafe { WinVerifyTrust(HWND::default(), &raw mut action, (&raw mut data).cast()) };
         if status == 0 {
             return Ok(signer.unwrap_or(SignerClass::Unknown));
         }
@@ -273,22 +269,25 @@ fn verify_member(catalog: &Path, member: &Path) -> Result<SignerClass, Failure> 
     let code = u32::from_ne_bytes(last.to_ne_bytes());
     Err(verification(match code {
         // TRUST_E_NOSIGNATURE, CRYPT_E_NOT_FOUND-like "not a member" results.
-        0x800B_0100 | 0x8009_2004 | 0x800B_0003 => format!(
-            "{name} is not covered by the package's signed catalog (0x{code:08X})"
-        ),
-        0x800B_0109 => format!(
-            "the package's catalog is not signed by Microsoft for drivers (0x{code:08X})"
-        ),
-        0xE000_0244 | 0x800B_0101 => format!(
-            "the package's signature is not valid for this Windows version (0x{code:08X})"
-        ),
+        0x800B_0100 | 0x8009_2004 | 0x800B_0003 => {
+            format!("{name} is not covered by the package's signed catalog (0x{code:08X})")
+        }
+        0x800B_0109 => {
+            format!("the package's catalog is not signed by Microsoft for drivers (0x{code:08X})")
+        }
+        0xE000_0244 | 0x800B_0101 => {
+            format!("the package's signature is not valid for this Windows version (0x{code:08X})")
+        }
         _ => format!("{name}: the driver signature check failed (0x{code:08X})"),
     }))
 }
 
 /// Verifies every member against `catalog` (see the module docs). All
 /// members must pass, and they must all name the same signer class.
-pub(crate) fn verify_signature(catalog: &Path, members: &[std::path::PathBuf]) -> Result<SignerClass, Failure> {
+pub(crate) fn verify_signature(
+    catalog: &Path,
+    members: &[std::path::PathBuf],
+) -> Result<SignerClass, Failure> {
     if members.is_empty() {
         return Err(verification("the package names no files to check"));
     }
@@ -353,7 +352,11 @@ pub(crate) fn install_on_device(
         .map_err(&f)?;
     let wide: Vec<u16> = published.encode_utf16().collect();
     if wide.len() >= params.DriverPath.len() {
-        return Err(Failure::new(FailureKind::Install, "driver path too long", false));
+        return Err(Failure::new(
+            FailureKind::Install,
+            "driver path too long",
+            false,
+        ));
     }
     params.DriverPath = [0; 260];
     params.DriverPath[..wide.len()].copy_from_slice(&wide);
@@ -414,7 +417,9 @@ pub(crate) fn uninstall_package(published: &str) -> Result<bool, Failure> {
     let ok = published.len() > 7
         && published.to_ascii_lowercase().starts_with("oem")
         && published.to_ascii_lowercase().ends_with(".inf")
-        && published[3..published.len() - 4].bytes().all(|b| b.is_ascii_digit());
+        && published[3..published.len() - 4]
+            .bytes()
+            .all(|b| b.is_ascii_digit());
     if !ok {
         return Err(Failure::new(
             FailureKind::Policy,
@@ -434,7 +439,14 @@ pub(crate) fn uninstall_package(published: &str) -> Result<bool, Failure> {
     let path = HSTRING::from(full);
     let mut reboot = BOOL(0);
     // SAFETY: as above.
-    unsafe { DiUninstallDriverW(None, &path, DIUNINSTALLDRIVER_FLAGS(0), Some(&raw mut reboot)) }
-        .map_err(failure("removing the driver package"))?;
+    unsafe {
+        DiUninstallDriverW(
+            None,
+            &path,
+            DIUNINSTALLDRIVER_FLAGS(0),
+            Some(&raw mut reboot),
+        )
+    }
+    .map_err(failure("removing the driver package"))?;
     Ok(reboot.as_bool())
 }

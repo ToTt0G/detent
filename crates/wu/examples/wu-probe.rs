@@ -100,8 +100,9 @@ mod probe {
         // Read back a real GPU: NVIDIA first, then any PCI display adapter
         // (not ROOT\DISPLAY virtual adapters), then any device with a driver.
         let with_driver = || devices.iter().filter(|d| d.installed.is_some());
-        let pci_display =
-            |d: &&detent_core::Device| d.category() == Category::Display && d.instance_id.as_str().starts_with("PCI\\");
+        let pci_display = |d: &&detent_core::Device| {
+            d.category() == Category::Display && d.instance_id.as_str().starts_with("PCI\\")
+        };
         if let Some(d) = with_driver()
             .filter(pci_display)
             .find(|d| d.instance_id.as_str().starts_with("PCI\\VEN_10DE&"))

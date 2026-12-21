@@ -25,10 +25,10 @@ use windows::{
             Properties::{
                 DEVPKEY_Device_Class, DEVPKEY_Device_ClassGuid, DEVPKEY_Device_CompatibleIds,
                 DEVPKEY_Device_DeviceDesc, DEVPKEY_Device_DriverDate, DEVPKEY_Device_DriverInfPath,
-                DEVPKEY_Device_ExtendedConfigurationIds,
                 DEVPKEY_Device_DriverProvider, DEVPKEY_Device_DriverVersion,
-                DEVPKEY_Device_FriendlyName, DEVPKEY_Device_HardwareIds,
-                DEVPKEY_Device_Manufacturer, DEVPKEY_Device_MatchingDeviceId, DEVPROPTYPE,
+                DEVPKEY_Device_ExtendedConfigurationIds, DEVPKEY_Device_FriendlyName,
+                DEVPKEY_Device_HardwareIds, DEVPKEY_Device_Manufacturer,
+                DEVPKEY_Device_MatchingDeviceId, DEVPROPTYPE,
             },
         },
         Foundation::{DEVPROPKEY, ERROR_INSUFFICIENT_BUFFER, ERROR_NO_MORE_ITEMS},
