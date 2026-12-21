@@ -10,6 +10,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 fn main() {
+    detent_helper::log::log_panics();
     let args = match detent_helper::args::parse(std::env::args().skip(1)) {
         Ok(a) => a,
         Err(e) => {

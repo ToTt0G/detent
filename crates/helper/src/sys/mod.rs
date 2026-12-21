@@ -180,7 +180,12 @@ pub fn run(args: &Args) -> i32 {
                     _ => 4,
                 };
             }
-            Ok(Ok(())) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return 4,
+            Ok(Ok(())) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                // Only a panic (logged by the hook) ends the pipe thread
+                // without a result.
+                crate::log::line("pipe server thread ended unexpectedly");
+                return 4;
+            }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
         }
         if helper.tick(Instant::now(), args.idle_timeout) {

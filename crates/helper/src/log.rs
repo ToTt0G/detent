@@ -43,3 +43,17 @@ pub fn line(msg: impl std::fmt::Display) {
     }
     let _ = std::io::stderr().write_all(text.as_bytes());
 }
+
+/// Sends panic messages to the log as well: the helper has no console, so
+/// a panic would otherwise leave no trace. Call once, at start-up.
+pub fn log_panics() {
+    let default = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let thread = std::thread::current();
+        line(format!(
+            "panic in thread {}: {info}",
+            thread.name().unwrap_or("unnamed")
+        ));
+        default(info);
+    }));
+}
