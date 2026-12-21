@@ -200,6 +200,11 @@ pub enum ActionError {
     NotRetryable,
     #[error("the batch was cancelled")]
     Cancelled,
+    /// The elevated helper refused the action (declined in its confirmation
+    /// window, refused by policy, busy, or unreachable). Only produced by the
+    /// `detent-ipc` client; the text is for the user.
+    #[error("{0}")]
+    Refused(String),
 }
 
 /// Counts at the end (or so far).
@@ -558,32 +563,39 @@ impl Scheduler {
     /// Counts and bytes.
     #[must_use]
     pub fn summary(&self) -> Summary {
-        let mut s = Summary::default();
-        for it in &self.items {
-            if it.state != ItemState::Cancelled {
-                s.total_bytes += it.size_bytes;
-            }
-            match &it.state {
-                ItemState::Done { reboot_required } => {
-                    s.done += 1;
-                    s.reboot_required |= reboot_required;
-                    s.downloaded_bytes += it.size_bytes;
-                }
-                ItemState::Failed { .. } => s.failed += 1,
-                ItemState::Cancelled => s.cancelled += 1,
-                ItemState::Downloading { done, .. } => {
-                    s.pending += 1;
-                    s.downloaded_bytes += (*done).min(it.size_bytes);
-                }
-                ItemState::Verifying | ItemState::Ready | ItemState::Installing => {
-                    s.pending += 1;
-                    s.downloaded_bytes += it.size_bytes;
-                }
-                ItemState::Queued => s.pending += 1,
-            }
-        }
-        s
+        summarize(&self.items)
     }
+}
+
+/// Counts and bytes for a list of items (what [`Scheduler::summary`] reports).
+/// The `detent-ipc` client uses it to report on items it holds locally.
+#[must_use]
+pub fn summarize(items: &[ItemView]) -> Summary {
+    let mut s = Summary::default();
+    for it in items {
+        if it.state != ItemState::Cancelled {
+            s.total_bytes += it.size_bytes;
+        }
+        match &it.state {
+            ItemState::Done { reboot_required } => {
+                s.done += 1;
+                s.reboot_required |= reboot_required;
+                s.downloaded_bytes += it.size_bytes;
+            }
+            ItemState::Failed { .. } => s.failed += 1,
+            ItemState::Cancelled => s.cancelled += 1,
+            ItemState::Downloading { done, .. } => {
+                s.pending += 1;
+                s.downloaded_bytes += (*done).min(it.size_bytes);
+            }
+            ItemState::Verifying | ItemState::Ready | ItemState::Installing => {
+                s.pending += 1;
+                s.downloaded_bytes += it.size_bytes;
+            }
+            ItemState::Queued => s.pending += 1,
+        }
+    }
+    s
 }
 
 #[cfg(test)]
