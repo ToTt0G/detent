@@ -6,9 +6,9 @@ use detent_core::{
     journal::{EntryKind, ItemOutcome, Timestamp},
 };
 use gpui::{
-    AnyElement, Context, Div, FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement,
-    Role, SharedString, Stateful, StatefulInteractiveElement, Styled, Toggled, Window, div,
-    prelude::FluentBuilder, px,
+    AnyElement, AppContext, Context, Div, FontWeight, Hsla, InteractiveElement, IntoElement,
+    ParentElement, Role, SharedString, Stateful, StatefulInteractiveElement, Styled, Toggled,
+    Window, div, prelude::FluentBuilder, px,
 };
 
 use crate::{
@@ -313,6 +313,7 @@ impl DetentApp {
                 .aria_label(name)
                 .aria_toggled(if on { Toggled::True } else { Toggled::False })
                 .track_focus(&f)
+                .map(|e| explain(e, name, &t))
                 .child(name)
                 .child(switch(on, this.switch_flip(name), &t))
                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -436,6 +437,7 @@ impl DetentApp {
                         .track_focus(&fb)
                         .role(Role::Button)
                         .aria_label("Back up drivers")
+                        .map(|e| explain(e, "Back up drivers", &t))
                         .child("Back up drivers")
                         .when(flash, |e| {
                             e.child(icon(Icon::Check, 14.0, 2.2 * 24.0 / 24.0, t.ok))
@@ -447,6 +449,7 @@ impl DetentApp {
                         .track_focus(&fr)
                         .role(Role::Button)
                         .aria_label("Restore backup")
+                        .map(|e| explain(e, "Restore backup", &t))
                         .child("Restore backup")
                         .on_click(cx.listener(|this, _, _, cx| {
                             let newest = this
@@ -538,6 +541,7 @@ impl DetentApp {
                 .role(Role::Button)
                 .aria_label("Pair with a driver server")
                 .track_focus(&f)
+                .map(|e| explain(e, SERVER_ROW, &t))
                 .child(SERVER_ROW)
                 .child(
                     div()
@@ -560,6 +564,7 @@ impl DetentApp {
                     .map_or(url, |e| e.host().to_owned());
                 row("server", &t)
                     .cursor_default()
+                    .map(|e| explain(e, SERVER_ROW, &t))
                     .child(SERVER_ROW)
                     .child(
                         div()
@@ -1752,6 +1757,71 @@ const COPY_LINK: &str = "Copy the pairing link, then press Pair.";
 /// A driver-server error as one short line (it may quote the server).
 fn note(e: &str) -> String {
     detent_core::UntrustedText::new(e).as_str().to_owned()
+}
+
+/// What a setting does, in a sentence or two; `None` where the name says it.
+fn explanation(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "Restore point" => "Makes a Windows restore point before installing, so you can go back.",
+        "Driver packs" => {
+            "Also searches driver packs you downloaded yourself, for a PC without \
+             internet. Detent already searches the same packs online."
+        }
+        SERVER_ROW => {
+            "Gets drivers from a server you run, for several PCs. Optional: Detent \
+             works without one."
+        }
+        NOTIFY_SWITCH => {
+            "Checks your driver server at sign-in and every 4 hours, and tells you \
+             when something is new. Never installs by itself."
+        }
+        "Back up drivers" => "Saves a copy of the drivers installed now.",
+        "Restore backup" => "Opens the newest backup in History.",
+        _ => return None,
+    })
+}
+
+/// Shows [`explanation`] on hover, and gives it to screen readers.
+fn explain(e: Stateful<Div>, name: &str, t: &Theme) -> Stateful<Div> {
+    let Some(text) = explanation(name) else {
+        return e;
+    };
+    let (bg, ink, shadow) = (t.plate, t.p_ink, t.tip_shadow());
+    e.aria_description(text).tooltip(move |_, cx| {
+        let shadow = shadow.clone();
+        cx.new(|_| Explain {
+            text,
+            bg,
+            ink,
+            shadow,
+        })
+        .into()
+    })
+}
+
+/// The card [`explain`] shows.
+struct Explain {
+    text: &'static str,
+    bg: Hsla,
+    ink: Hsla,
+    shadow: Vec<gpui::BoxShadow>,
+}
+
+impl gpui::Render for Explain {
+    fn render(&mut self, _: &mut Window, _: &mut Context<'_, Self>) -> impl IntoElement {
+        div()
+            .font_family(fonts::TEXT)
+            .max_w(px(260.0))
+            .px(px(12.0))
+            .py(px(8.0))
+            .rounded(px(9.0))
+            .bg(self.bg)
+            .shadow(self.shadow.clone())
+            .text_size(px(12.0))
+            .line_height(px(17.0))
+            .text_color(self.ink)
+            .child(self.text)
+    }
 }
 
 fn row(id: &'static str, t: &Theme) -> Stateful<Div> {

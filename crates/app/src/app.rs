@@ -23,7 +23,10 @@ use detent_core::{
     pipeline::ItemState,
     runner::{BatchEvent, Control},
 };
-use detent_sources::{ScanEvent, Settings};
+use detent_sources::{
+    ScanEvent, Settings,
+    scan_times::{self, ScanTimes},
+};
 use futures::{StreamExt, channel::mpsc};
 use gpui::{App, Context, FocusHandle, Focusable, KeyDownEvent, ScrollHandle, Task, Window};
 
@@ -98,6 +101,8 @@ pub(crate) enum Timer {
     AskExpire,
     /// Next device name in the slot while scanning.
     ScanName,
+    /// The scan's time left changes (reduced motion draws no frames between).
+    ScanEta,
     /// Only repaint (a delayed tooltip, the end of a flash).
     Redraw,
 }
@@ -252,6 +257,14 @@ pub(crate) struct DetentApp {
     scan_names: Vec<String>,
     scan_name_k: usize,
     scan_wu_at: f64,
+    /// When the sources were asked; `None` until the devices are known.
+    scan_asked: Option<f64>,
+    /// How long each source took before (the real PC keeps them).
+    scan_times: ScanTimes,
+    /// The scan's time left under the slot (`~40 s left`), or empty.
+    pub scan_eta: String,
+    /// Lowest time left shown in this scan, seconds (it never rises).
+    scan_eta_low: f64,
     scan_devices: Vec<Device>,
     scan_found: Vec<Candidate>,
     scan_failures: Vec<(SourceKind, String)>,
@@ -449,6 +462,10 @@ impl DetentApp {
             scan_names: Vec::new(),
             scan_name_k: 0,
             scan_wu_at: 0.0,
+            scan_asked: None,
+            scan_times: ScanTimes::default(),
+            scan_eta: String::new(),
+            scan_eta_low: f64::INFINITY,
             scan_devices: Vec::new(),
             scan_found: Vec::new(),
             scan_failures: Vec::new(),
@@ -613,6 +630,11 @@ impl DetentApp {
             }
             Timer::AskExpire => self.hist_ask = None,
             Timer::ScanName => self.next_scan_name(),
+            Timer::ScanEta => {
+                if self.m.mode == Mode::Scanning {
+                    self.at(1.0, Timer::ScanEta);
+                }
+            }
             Timer::Redraw => {}
         }
     }
@@ -1005,6 +1027,7 @@ impl DetentApp {
         self.knob_scale = self.knob_scale_tw.go(scale, now, snap, &mut st);
 
         // Slot and bead.
+        self.scan_eta = self.scan_eta_words();
         let slot = self.slot_words();
         if slot != self.slot_text {
             self.slot_text = slot;
@@ -1169,6 +1192,7 @@ impl DetentApp {
         match m.mode {
             Mode::Idle => self.scan_error.clone().unwrap_or_default(),
             Mode::Scanning => m.scan_name.clone(),
+            Mode::Working if m.asking() => "Waiting for your OK".into(),
             Mode::Working if n > 1 => m
                 .active
                 .map(|i| m.drivers[i].name.clone())
@@ -1422,6 +1446,10 @@ impl DetentApp {
         self.scan_devices.clear();
         self.scan_names.clear();
         self.scan_done = false;
+        self.scan_asked = None;
+        self.scan_eta.clear();
+        self.scan_eta_low = f64::INFINITY;
+        self.scan_times = self.backend.scan_times();
         self.list_cats_was = None;
         self.list_focus = None;
         self.list_open.clear();
@@ -1505,6 +1533,8 @@ impl DetentApp {
                 #[allow(clippy::cast_precision_loss, reason = "small counts")]
                 let stage = (devs.len() as f64 * 0.06).clamp(0.6, 1.5);
                 self.scan_wu_at = self.now + self.ms(stage);
+                self.scan_asked = Some(self.now);
+                self.at(1.0, Timer::ScanEta);
                 self.scan_devices = devs;
                 self.next_scan_name();
             }
@@ -1526,6 +1556,11 @@ impl DetentApp {
             }
             ScanMsg::Source(ScanEvent::SourceDone(k)) => {
                 self.scan_pending.retain(|&p| p != k);
+                if let Some(t0) = self.scan_asked
+                    && !self.scan_failed_src.contains(&k)
+                {
+                    self.scan_times.record(k, self.now - t0);
+                }
                 // Stage 2 moves on as each source answers (0.7 → 1).
                 self.scan_t = self.scan_t.max(self.scan_ceiling() - 0.03);
                 self.scan_slot_name();
@@ -1574,6 +1609,22 @@ impl DetentApp {
         if let Some(&k) = self.scan_pending.first() {
             detent_sources::source_name(k).clone_into(&mut self.m.scan_name);
         }
+    }
+
+    /// How long the scan still needs, for the line under the slot. Never
+    /// rises, and is empty once every source takes longer than usual.
+    fn scan_eta_words(&mut self) -> String {
+        if self.m.mode != Mode::Scanning {
+            return String::new();
+        }
+        let Some(secs) = self
+            .scan_asked
+            .and_then(|t0| self.scan_times.remaining(&self.scan_pending, self.now - t0))
+        else {
+            return String::new();
+        };
+        self.scan_eta_low = self.scan_eta_low.min(secs);
+        scan_times::left_text(self.scan_eta_low)
     }
 
     fn evaluate(&mut self) {
@@ -1682,7 +1733,9 @@ impl DetentApp {
             return;
         }
         self.cancel(Timer::ScanName);
+        self.cancel(Timer::ScanEta);
         self.scan_t = 1.0;
+        self.backend.save_scan_times(&self.scan_times);
         if let Some(s) = &mut self.seeker {
             s.on = false;
         }

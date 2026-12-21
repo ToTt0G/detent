@@ -329,6 +329,9 @@ impl DetentApp {
         let slot = self.slot_opacity();
         if slot > 0.001 {
             stage = stage.child(self.render_slot(slot));
+            if !self.scan_eta.is_empty() {
+                stage = stage.child(self.render_scan_eta(slot));
+            }
         }
         stage
             .child(self.render_live())
@@ -686,6 +689,24 @@ impl DetentApp {
             .items_start()
             .opacity(front * e)
             .child(body)
+    }
+
+    /// The scan's time left, on the slot's second line. Its own element:
+    /// the slot fades with every name, this stays put.
+    fn render_scan_eta(&self, front: f32) -> impl IntoElement + use<> {
+        let d = self.dims;
+        div()
+            .absolute()
+            .left(px(0.0))
+            .top(px(d.slot_top() + 20.0))
+            .w(px(2.0 * d.cx))
+            .flex()
+            .justify_center()
+            .text_size(px(14.0))
+            .line_height(px(20.0))
+            .text_color(self.theme.mute)
+            .opacity(front)
+            .child(self.scan_eta.clone())
     }
 
     /// Name labels on leader lines (SPEC §5.4).

@@ -259,7 +259,7 @@ Priority order, first match wins:
    - idle, done, uptodate: `Scan`
    - results: `Install all` (no skips, whole ring), `Install n` (any skipped in scope), `Install {Group}` (open group, no skips), `Install` (1 driver)
    - working: `Add all` / `Add n` (when skips exist)
-3. Scanning → the device being checked, then `Windows Update`.
+3. Scanning → the device being checked, then `Windows Update`. Below it, on its own line in `mute`, the time left (`~40 s left`), from how long each source took on this PC before (typical times on a first scan). It never rises and disappears once a source takes longer than usual.
 4. Working, more than 1 driver → the active driver's name.
 5. Error, more than 1 driver → the failed name (600 `ink`) + `+N` if more failed, and on a second line `Still on {old}` in `red`.
 6. Restart, one driver needs it → its name.
@@ -387,8 +387,9 @@ Hash states (prototype contract): `#idle` `#scanning` `#results` `#detail` `#ins
    - Network-class drivers install last, after every download has finished.
    - Clicking the knob in working mode adds what is left (touch: the first tap arms for 3 s, the second adds).
    - Clicking an arc or row toggles queued / not queued until its install starts.
-   - A download with no size or progress to report (a vendor's or SDIO's package Detent downloads and slices itself before the helper installs it) shows no sleeve: while one runs, the knob's edge shows the scan's indeterminate spinner (§8.2), fading in and out at the scan ring's rate.
+   - A download with no size to report yet (a package Detent downloads and slices itself before the helper installs it, until its first bytes arrive) shows no sleeve: while one runs, the knob's edge shows the scan's indeterminate spinner (§8.2), fading in and out at the scan ring's rate.
 5. **ETA:**
+   - While Windows' prompt or the helper's own window waits for an answer, the slot says `Waiting for your OK`.
    - Hidden for the first 650 ms (shows `–`).
    - Text: `<1 min` (under 55 s); `~N min` (rounded; to the nearest 5 above 20 min); `~N h` from 55 min.
    - A new text must hold for 350 ms before it shows.
@@ -410,7 +411,7 @@ Hash states (prototype contract): `#idle` `#scanning` `#results` `#detail` `#ins
     - Expanding an entry lists name and `old → new`.
     - `Roll back` turns amber in place into `Roll back n drivers?` / `Restore every driver?` for 5 s.
     - Every rollback is itself an entry, with an `Undo`.
-11. **Settings:** switches (36 × 20, knob 14, jade when on) for `Restore point`, `Driver packs` and `Auto-update app`.
+11. **Settings:** switches (36 × 20, knob 14, jade when on) for `Restore point`, `Driver packs` and `Auto-update app`. Hovering a row or button whose name isn't enough shows one or two sentences on what it does (plate card, 12 px, at most 260 px wide), also given to screen readers.
     - `Driver server` row (see §14, Driver server).
     - `Ignored` list with ×.
     - `Back up drivers` (✓ flash for 1.8 s) and `Restore backup` (opens the backup in History).

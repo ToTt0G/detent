@@ -47,6 +47,7 @@ use detent_ipc::{
 use detent_sources::{
     DepotSettings, Settings,
     depot::{PairLink, desktop, pairing},
+    scan_times::ScanTimes,
 };
 use futures::{FutureExt, future::BoxFuture};
 
@@ -344,6 +345,26 @@ impl Backend {
             && let Err(e) = s.save_default()
         {
             eprintln!("detent-app: settings: {e}");
+        }
+    }
+
+    /// How long each source took here before (none for the fakes).
+    pub(crate) fn scan_times(&self) -> ScanTimes {
+        if !self.is_real() {
+            return ScanTimes::default();
+        }
+        ScanTimes::default_path()
+            .map(|p| ScanTimes::load(&p))
+            .unwrap_or_default()
+    }
+
+    /// Keeps `t` for the next scan (the real PC only).
+    pub(crate) fn save_scan_times(&self, t: &ScanTimes) {
+        if self.is_real()
+            && let Some(p) = ScanTimes::default_path()
+            && let Err(e) = t.save(&p)
+        {
+            eprintln!("detent-app: scan times: {e}");
         }
     }
 

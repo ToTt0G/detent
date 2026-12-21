@@ -65,6 +65,8 @@ pub(crate) struct Driver {
     /// prepares itself from a vendor's or SDIO's package
     /// ([`Model::preparing`]).
     pub dl_unknown: bool,
+    /// Being downloaded now.
+    pub loading: bool,
     /// Install fraction, 0..1 (1 once installed).
     pub fill: f32,
     /// When its install started (model clock, seconds).
@@ -118,6 +120,7 @@ impl Driver {
             st: St::Pend,
             dl: 0.0,
             dl_unknown: false,
+            loading: false,
             fill: 0.0,
             installing_since: None,
             install_secs: detent_core::eta::install_prior_secs(offer.category) * install_scale,
@@ -301,6 +304,9 @@ pub(crate) struct Model {
     sent: Vec<usize>,
     /// A batch is open.
     pub batch_open: bool,
+    /// The open batch has started: Windows' prompt and the helper's window
+    /// were answered.
+    pub batch_started: bool,
     /// Latest estimate from the runner.
     pub eta: Eta,
     /// The device being checked during a scan, or the source searched.
@@ -332,6 +338,7 @@ impl Model {
             zoom: None,
             sent: Vec::new(),
             batch_open: false,
+            batch_started: false,
             eta: Eta::Measuring,
             scan_name: String::new(),
             scan_failed: false,
@@ -421,6 +428,15 @@ impl Model {
                 .sent
                 .iter()
                 .any(|&i| self.drivers[i].dl_unknown && self.drivers[i].st == St::Pend)
+    }
+
+    /// Whether the batch waits for the person: Windows' prompt or the
+    /// helper's own window is open and nothing is downloading meanwhile.
+    pub(crate) fn asking(&self) -> bool {
+        self.mode == Mode::Working
+            && self.batch_open
+            && !self.batch_started
+            && !self.sent.iter().any(|&i| self.drivers[i].loading)
     }
 
     /// Whether clicking `i` does something.
@@ -935,6 +951,7 @@ impl Model {
                 .collect()
         } else {
             self.batch_open = true;
+            self.batch_started = false;
             let offers: Vec<OfferedUpdate> =
                 add.iter().map(|&i| self.drivers[i].offer.clone()).collect();
             let ids = offers.iter().map(|o| o.candidate.id.clone()).collect();
@@ -1209,6 +1226,7 @@ impl Model {
         }
         self.zoom = None;
         self.batch_open = true;
+        self.batch_started = true;
         for &i in &mine {
             self.skipped.candidates.remove(self.drivers[i].id());
             if !self.sent.contains(&i) {
@@ -1230,6 +1248,7 @@ impl Model {
     pub(crate) fn on_batch(&mut self, ev: &BatchEvent, now: f64) -> Vec<Effect> {
         match ev {
             BatchEvent::Started { items } => {
+                self.batch_started = true;
                 for it in items {
                     self.apply_item(it, now);
                 }
@@ -1250,6 +1269,7 @@ impl Model {
                         )]
                         let f = (p.done as f64 / p.total as f64) as f32;
                         self.drivers[i].dl = f.clamp(0.0, 1.0);
+                        self.drivers[i].dl_unknown = false;
                     }
                 }
                 Vec::new()
@@ -1349,6 +1369,7 @@ impl Model {
         let mut fx = Vec::new();
         let d = &mut self.drivers[i];
         d.dl_unknown = matches!(it.state, ItemState::Downloading { total: 0, .. });
+        d.loading = matches!(it.state, ItemState::Downloading { .. });
         match &it.state {
             ItemState::Queued => {}
             ItemState::Downloading { done, total } => {
@@ -1727,6 +1748,40 @@ mod tests {
             4.0,
         );
         assert!(!m.preparing());
+    }
+
+    #[test]
+    fn asks_for_the_ok_until_the_helper_starts() {
+        let mut m = model();
+        assert!(!m.asking());
+        m.knob_click(0.0);
+        // Windows' prompt is open.
+        assert!(m.asking());
+        // Detent downloads a driver itself first: nothing to answer.
+        let dl = ItemState::Downloading { done: 0, total: 0 };
+        m.on_batch(&BatchEvent::Item(view(&m, 0, dl)), 1.0);
+        assert!(!m.asking());
+        // Bytes make it a real download.
+        m.on_batch(
+            &BatchEvent::Progress {
+                downloaded_bytes: 25,
+                total_bytes: 100,
+                eta: Eta::Remaining(30),
+                downloads: vec![detent_core::runner::DownloadProgress {
+                    id: m.drivers[0].id().clone(),
+                    done: 25,
+                    total: 100,
+                }],
+            },
+            2.0,
+        );
+        assert!(!m.preparing() && !m.asking());
+        assert!((m.drivers[0].dl - 0.25).abs() < 1e-6);
+        // Prepared: the helper's own window is open.
+        m.on_batch(&BatchEvent::Item(view(&m, 0, ItemState::Queued)), 3.0);
+        assert!(m.asking());
+        m.on_batch(&BatchEvent::Started { items: Vec::new() }, 4.0);
+        assert!(!m.asking());
     }
 
     #[test]

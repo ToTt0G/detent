@@ -12,6 +12,8 @@
 //! - [`scan`]: the sources those settings ask for, scanned together on
 //!   threads of their own, and merged into offers (dedupe across sources,
 //!   then `detent_core::policy`).
+//! - [`scan_times`]: how long each source takes here, for the scan's
+//!   time left.
 //! - [`target`]: this PC as the matchers see it (Windows build, x64,
 //!   notebook or not, from `detent-wu`'s system facts).
 //! - [`depot`]: the person's own driver server (`docs/DEPOT.md`): its
@@ -26,6 +28,7 @@
 
 pub mod depot;
 pub mod scan;
+pub mod scan_times;
 pub mod settings;
 pub mod target;
 pub mod upstreams;
