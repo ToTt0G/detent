@@ -1444,7 +1444,7 @@ id = 'USB\VID_0B05&PID_1A52&MI_00'
 category = "audio-usb"
 name = "Realtek ALC4080 USB audio (MSI boards)"
 vendor = "Realtek"
-id = 'USB\VID_0DB0&PID_005A'
+id = 'USB\VID_0DB0&PID_005A&MI_00'
 
 [[device]]
 category = "audio-usb"
@@ -1462,7 +1462,7 @@ id = 'USB\VID_1235&PID_8211'
 category = "audio-usb"
 name = "Creative Sound Blaster X G6"
 vendor = "Creative"
-id = 'USB\VID_041E&PID_3256'
+id = 'USB\VID_041E&PID_3256&MI_00'
 
 [[device]]
 category = "audio-usb"
@@ -2157,7 +2157,7 @@ id = 'USB\VID_27C6&PID_538C'
 category = "fingerprint"
 name = "Goodix fingerprint (27C6:5385)"
 vendor = "Goodix"
-id = 'USB\VID_27C6&PID_5385'
+id = 'USB\VID_27C6&PID_5385&MI_00'
 
 [[device]]
 category = "fingerprint"
