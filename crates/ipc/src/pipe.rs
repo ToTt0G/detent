@@ -59,6 +59,7 @@ pub const ERROR_CANCELLED: i32 = 1223;
 #[cfg(windows)]
 pub use win::{
     HelperProcess, allow_server_foreground, connect, current_session_id, launch_elevated,
+    spawn_test_helper,
 };
 
 #[cfg(windows)]
@@ -86,7 +87,10 @@ mod win {
             System::{
                 Pipes::GetNamedPipeServerProcessId,
                 RemoteDesktop::ProcessIdToSessionId,
-                Threading::{GetCurrentProcessId, GetExitCodeProcess, WaitForSingleObject},
+                Threading::{
+                    CREATE_UNICODE_ENVIRONMENT, CreateProcessW, GetCurrentProcessId,
+                    GetExitCodeProcess, PROCESS_INFORMATION, STARTUPINFOW, WaitForSingleObject,
+                },
             },
             UI::{
                 Shell::{
@@ -95,7 +99,7 @@ mod win {
                 WindowsAndMessaging::{AllowSetForegroundWindow, SW_HIDE},
             },
         },
-        core::PCWSTR,
+        core::{PCWSTR, PWSTR},
     };
 
     use super::{CLIENT_PIPE_ACCESS, ERROR_PIPE_BUSY};
@@ -204,6 +208,62 @@ mod win {
         // SAFETY: SEE_MASK_NOCLOSEPROCESS hands us ownership of hProcess.
         let handle = unsafe { OwnedHandle::from_raw_handle(info.hProcess.0) };
         Ok(HelperProcess { handle })
+    }
+
+    /// Starts the `--test-unelevated` helper as an ordinary child with
+    /// `__COMPAT_LAYER=RunAsInvoker` (so its `requireAdministrator` manifest
+    /// does not raise a UAC prompt) and **no inherited handles**.
+    ///
+    /// `std::process::Command` passes every inheritable handle of this
+    /// process to the child, not just the stdio it sets. The helper outlives
+    /// its client, so a caller reading the client's output through a pipe
+    /// (a script running `detent --json`) would wait for the helper to exit.
+    pub fn spawn_test_helper(exe: &Path, args: &str) -> io::Result<HelperProcess> {
+        let app = wide(exe.as_os_str());
+        let mut line = wide(format!("\"{}\" {args}", exe.display()).as_ref());
+        let mut env: Vec<u16> = Vec::new();
+        for (k, v) in std::env::vars_os() {
+            if k.eq_ignore_ascii_case("__COMPAT_LAYER") {
+                continue;
+            }
+            let mut kv = k;
+            kv.push("=");
+            kv.push(v);
+            env.extend(wide(&kv));
+        }
+        env.extend(wide("__COMPAT_LAYER=RunAsInvoker".as_ref()));
+        env.push(0);
+        let startup = STARTUPINFOW {
+            cb: u32::try_from(size_of::<STARTUPINFOW>()).unwrap_or(u32::MAX),
+            ..Default::default()
+        };
+        let mut info = PROCESS_INFORMATION::default();
+        // SAFETY: all strings are NUL-terminated and outlive the call; `line`
+        // is writable as CreateProcessW requires; `env` is a UTF-16 block
+        // ending in two NULs, flagged with CREATE_UNICODE_ENVIRONMENT.
+        unsafe {
+            CreateProcessW(
+                PCWSTR(app.as_ptr()),
+                Some(PWSTR(line.as_mut_ptr())),
+                None,
+                None,
+                false,
+                CREATE_UNICODE_ENVIRONMENT,
+                Some(env.as_ptr().cast()),
+                PCWSTR::null(),
+                &raw const startup,
+                &raw mut info,
+            )
+        }
+        .map_err(|e| io::Error::from_raw_os_error(e.code().0 & 0xFFFF))?;
+        // SAFETY: CreateProcessW succeeded, so both handles are valid and
+        // ours; the thread handle is not needed.
+        unsafe {
+            drop(OwnedHandle::from_raw_handle(info.hThread.0));
+            Ok(HelperProcess {
+                handle: OwnedHandle::from_raw_handle(info.hProcess.0),
+            })
+        }
     }
 }
 

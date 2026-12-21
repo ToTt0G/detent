@@ -840,31 +840,19 @@ impl Connector for PipeConnector {
 
     fn launch(&self) -> Result<(), ClientError> {
         use std::time::{Duration, Instant};
-        let process = if self.args.contains("--test-unelevated") {
-            None
+        let test = self.args.contains("--test-unelevated");
+        let process = if test {
+            crate::pipe::spawn_test_helper(&self.helper_exe, &self.args)
+                .map_err(|e| ClientError::Launch(e.to_string()))?
         } else {
-            Some(
-                crate::pipe::launch_elevated(&self.helper_exe, &self.args).map_err(|e| {
-                    if e.raw_os_error() == Some(crate::pipe::ERROR_CANCELLED) {
-                        ClientError::ElevationDeclined
-                    } else {
-                        ClientError::Launch(e.to_string())
-                    }
-                })?,
-            )
+            crate::pipe::launch_elevated(&self.helper_exe, &self.args).map_err(|e| {
+                if e.raw_os_error() == Some(crate::pipe::ERROR_CANCELLED) {
+                    ClientError::ElevationDeclined
+                } else {
+                    ClientError::Launch(e.to_string())
+                }
+            })?
         };
-        if process.is_none() {
-            // No inherited stdio: the helper outlives this process, and a
-            // caller capturing our output would otherwise wait for it.
-            std::process::Command::new(&self.helper_exe)
-                .args(self.args.split_whitespace())
-                .env("__COMPAT_LAYER", "RunAsInvoker")
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .spawn()
-                .map_err(|e| ClientError::Launch(e.to_string()))?;
-        }
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             match crate::pipe::connect(&self.pipe, Duration::from_secs(1)) {
@@ -872,12 +860,14 @@ impl Connector for PipeConnector {
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                 Err(e) => return Err(ClientError::Launch(e.to_string())),
             }
-            if let Some(code) = process
-                .as_ref()
-                .and_then(crate::pipe::HelperProcess::exit_code)
-            {
+            if let Some(code) = process.exit_code() {
+                let log = if test {
+                    "%TEMP%\\detent-helper-fake\\helper.log"
+                } else {
+                    "%ProgramData%\\Detent\\helper.log"
+                };
                 return Err(ClientError::Launch(format!(
-                    "it exited with code {code} (details in %ProgramData%\\Detent\\helper.log)"
+                    "it exited with code {code} (details in {log})"
                 )));
             }
             if Instant::now() > deadline {
