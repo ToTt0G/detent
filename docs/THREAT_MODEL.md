@@ -307,6 +307,43 @@ Microsoft Update Catalog, NVIDIA.
   back; if Windows bound a different version, the item fails and says what
   Windows kept.
 
+### Driver server (`depot.rs`, `sources.rs`) (T1, T2, T3)
+
+The person's own depot (docs/DEPOT.md) is one more package source. It is
+trusted no more than a driver pack.
+
+- **Which depot** comes from the helper's **own** file,
+  `%ProgramData%\Detent\depot.json` (address and bearer token), readable and
+  writable by SYSTEM and Administrators only, because the token lets anyone
+  holding it ask the depot what it has. It is created as a new file with
+  that protected descriptor and renamed into place. The person's settings
+  file has its own copy for the unelevated app; the helper never reads it.
+- **`SetDepot`** (protocol 6) sets or clears it. A **new server is shown in
+  the helper's window first** (`Let Detent install drivers from this driver
+  server?`, with who asked); a new token for the same server (pairing
+  again) and clearing need no approval. The address must be
+  `http(s)://host[:port]` and nothing else; the token visible ASCII, at
+  most 512 bytes. The log records the address, never the token, and
+  `DepotLogin`'s `Debug` leaves the token out.
+- **Requests are narrowed** (`InstallDepotDriver { offer_id, bundle_sha256,
+  hardware_id }`): the helper asks `GET /v1/offers/{offer_id}` itself (the
+  id percent-encoded as one path segment). The offer must name this PC's
+  device, the requested hardware id, and, when the request carried one, the
+  same bundle hash; then policy runs on what the helper built, not on what
+  the caller said. A withdrawn or changed offer is "no longer offered".
+- **Network**: the configured host and port only; redirects are refused,
+  JSON answers are capped at 8 MiB, bundles at 4 GiB and must have exactly
+  the size and SHA-256 the offer gave.
+- **Bundles** are untrusted archives, unpacked into the admin-only staging
+  folder: no absolute, `..`, drive or device paths, no links, no duplicate
+  names (case-insensitive), at most 20 000 entries, 2 GiB a file and 6 GiB in
+  all, counted as written. The manifest (`detent-bundle.json`) must name
+  this offer and its INF, which then goes through every driver-package
+  check above (INF facts, catalog `OSAttr`, file hashes, `WinVerifyTrust`,
+  signer from the certificate, policy, read-back).
+- **Policy** treats depot drivers like driver packs for boot-critical
+  storage (Windows Update only) and refuses firmware from a depot.
+
 ### Driver backups (`backup.rs`, `server/backups.rs`) (T2, T7, T8)
 
 - **Backup** copies, for every `oemNN.inf` bound to a present device
@@ -367,8 +404,8 @@ Microsoft Update Catalog, NVIDIA.
 - `%ProgramData%` comes from `SHGetKnownFolderPath`, never from the
   environment, which the unelevated caller controls.
 - `%ProgramData%\Detent`: owner Administrators, protected DACL (SYSTEM and
-  Administrators full, Users read). `…\staging`: SYSTEM and Administrators
-  only. If either folder already exists as a link or junction, or has an
+  Administrators full, Users read). `…\staging` and `…\depot.json`: SYSTEM
+  and Administrators only. If either folder already exists as a link or junction, or has an
   owner other than SYSTEM, Administrators or TrustedInstaller, it is renamed
   aside and recreated.
 - The journal is written atomically: a new uniquely named file

@@ -107,12 +107,14 @@ changes **and** the new bundles are ready.
 
 - `GET /v1/updates?after=<gen>` returns at once if there is something newer.
   Otherwise it holds for up to 60 s (long poll).
-- **On the PC, `detent notify`** is a console-free run of the CLI, started by
-  a per-user Scheduled Task at logon and every 4 hours. It does the following:
+- **On the PC, `detent notify`** (the CLI), or `detent-app.exe --notify`
+  without a console window, which a per-user Scheduled Task starts at logon
+  and every 4 hours. It does the following:
   1. Reads the inventory and posts it if it changed.
   2. Asks for updates after the last generation it saw.
-  3. Shows **one Windows toast** for anything new, e.g. "NVIDIA 582.90 is
-     ready", or "3 driver updates are ready" when there are several.
+  3. Shows **one Windows toast** for anything new, e.g. "NVIDIA GeForce GTX
+     1060: 582.90 is ready", or "3 driver updates are ready" when there are
+     several. What it announced is kept in `%LOCALAPPDATA%\Detent\notify.json`.
   4. Clicking the toast opens Detent.
 
   Nothing installs without a click in Detent.
@@ -122,7 +124,9 @@ changes **and** the new bundles are ready.
 ### On the PC
 
 - **`DepotSource`** (`crates/sources`): a new `SourceKind::Depot` with
-  `CandidateSource::Depot { offer_id, bundle_sha256, hardware_id }`.
+  `CandidateSource::Depot { offer_id, bundle_sha256, hardware_id, upstream }`
+  (`bundle_sha256` is empty while the offer is pending; the download waits
+  for it).
   - **Scan:** `POST /v1/match` with the inventory returns offers, so the PC
     gets the depot's answer even when it has no plan yet.
   - **Download:** fetches the bundle, then checks its SHA-256.
@@ -137,15 +141,19 @@ changes **and** the new bundles are ready.
   settings file.
   - Pairing writes `depot.json` through a helper request, confirmed in the
     helper's own window, as adding a pack folder is.
-  - For an install, the helper resolves the offer id with the depot again,
-    downloads the bundle into staging, checks the SHA-256 and unzips it.
+  - For an install, the helper resolves the offer id with the depot again
+    (it must still be for the same hardware id and, if the request named
+    one, the same bundle), downloads the bundle into staging, checks the
+    SHA-256 and unzips it with path and size limits.
   - It then runs the existing `PackageCheck` path: INF, catalog, Microsoft
     signature from the certificate, policy and read-back.
 - **Pairing:** `detent-depot pair` on the server prints a one-time code and a
   link, `detent://pair?url=…&code=…`. The link is also shown as a QR code on
   the status page. In Detent, Settings → "Driver server" takes the link, or
-  the URL plus the code. The code is exchanged for a device token with
-  `POST /v1/pair`.
+  the URL plus the code (`detent depot pair` on the command line). The code
+  is exchanged for a device token with `POST /v1/pair`; then the helper is
+  asked to keep the depot, then the settings file is saved. If either step
+  fails the new token is revoked (`DELETE /v1/device`) and nothing changes.
 
 ## Security
 
