@@ -85,6 +85,7 @@ fn source_json(k: SourceKind) -> SourceJson {
         SourceKind::Catalog => SourceJson::Catalog,
         SourceKind::Nvidia => SourceJson::Nvidia,
         SourceKind::Depot => SourceJson::Depot,
+        SourceKind::Upstream => SourceJson::Upstream,
     }
 }
 

@@ -109,6 +109,11 @@
           "const": "depot",
           "description": "The person's own driver server (`detent depot pair`).",
           "type": "string"
+        },
+        {
+          "const": "upstream",
+          "description": "A vendor's or SDIO's catalog, searched by Detent itself (no driver\nserver); `upstream` says which.",
+          "type": "string"
         }
       ]
     },
@@ -204,6 +209,13 @@
         "title": {
           "description": "Title from Windows Update or the driver pack. Untrusted text.",
           "type": "string"
+        },
+        "upstream": {
+          "description": "Where a `depot` or `upstream` driver comes from: `amd`, `intel`,\n`dell`, `hp`, `lenovo`, `asus`, `sdio` (a depot also `catalog`,\n`nvidia`); `null` for the other sources.",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "version": {
           "description": "Version offered; `null` if the source doesn't say.",

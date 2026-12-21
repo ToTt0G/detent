@@ -88,6 +88,77 @@ pub struct SourceSwitches {
     pub catalog: bool,
     pub nvidia: NvidiaChannel,
     pub driver_packs: bool,
+    /// Absent in files from before local upstreams: they were on.
+    #[serde(default)]
+    pub upstreams: UpstreamSwitches,
+}
+
+/// Which of the upstreams a depot indexes Detent searches itself
+/// ([`crate::upstreams`]). All on by default; pairing a depot turns them
+/// off (it searches them for this PC). The catalog and NVIDIA have their
+/// own switches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UpstreamSwitches {
+    /// AMD's Radeon driver feed.
+    pub amd: bool,
+    /// Intel's Driver & Support Assistant catalog.
+    pub intel: bool,
+    /// Dell's catalog for this model (Dell PCs only).
+    pub dell: bool,
+    /// HP's catalog for this model (HP PCs only).
+    pub hp: bool,
+    /// Lenovo's catalog for this model (Lenovo PCs only).
+    pub lenovo: bool,
+    /// ASUS's driver lists for this board or laptop (ASUS PCs only).
+    pub asus: bool,
+    /// SDIO's driver packs, found through its torrent and fetched one
+    /// driver at a time when installing.
+    pub sdio: bool,
+}
+
+impl Default for UpstreamSwitches {
+    fn default() -> Self {
+        Self::all(true)
+    }
+}
+
+impl UpstreamSwitches {
+    /// Every switch set to `on`.
+    #[must_use]
+    pub fn all(on: bool) -> Self {
+        Self {
+            amd: on,
+            intel: on,
+            dell: on,
+            hp: on,
+            lenovo: on,
+            asus: on,
+            sdio: on,
+        }
+    }
+
+    /// The switch for `name` (`amd`, `intel`, `dell`, `hp`, `lenovo`,
+    /// `asus`, `sdio`), if there is one.
+    pub fn get_mut(&mut self, name: &str) -> Option<&mut bool> {
+        Some(match name {
+            "amd" => &mut self.amd,
+            "intel" => &mut self.intel,
+            "dell" => &mut self.dell,
+            "hp" => &mut self.hp,
+            "lenovo" => &mut self.lenovo,
+            "asus" => &mut self.asus,
+            "sdio" => &mut self.sdio,
+            _ => return None,
+        })
+    }
+
+    /// Whether `name` is switched on (unknown names are off).
+    #[must_use]
+    pub fn on(&self, name: &str) -> bool {
+        let mut me = *self;
+        me.get_mut(name).is_some_and(|v| *v)
+    }
 }
 
 /// Which driver sources a scan asks. Windows Update is always asked.
@@ -103,6 +174,8 @@ pub struct SourceSettings {
     pub driver_packs: bool,
     /// SDIO folders the person picked (each holds `drivers\` and `indexes\`).
     pub pack_folders: Vec<PathBuf>,
+    /// The vendors' and SDIO's catalogs Detent searches itself.
+    pub upstreams: UpstreamSwitches,
 }
 
 impl Default for SourceSettings {
@@ -112,6 +185,7 @@ impl Default for SourceSettings {
             nvidia: NvidiaChannel::GameReady,
             driver_packs: true,
             pack_folders: Vec::new(),
+            upstreams: UpstreamSwitches::default(),
         }
     }
 }
@@ -309,9 +383,10 @@ impl Settings {
         self.save(&p)
     }
 
-    /// Pairs `depot`: the local catalog, NVIDIA and driver-pack sources go
-    /// off (the depot covers them; Settings can turn them back on) and are
-    /// remembered for [`Settings::unpair_depot`]. Windows Update stays on.
+    /// Pairs `depot`: the local catalog, NVIDIA, driver-pack and upstream
+    /// sources go off (the depot covers them; Settings and `detent sources
+    /// enable` can turn them back on) and are remembered for
+    /// [`Settings::unpair_depot`]. Windows Update stays on.
     pub fn pair_depot(&mut self, mut depot: DepotSettings) {
         let before = match &self.depot {
             Some(old) => old.sources_before,
@@ -319,12 +394,14 @@ impl Settings {
                 catalog: self.sources.catalog,
                 nvidia: self.sources.nvidia,
                 driver_packs: self.sources.driver_packs,
+                upstreams: self.sources.upstreams,
             }),
         };
         depot.sources_before = before;
         self.sources.catalog = false;
         self.sources.nvidia = NvidiaChannel::Off;
         self.sources.driver_packs = false;
+        self.sources.upstreams = UpstreamSwitches::all(false);
         self.depot = Some(depot);
     }
 
@@ -335,6 +412,7 @@ impl Settings {
             self.sources.catalog = b.catalog;
             self.sources.nvidia = b.nvidia;
             self.sources.driver_packs = b.driver_packs;
+            self.sources.upstreams = b.upstreams;
         }
     }
 
@@ -422,9 +500,11 @@ mod tests {
     fn pairing_turns_local_sources_off_and_unpairing_puts_them_back() {
         let mut s = Settings::default();
         s.sources.nvidia = NvidiaChannel::Studio;
+        s.sources.upstreams.hp = false;
         s.pair_depot(depot());
         assert!(!s.sources.catalog && !s.sources.driver_packs);
         assert_eq!(s.sources.nvidia, NvidiaChannel::Off);
+        assert_eq!(s.sources.upstreams, UpstreamSwitches::all(false));
         // The person turns the catalog back on, then pairs again: the
         // switches from before the first pairing are still the ones kept.
         s.sources.catalog = true;
@@ -440,9 +520,29 @@ mod tests {
         assert!(back.depot.is_none());
         assert!(back.sources.catalog && back.sources.driver_packs);
         assert_eq!(back.sources.nvidia, NvidiaChannel::Studio);
+        assert!(back.sources.upstreams.amd && !back.sources.upstreams.hp);
+        // Pairings from before local upstreams put them back on.
+        let mut older = Settings::from_json(
+            r#"{"sources":{"catalog":false,"upstreams":{"amd":false}},
+                "depot":{"url":"https://d:443","token":"t","device_id":"x",
+                "sources_before":{"catalog":true,"nvidia":"off","driver_packs":true}}}"#,
+        )
+        .unwrap();
+        assert!(!older.sources.upstreams.amd && older.sources.upstreams.intel);
+        older.unpair_depot();
+        assert_eq!(older.sources.upstreams, UpstreamSwitches::all(true));
         // Files from before depots load with none.
         let old = Settings::from_json(r#"{"version":1,"restore_point":true}"#).unwrap();
         assert!(old.depot.is_none());
+    }
+
+    #[test]
+    fn upstream_switches_by_name() {
+        let mut u = UpstreamSwitches::default();
+        assert!(u.on("sdio") && !u.on("catalog") && !u.on("nope"));
+        *u.get_mut("sdio").unwrap() = false;
+        assert!(!u.on("sdio") && !u.sdio);
+        assert!(u.get_mut("nvidia").is_none());
     }
 
     #[test]

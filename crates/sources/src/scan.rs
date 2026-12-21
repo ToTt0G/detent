@@ -3,15 +3,18 @@
 //!
 //! 1. [`build`]: Windows Update always; the person's depot when one is
 //!    paired; the Microsoft Update Catalog and NVIDIA's lookup when
-//!    switched on; SDIO packs when switched on and folders are picked.
+//!    switched on; the other upstreams a depot indexes (AMD, Intel, the
+//!    PC maker, ASUS, SDIO's packs: [`crate::upstreams`]) when any is
+//!    switched on; SDIO packs on the PC when switched on and folders are
+//!    picked.
 //! 2. [`scan_all`]: each source scans on a thread of its own (some do
 //!    blocking work while polled) and their results stream in as one
 //!    [`ScanEvent`] stream, with a [`ScanEvent::SourceDone`] as each source
 //!    finishes. A failing source is a [`ScanEvent::Failed`] and never stops
 //!    the others. Dropping the stream stops every source.
 //! 3. [`evaluate`]: candidates of switched-off sources are dropped, the same
-//!    driver from several sources is kept once (Windows Update over the
-//!    depot over the catalog over NVIDIA over packs:
+//!    driver from several sources is kept once (Windows Update, the depot,
+//!    the catalog, the device's vendor, SDIO's packs, packs on the PC:
 //!    [`detent_catalog::dedupe::prefer_trusted`]),
 //!    policy picks at most one offer per device, and ignored devices are set
 //!    aside.
@@ -38,7 +41,8 @@ use futures::{
 
 use crate::{
     depot::{DepotSource, Endpoint, client::Client, source::SharedDepot},
-    settings::{NvidiaChannel, Settings},
+    settings::{NvidiaChannel, Settings, UpstreamSwitches},
+    upstreams::{LocalUpstreams, SharedUpstreams},
 };
 
 /// Where the app and the CLI keep depot downloads (they rarely download:
@@ -81,6 +85,9 @@ pub fn build(settings: &Settings, target: &Target) -> Vec<Arc<dyn Source>> {
         cfg.studio = s.nvidia == NvidiaChannel::Studio;
         out.push(Arc::new(NvidiaSource::new(cfg)));
     }
+    if let Some(u) = upstreams(settings, target) {
+        out.push(Arc::new(SharedUpstreams(u)));
+    }
     if s.packs_on() {
         out.push(Arc::new(PackSource::new(
             s.pack_folders.clone(),
@@ -88,6 +95,14 @@ pub fn build(settings: &Settings, target: &Target) -> Vec<Arc<dyn Source>> {
         )));
     }
     out
+}
+
+/// The upstreams `settings` switches on, as this process shares them
+/// ([`crate::upstreams::shared`]); `None` when all are off.
+#[must_use]
+pub fn upstreams(settings: &Settings, target: &Target) -> Option<Arc<LocalUpstreams>> {
+    let u = &settings.sources.upstreams;
+    (*u != UpstreamSwitches::all(false)).then(|| crate::upstreams::shared(u, target))
 }
 
 /// Whether candidates from `kind` count under `settings` (a source
@@ -102,6 +117,19 @@ pub fn enabled(settings: &Settings, kind: SourceKind) -> bool {
         SourceKind::Catalog => s.catalog,
         SourceKind::Nvidia => s.nvidia != NvidiaChannel::Off,
         SourceKind::Pack => s.packs_on(),
+        SourceKind::Upstream => s.upstreams != UpstreamSwitches::all(false),
+    }
+}
+
+/// Whether `c` counts under `settings`: its source is on and, for a
+/// driver Detent found in an upstream itself, that upstream too.
+#[must_use]
+pub fn counts(settings: &Settings, c: &Candidate) -> bool {
+    match &c.source {
+        detent_core::device::CandidateSource::Upstream { upstream, .. } => {
+            settings.sources.upstreams.on(upstream)
+        }
+        other => enabled(settings, other.kind()),
     }
 }
 
@@ -115,6 +143,7 @@ pub fn source_name(kind: SourceKind) -> &'static str {
         SourceKind::Nvidia => "NVIDIA",
         SourceKind::Pack => "Driver packs",
         SourceKind::Depot => "Driver server",
+        SourceKind::Upstream => "Vendors",
     }
 }
 
@@ -228,7 +257,7 @@ pub struct Offers {
 pub fn evaluate(devices: &[Device], found: &[Candidate], settings: &Settings) -> Offers {
     let wanted: Vec<Candidate> = found
         .iter()
-        .filter(|c| enabled(settings, c.source.kind()))
+        .filter(|c| counts(settings, c))
         .cloned()
         .collect();
     let (kept, duplicates) = detent_catalog::dedupe::prefer_trusted(wanted);
@@ -267,13 +296,20 @@ mod tests {
             [
                 SourceKind::WindowsUpdate,
                 SourceKind::Catalog,
-                SourceKind::Nvidia
+                SourceKind::Nvidia,
+                SourceKind::Upstream
             ]
         );
         s.sources.pack_folders.push("D:\\SDIO".into());
         s.sources.catalog = false;
         s.sources.nvidia = NvidiaChannel::Off;
+        s.sources.upstreams = UpstreamSwitches::all(false);
         assert_eq!(kinds(&s), [SourceKind::WindowsUpdate, SourceKind::Pack]);
+        assert!(!enabled(&s, SourceKind::Upstream));
+        // One upstream on is enough.
+        s.sources.upstreams.sdio = true;
+        assert!(enabled(&s, SourceKind::Upstream));
+        s.sources.upstreams.sdio = false;
         // Pairing a depot adds it and switches the local sources off.
         s.sources.driver_packs = true;
         s.sources.catalog = true;
@@ -296,6 +332,36 @@ mod tests {
                 SourceKind::Catalog,
                 SourceKind::Pack
             ]
+        );
+    }
+
+    #[test]
+    fn switched_off_upstreams_do_not_count() {
+        let sc = FakeScenario::prototype();
+        let d = &sc.devices[0];
+        let source = detent_core::device::CandidateSource::Upstream {
+            upstream: "intel".into(),
+            offer_id: detent_core::ids::DepotOfferId::new("intel:x").unwrap(),
+            bundle_sha256: None,
+            hardware_id: d.hardware_ids[0].clone(),
+        };
+        let mut c = sc.candidates[0].clone();
+        c.device = d.instance_id.clone();
+        c.id = source.candidate_id();
+        c.source = source;
+        let mut s = Settings::default();
+        assert!(counts(&s, &c));
+        s.sources.upstreams.intel = false;
+        assert!(!counts(&s, &c));
+        // Another upstream on keeps the source, not this driver.
+        assert!(enabled(&s, SourceKind::Upstream));
+        let found = evaluate(&sc.devices, std::slice::from_ref(&c), &s);
+        assert!(
+            found
+                .evaluation
+                .offered
+                .iter()
+                .all(|o| o.candidate.id != c.id)
         );
     }
 

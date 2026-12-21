@@ -1770,6 +1770,7 @@ version = "0.1.0"
 dependencies = [
  "detent-catalog",
  "detent-core",
+ "detent-depot",
  "detent-depot-proto",
  "detent-sdio",
  "detent-wu",
@@ -1779,6 +1780,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "thiserror 2.0.21",
+ "tokio",
  "ureq",
  "windows 0.101.0",
  "zip",

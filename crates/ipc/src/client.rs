@@ -256,14 +256,24 @@ pub fn install_item(candidate: &Candidate) -> InstallItem {
             bundle_sha256: bundle_sha256.clone(),
             hardware_id: hardware_id.clone(),
         },
+        CandidateSource::Upstream {
+            offer_id,
+            bundle_sha256,
+            hardware_id,
+            ..
+        } => InstallItem::InstallUpstreamDriver {
+            offer_id: offer_id.clone(),
+            bundle_sha256: bundle_sha256.clone(),
+            hardware_id: hardware_id.clone(),
+        },
     }
 }
 
 /// The install request for a candidate id (`wu:<update>:<rev>`,
 /// `pack:<manifest>`, `catalog:<update>`, `nvidia:<download>` or
 /// `nvidia-studio:<download>`), for items known only by id after re-attaching.
-/// Depot ids are a hash of the offer id, so they map back to nothing: a
-/// batch session remembers the depot items it was given instead.
+/// Depot and upstream ids are a hash of the offer id, so they map back to
+/// nothing: a batch session remembers those items it was given instead.
 #[must_use]
 pub fn install_item_for_id(id: &CandidateId) -> Option<InstallItem> {
     // Device-qualified ids (`<id>::<hash>`, see `CandidateId::for_device`)

@@ -41,7 +41,7 @@ use futures::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 /// Protocol version. Bump on any incompatible change to the messages below.
-pub const PROTOCOL_VERSION: u32 = 6;
+pub const PROTOCOL_VERSION: u32 = 7;
 
 /// Largest accepted frame payload (1 MiB). A 300-driver status fits easily.
 pub const MAX_FRAME_LEN: usize = 1 << 20;
@@ -102,6 +102,19 @@ pub enum InstallItem {
     /// accepts: the depot's answer must name the same device id and, when
     /// given, the same bundle. Protocol 6.
     InstallDepotDriver {
+        offer_id: DepotOfferId,
+        bundle_sha256: Option<Sha256Digest>,
+        hardware_id: HardwareId,
+    },
+    /// Install a driver Detent found in an upstream itself (no depot) and
+    /// made into a bundle unelevated, left in the helper's intake folder
+    /// ([`files::INTAKE_DIR`]) under its SHA-256. The helper copies it into
+    /// its admin-only staging, requires that hash, the offer id in its
+    /// manifest and the hardware id in its INF for this system, and builds
+    /// the offer from the INF alone (version, date, provider, class):
+    /// nothing else in the request or the bundle is believed. Without a
+    /// hash nothing is installed. Protocol 7.
+    InstallUpstreamDriver {
         offer_id: DepotOfferId,
         bundle_sha256: Option<Sha256Digest>,
         hardware_id: HardwareId,
@@ -490,6 +503,11 @@ mod tests {
                         bundle_sha256: None,
                         hardware_id: HardwareId::new(r"PCI\VEN_8086&DEV_2723").unwrap(),
                     },
+                    InstallItem::InstallUpstreamDriver {
+                        offer_id: DepotOfferId::new("intel:wifi").unwrap(),
+                        bundle_sha256: Some(Sha256Digest::new("ab".repeat(32)).unwrap()),
+                        hardware_id: HardwareId::new(r"PCI\VEN_8086&DEV_2723").unwrap(),
+                    },
                 ],
                 restore_point: true,
             },
@@ -502,7 +520,7 @@ mod tests {
         let json = serde_json::to_string(&install()).unwrap();
         assert_eq!(
             json,
-            r#"{"type":"request","id":7,"body":{"request":"install","items":[{"kind":"install_windows_update","update_id":"0b4a5f2e-1c3d-4e5f-8a9b-0c1d2e3f4a5b"},{"kind":"install_pack_driver","manifest_id":"dp-biometric-goodix-3f2a"},{"kind":"install_catalog_driver","update_id":"764a9445-cb87-4b73-9d7d-c23b4654d2e9"},{"kind":"install_nvidia_driver","download_id":280034,"studio":false},{"kind":"install_depot_driver","offer_id":"sdio:DP_WLAN/x.inf","bundle_sha256":null,"hardware_id":"PCI\\VEN_8086&DEV_2723"}],"restore_point":true}}"#
+            r#"{"type":"request","id":7,"body":{"request":"install","items":[{"kind":"install_windows_update","update_id":"0b4a5f2e-1c3d-4e5f-8a9b-0c1d2e3f4a5b"},{"kind":"install_pack_driver","manifest_id":"dp-biometric-goodix-3f2a"},{"kind":"install_catalog_driver","update_id":"764a9445-cb87-4b73-9d7d-c23b4654d2e9"},{"kind":"install_nvidia_driver","download_id":280034,"studio":false},{"kind":"install_depot_driver","offer_id":"sdio:DP_WLAN/x.inf","bundle_sha256":null,"hardware_id":"PCI\\VEN_8086&DEV_2723"},{"kind":"install_upstream_driver","offer_id":"intel:wifi","bundle_sha256":"abababababababababababababababababababababababababababababababab","hardware_id":"PCI\\VEN_8086&DEV_2723"}],"restore_point":true}}"#
         );
     }
 

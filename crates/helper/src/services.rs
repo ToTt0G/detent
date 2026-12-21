@@ -288,7 +288,8 @@ impl Installer for SystemInstaller {
             CandidateSource::Pack { .. }
             | CandidateSource::Depot { .. }
             | CandidateSource::Catalog { .. }
-            | CandidateSource::Nvidia { .. } => self.packages.install(candidate, staged).boxed(),
+            | CandidateSource::Nvidia { .. }
+            | CandidateSource::Upstream { .. } => self.packages.install(candidate, staged).boxed(),
         }
     }
 

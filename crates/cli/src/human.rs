@@ -211,6 +211,7 @@ fn source_label(s: crate::views::SourceJson) -> &'static str {
         crate::views::SourceJson::Catalog => "Microsoft Update Catalog",
         crate::views::SourceJson::Nvidia => "NVIDIA",
         crate::views::SourceJson::Depot => "driver server",
+        crate::views::SourceJson::Upstream => "the vendor",
     }
 }
 

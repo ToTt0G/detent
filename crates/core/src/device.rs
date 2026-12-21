@@ -214,6 +214,25 @@ pub enum CandidateSource {
         /// only, as the depot said it.
         upstream: String,
     },
+    /// A driver Detent found itself, without a depot, in one of the
+    /// sources a depot indexes (AMD, Intel, Dell, HP, Lenovo, ASUS, SDIO's
+    /// packs; `docs/SOURCES.md`). Detent downloads and slices it
+    /// unelevated into a bundle (as a depot would); the helper copies that
+    /// bundle into its admin-only staging folder and trusts nothing in it
+    /// but what its own checks show (INF, catalog, Microsoft signature from
+    /// the certificate, policy).
+    Upstream {
+        /// `amd`, `intel`, `dell`, `hp`, `lenovo`, `asus` or `sdio`.
+        upstream: String,
+        /// The offer's id (`<upstream>:<id>`, as a depot would name it).
+        offer_id: DepotOfferId,
+        /// SHA-256 of the bundle once Detent has made it (before the
+        /// install request); `None` after a scan.
+        bundle_sha256: Option<Sha256Digest>,
+        /// The device id the offer matched. The bundle's INF must list it
+        /// for this system.
+        hardware_id: HardwareId,
+    },
 }
 
 /// Short source label for the UI.
@@ -228,6 +247,8 @@ pub enum SourceKind {
     Nvidia,
     /// The person's own Detent depot.
     Depot,
+    /// The vendors' and SDIO's catalogs, searched by Detent itself.
+    Upstream,
 }
 
 impl CandidateSource {
@@ -240,6 +261,7 @@ impl CandidateSource {
             Self::Catalog { .. } => SourceKind::Catalog,
             Self::Nvidia { .. } => SourceKind::Nvidia,
             Self::Depot { .. } => SourceKind::Depot,
+            Self::Upstream { .. } => SourceKind::Upstream,
         }
     }
 
@@ -259,6 +281,7 @@ impl CandidateSource {
                 ..
             } => CandidateId::nvidia(*download_id, *studio),
             Self::Depot { offer_id, .. } => CandidateId::depot(offer_id),
+            Self::Upstream { offer_id, .. } => CandidateId::upstream(offer_id),
         }
     }
 }
@@ -518,6 +541,31 @@ mod tests {
             serde_json::to_string(&SourceKind::Depot).unwrap(),
             r#""depot""#
         );
+    }
+
+    #[test]
+    fn upstream_source_serializes_tagged() {
+        let offer_id = DepotOfferId::new("amd:whql:26.12.1").unwrap();
+        let u = CandidateSource::Upstream {
+            upstream: "amd".into(),
+            offer_id: offer_id.clone(),
+            bundle_sha256: None,
+            hardware_id: HardwareId::new(r"PCI\VEN_1002&DEV_73BF").unwrap(),
+        };
+        let j = serde_json::to_value(&u).unwrap();
+        assert_eq!(j["kind"], "upstream");
+        assert_eq!(u.kind(), SourceKind::Upstream);
+        // Same hash as a depot's id for the same offer, another prefix: the
+        // same driver from a depot and found locally are two candidates.
+        let id = u.candidate_id();
+        assert!(id.as_str().starts_with("upstream:"));
+        assert_eq!(
+            id.as_str().strip_prefix("upstream:"),
+            CandidateId::depot(&offer_id)
+                .as_str()
+                .strip_prefix("depot:")
+        );
+        assert_eq!(serde_json::from_value::<CandidateSource>(j).unwrap(), u);
     }
 
     #[test]

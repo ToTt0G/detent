@@ -24,6 +24,10 @@ ureq = { version = "3.4", default-features = false, features = ["rustls-no-provi
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 sha2 = "0.11"
 zip = { version = "9.10", default-features = false, features = ["deflate"] }
+# Without a depot: the upstreams a depot indexes (AMD, Intel, Dell, HP,
+# Lenovo, ASUS, SDIO), from detent-depot's `upstreams` half (no server).
+detent-depot = { path = "../depot", default-features = false, features = ["upstreams"] }
+tokio = { version = "1", features = ["rt-multi-thread"] }
 
 [target.'cfg(windows)'.dependencies]
 # The depot's toast (WinRT), the detent:// handler and the AppUserModelID (registry).

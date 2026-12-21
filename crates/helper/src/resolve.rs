@@ -174,6 +174,20 @@ pub fn matches(item: &InstallItem, c: &Candidate) -> bool {
                 ..
             },
         ) => o == offer_id && h == hardware_id && (bundle_sha256.is_none() || b == bundle_sha256),
+        // A local upstream's bundle is only ever installed by its hash.
+        (
+            InstallItem::InstallUpstreamDriver {
+                offer_id,
+                bundle_sha256: Some(want),
+                hardware_id,
+            },
+            CandidateSource::Upstream {
+                offer_id: o,
+                bundle_sha256: Some(b),
+                hardware_id: h,
+                ..
+            },
+        ) => o == offer_id && h == hardware_id && b == want,
         (
             InstallItem::InstallNvidiaDriver {
                 download_id,
@@ -198,6 +212,7 @@ pub fn kind_of(item: &InstallItem) -> SourceKind {
         InstallItem::InstallCatalogDriver { .. } => SourceKind::Catalog,
         InstallItem::InstallNvidiaDriver { .. } => SourceKind::Nvidia,
         InstallItem::InstallDepotDriver { .. } => SourceKind::Depot,
+        InstallItem::InstallUpstreamDriver { .. } => SourceKind::Upstream,
     }
 }
 
@@ -222,6 +237,11 @@ fn describe(item: &InstallItem) -> String {
             hardware_id,
             ..
         } => format!("driver server offer {offer_id} for {hardware_id}"),
+        InstallItem::InstallUpstreamDriver {
+            offer_id,
+            hardware_id,
+            ..
+        } => format!("{offer_id} for {hardware_id}"),
     }
 }
 

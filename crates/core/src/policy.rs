@@ -208,15 +208,18 @@ pub fn evaluate(
     let tier = effective_tier(device, candidate);
     let kind = candidate.source.kind();
     let from_pack = kind == SourceKind::Pack;
-    let repackaged = from_pack || kind == SourceKind::Depot;
+    // A depot, or Detent itself without one, slices vendor packages and
+    // SDIO packs into bundles: the same limits as packs for storage and
+    // firmware, but working devices may be updated.
+    let repackaged = from_pack || matches!(kind, SourceKind::Depot | SourceKind::Upstream);
     if repackaged && tier == Tier::BootCriticalStorage {
         return Err(RejectReason::StorageFromPack);
     }
     if repackaged && tier == Tier::Firmware {
-        return Err(RejectReason::Blocklisted(if from_pack {
-            "firmware updates cannot come from driver packs".into()
-        } else {
-            "firmware updates cannot come from a driver server".into()
+        return Err(RejectReason::Blocklisted(match kind {
+            SourceKind::Pack => "firmware updates cannot come from driver packs".into(),
+            SourceKind::Depot => "firmware updates cannot come from a driver server".into(),
+            _ => "firmware updates come from Windows Update only".into(),
         }));
     }
     if candidate.is_extension() {
@@ -812,6 +815,27 @@ mod tests {
             evaluate(&net, &wu(Some("2025-01-01"), Some("2.0"), W), &none, opts)
         );
         assert!(evaluate(&net, &c, &none, opts).is_ok());
+        // The same for a driver Detent found in an upstream itself.
+        let source = CandidateSource::Upstream {
+            upstream: "intel".into(),
+            offer_id: crate::ids::DepotOfferId::new("intel:x").unwrap(),
+            bundle_sha256: None,
+            hardware_id: HardwareId::new(r"PCI\VEN_1&DEV_2").unwrap(),
+        };
+        let u = Candidate {
+            id: source.candidate_id(),
+            source,
+            ..c.clone()
+        };
+        assert_eq!(
+            evaluate(&storage, &u, &none, opts),
+            Err(RejectReason::StorageFromPack)
+        );
+        assert!(matches!(
+            evaluate(&fw, &u, &none, opts),
+            Err(RejectReason::Blocklisted(_))
+        ));
+        assert!(evaluate(&net, &u, &none, opts).is_ok());
     }
 
     #[test]

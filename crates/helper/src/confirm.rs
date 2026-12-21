@@ -100,6 +100,7 @@ impl Line {
             Some(SourceKind::Catalog) => " (Microsoft Update Catalog)",
             Some(SourceKind::Nvidia) => " (NVIDIA)",
             Some(SourceKind::Depot) => " (driver server)",
+            Some(SourceKind::Upstream) => " (from the vendor, via Detent)",
             None => "",
         };
         let fw = if self.firmware {

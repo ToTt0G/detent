@@ -9,11 +9,18 @@
 //!   driver backups [`Request::Backup`] makes and
 //!   [`Request::RestoreBackup`] puts back.
 //!
+//! - `intake\`: the one folder there users may **add** files to (they can't
+//!   list it or read others' files). Detent leaves the bundles it made from
+//!   an upstream itself (no depot) there as `<sha256>.zip`, for
+//!   [`InstallItem::InstallUpstreamDriver`]; the helper copies one into its
+//!   admin-only staging and checks the copy, never the file here.
+//!
 //! Frontends read them with the functions here (no helper, no UAC). Text
 //! in them came from Windows and driver INFs: device names stay
 //! [`UntrustedText`].
 //!
 //! [`Request::SetPackFolders`]: crate::Request::SetPackFolders
+//! [`InstallItem::InstallUpstreamDriver`]: crate::InstallItem::InstallUpstreamDriver
 //! [`Request::Backup`]: crate::Request::Backup
 //! [`Request::RestoreBackup`]: crate::Request::RestoreBackup
 
@@ -30,6 +37,8 @@ use serde::{Deserialize, Serialize};
 pub const PACK_FOLDERS_FILE: &str = "pack-folders.json";
 /// The backups folder, in the data folder.
 pub const BACKUPS_DIR: &str = "backups";
+/// The intake folder, in the data folder (see the module docs).
+pub const INTAKE_DIR: &str = "intake";
 /// One backup's description, in its folder.
 pub const BACKUP_MANIFEST: &str = "manifest.json";
 /// Most pack folders on the list.
@@ -43,6 +52,15 @@ pub const MAX_BACKUPS: usize = 3;
 #[must_use]
 pub fn data_dir() -> Option<PathBuf> {
     std::env::var_os("ProgramData").map(|p| PathBuf::from(p).join("Detent"))
+}
+
+/// Where a bundle with SHA-256 `sha256` (lowercase hex) goes in the intake
+/// folder of `data_dir`.
+#[must_use]
+pub fn intake_bundle(data_dir: &Path, sha256: &detent_core::ids::Sha256Digest) -> PathBuf {
+    data_dir
+        .join(INTAKE_DIR)
+        .join(format!("{}.zip", sha256.as_str()))
 }
 
 /// Reads at most [`MAX_FILE_BYTES`] of `path` as text.

@@ -4,26 +4,31 @@
 //! and the catalog serve the very same packages, NVIDIA's driver is
 //! usually in the catalog too, and driver packs repackage vendor drivers.
 //! Windows trusts its own channel most, so for the same device and the same
-//! driver we keep **Windows Update over the person's depot over the catalog
-//! over NVIDIA over driver packs**, and drop the others before policy sees
-//! them. The depot comes second because it already did this work (sliced,
-//! smaller downloads) and its packages are checked like any other.
+//! driver we keep **Windows Update, then the person's depot, then the
+//! catalog, then the device's vendor (NVIDIA, AMD, Intel, the PC maker,
+//! ASUS), then SDIO's packs, then driver packs already on the PC**, and
+//! drop the others before policy sees them. The depot comes second because
+//! it already did this work (sliced, smaller downloads) and its packages
+//! are checked like any other. Vendors tie with each other: policy decides
+//! between them.
 //!
 //! Callers (app, cli) run [`prefer_trusted`] on the merged scan results,
 //! before `policy::evaluate_all`.
 
-use detent_core::{Candidate, CandidateId, CandidateSource, device::SourceKind};
+use detent_core::{Candidate, CandidateId, CandidateSource};
 
 use crate::nvidia::version::NvVersion;
 
 /// Lower is preferred.
-fn preference(k: SourceKind) -> u8 {
-    match k {
-        SourceKind::WindowsUpdate => 0,
-        SourceKind::Depot => 1,
-        SourceKind::Catalog => 2,
-        SourceKind::Nvidia => 3,
-        SourceKind::Pack => 4,
+fn preference(c: &Candidate) -> u8 {
+    match &c.source {
+        CandidateSource::WindowsUpdate { .. } => 0,
+        CandidateSource::Depot { .. } => 1,
+        CandidateSource::Catalog { .. } => 2,
+        CandidateSource::Nvidia { .. } => 3,
+        CandidateSource::Upstream { upstream, .. } if upstream != "sdio" => 3,
+        CandidateSource::Upstream { .. } => 4,
+        CandidateSource::Pack { .. } => 5,
     }
 }
 
@@ -31,7 +36,9 @@ fn preference(k: SourceKind) -> u8 {
 fn is_nvidia(c: &Candidate) -> bool {
     match &c.source {
         CandidateSource::Nvidia { .. } => true,
-        CandidateSource::Depot { upstream, .. } => upstream == "nvidia",
+        CandidateSource::Depot { upstream, .. } | CandidateSource::Upstream { upstream, .. } => {
+            upstream == "nvidia"
+        }
         _ => false,
     }
 }
@@ -66,10 +73,10 @@ pub fn prefer_trusted(candidates: Vec<Candidate>) -> (Vec<Candidate>, Vec<Candid
     let drop: Vec<bool> = candidates
         .iter()
         .map(|c| {
-            let mine = preference(c.source.kind());
+            let mine = preference(c);
             candidates
                 .iter()
-                .any(|o| preference(o.source.kind()) < mine && same_driver(c, o))
+                .any(|o| preference(o) < mine && same_driver(c, o))
         })
         .collect();
     let mut kept = Vec::new();
@@ -87,7 +94,8 @@ pub fn prefer_trusted(candidates: Vec<Candidate>) -> (Vec<Candidate>, Vec<Candid
 #[cfg(test)]
 mod tests {
     use detent_core::{
-        DeviceInstanceId, HardwareId, SignerClass, UntrustedText, UpdateId, version::DriverDate,
+        DeviceInstanceId, HardwareId, SignerClass, UntrustedText, UpdateId, device::SourceKind,
+        version::DriverDate,
     };
 
     use super::*;
@@ -230,6 +238,43 @@ mod tests {
         ]);
         assert_eq!(kept.len(), 1);
         assert_eq!(kept[0].source.kind(), SourceKind::Depot);
+    }
+
+    fn upstream(name: &str) -> CandidateSource {
+        CandidateSource::Upstream {
+            upstream: name.into(),
+            offer_id: detent_core::ids::DepotOfferId::new(format!("{name}:1")).unwrap(),
+            bundle_sha256: None,
+            hardware_id: HardwareId::new(r"PCI\VEN_10DE&DEV_1C03").unwrap(),
+        }
+    }
+
+    #[test]
+    fn local_upstreams_rank_vendor_then_sdio_then_packs() {
+        let v = Some("32.0.15.8278");
+        let kept_of = |sources: Vec<CandidateSource>| -> Vec<CandidateSource> {
+            let (kept, _) = prefer_trusted(sources.into_iter().map(|s| cand(s, v, None)).collect());
+            kept.into_iter().map(|c| c.source).collect()
+        };
+        // Windows Update, the depot and the catalog beat a vendor.
+        for better in [wu(), depot("intel"), cat()] {
+            assert_eq!(
+                kept_of(vec![upstream("intel"), better.clone()]),
+                vec![better]
+            );
+        }
+        // A vendor beats SDIO's packs, which beat packs on the PC.
+        assert_eq!(
+            kept_of(vec![pack(), upstream("sdio"), upstream("amd")]),
+            vec![upstream("amd")]
+        );
+        assert_eq!(
+            kept_of(vec![pack(), upstream("sdio")]),
+            vec![upstream("sdio")]
+        );
+        // Vendors tie: both stay for policy, NVIDIA's lookup included.
+        assert_eq!(kept_of(vec![upstream("dell"), upstream("intel")]).len(), 2);
+        assert_eq!(kept_of(vec![nv(), upstream("asus")]).len(), 2);
     }
 
     #[test]

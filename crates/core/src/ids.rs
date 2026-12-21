@@ -213,7 +213,9 @@ string_id!(
     /// Stable id for an offered driver: `wu:<update-guid>:<rev>`,
     /// `pack:<manifest-id>`, `catalog:<update-guid>` or
     /// `nvidia:<download-id>` (`nvidia-studio:<download-id>` for Studio
-    /// drivers) or `depot:<16 hex digits>` (a hash of the depot's offer id).
+    /// drivers), `depot:<16 hex digits>` (a hash of the depot's offer id)
+    /// or `upstream:<16 hex digits>` (the same, for an upstream Detent
+    /// searched itself).
     CandidateId,
     "candidate id",
     validate_candidate_id
@@ -237,6 +239,16 @@ string_id!(
     "sha-256 digest",
     validate_sha256
 );
+
+/// FNV-1a, 64 bit: stable across builds and platforms.
+fn fnv1a64(s: &str) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in s.bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
 
 impl CandidateId {
     /// The id of a Windows Update candidate.
@@ -290,12 +302,15 @@ impl CandidateId {
     /// can't. The install request carries the offer id itself.
     #[must_use]
     pub fn depot(offer: &DepotOfferId) -> Self {
-        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-        for b in offer.as_str().bytes() {
-            h ^= u64::from(b);
-            h = h.wrapping_mul(0x0000_0100_0000_01b3);
-        }
-        Self(format!("depot:{h:016x}"))
+        Self(format!("depot:{:016x}", fnv1a64(offer.as_str())))
+    }
+
+    /// The id of a candidate Detent found in an upstream itself (no
+    /// depot): `upstream:` and the same hash of the offer id as
+    /// [`CandidateId::depot`].
+    #[must_use]
+    pub fn upstream(offer: &DepotOfferId) -> Self {
+        Self(format!("upstream:{:016x}", fnv1a64(offer.as_str())))
     }
 
     /// The id of an NVIDIA driver-lookup candidate.

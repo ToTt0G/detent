@@ -227,6 +227,9 @@ pub enum SourceJson {
     Nvidia,
     /// The person's own driver server (`detent depot pair`).
     Depot,
+    /// A vendor's or SDIO's catalog, searched by Detent itself (no driver
+    /// server); `upstream` says which.
+    Upstream,
 }
 
 /// Why an update is offered.
@@ -412,6 +415,10 @@ pub struct UpdateJson {
     /// Download size.
     pub size_bytes: u64,
     pub source: SourceJson,
+    /// Where a `depot` or `upstream` driver comes from: `amd`, `intel`,
+    /// `dell`, `hp`, `lenovo`, `asus`, `sdio` (a depot also `catalog`,
+    /// `nvidia`); `null` for the other sources.
+    pub upstream: Option<String>,
     pub signer: SignerJson,
     pub reason: OfferReasonJson,
     /// The source says a restart is likely.
@@ -441,6 +448,12 @@ impl From<&OfferedUpdate> for UpdateJson {
                 CandidateSource::Catalog { .. } => SourceJson::Catalog,
                 CandidateSource::Nvidia { .. } => SourceJson::Nvidia,
                 CandidateSource::Depot { .. } => SourceJson::Depot,
+                CandidateSource::Upstream { .. } => SourceJson::Upstream,
+            },
+            upstream: match &c.source {
+                CandidateSource::Depot { upstream, .. }
+                | CandidateSource::Upstream { upstream, .. } => Some(sanitize_untrusted(upstream)),
+                _ => None,
             },
             signer: c.signer.into(),
             reason: o.reason.into(),

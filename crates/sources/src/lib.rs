@@ -16,6 +16,8 @@
 //!   notebook or not, from `detent-wu`'s system facts).
 //! - [`depot`]: the person's own driver server (`docs/DEPOT.md`): its
 //!   source, pairing, `detent notify` and the Windows bits around them.
+//! - [`upstreams`]: without a depot, the upstreams a depot indexes (AMD,
+//!   Intel, the PC maker, ASUS, SDIO's packs), searched by Detent itself.
 //!
 //! Unelevated code only. The helper re-runs policy on every item and must
 //! not read this crate's settings file as a statement of what is safe.
@@ -26,6 +28,8 @@ pub mod depot;
 pub mod scan;
 pub mod settings;
 pub mod target;
+pub mod upstreams;
 
 pub use scan::{Offers, ScanEvent, ScanStream, build, evaluate, scan_all, source_name};
-pub use settings::{DepotSettings, NvidiaChannel, Settings, SourceSettings};
+pub use settings::{DepotSettings, NvidiaChannel, Settings, SourceSettings, UpstreamSwitches};
+pub use upstreams::upstream_label;

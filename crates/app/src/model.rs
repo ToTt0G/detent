@@ -98,12 +98,18 @@ impl Driver {
                 .filter(|_| offer.reason != detent_core::policy::OfferReason::AddsExtension)
                 .map(|v| crate::geom::short_ver(&v.to_string())),
             to,
-            source: match c.source.kind() {
-                detent_core::device::SourceKind::WindowsUpdate => "Windows Update",
-                detent_core::device::SourceKind::Pack => "Driver pack",
-                detent_core::device::SourceKind::Catalog => "Update Catalog",
-                detent_core::device::SourceKind::Nvidia => "NVIDIA",
-                detent_core::device::SourceKind::Depot => "Driver server",
+            source: match &c.source {
+                detent_core::device::CandidateSource::Upstream { upstream, .. } => {
+                    detent_sources::upstream_label(upstream)
+                }
+                other => match other.kind() {
+                    detent_core::device::SourceKind::WindowsUpdate => "Windows Update",
+                    detent_core::device::SourceKind::Pack => "Driver pack",
+                    detent_core::device::SourceKind::Catalog => "Update Catalog",
+                    detent_core::device::SourceKind::Nvidia => "NVIDIA",
+                    detent_core::device::SourceKind::Depot => "Driver server",
+                    detent_core::device::SourceKind::Upstream => "Vendor",
+                },
             },
             st: St::Pend,
             dl: 0.0,
