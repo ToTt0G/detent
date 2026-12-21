@@ -64,17 +64,17 @@ pub fn safe_relative(name: &str) -> Option<PathBuf> {
 }
 
 /// Writes extracted entries below a fresh folder, keeping the caps.
-struct Writer<'a> {
-    dest: &'a Path,
-    files: usize,
-    bytes: u64,
-    total: u64,
-    progress: &'a dyn Fn(u64, u64),
-    cancel: &'a AtomicBool,
+pub(crate) struct Writer<'a> {
+    pub(crate) dest: &'a Path,
+    pub(crate) files: usize,
+    pub(crate) bytes: u64,
+    pub(crate) total: u64,
+    pub(crate) progress: &'a dyn Fn(u64, u64),
+    pub(crate) cancel: &'a AtomicBool,
 }
 
 impl Writer<'_> {
-    fn write_exact(
+    pub(crate) fn write_exact(
         &mut self,
         name: &str,
         r: &mut dyn Read,
@@ -220,7 +220,7 @@ impl<R: Seek> Seek for OffsetReader<R> {
 }
 
 /// The 7z signature.
-const SEVENZ_MAGIC: [u8; 6] = [b'7', b'z', 0xBC, 0xAF, 0x27, 0x1C];
+pub(crate) const SEVENZ_MAGIC: [u8; 6] = [b'7', b'z', 0xBC, 0xAF, 0x27, 0x1C];
 
 /// CRC-32 (IEEE), as 7z's start header uses.
 fn crc32(data: &[u8]) -> u32 {
@@ -257,20 +257,33 @@ fn find_7z_in(head: &[u8], file_len: u64) -> Option<u64> {
     {
         at = i + 1;
         let Some(h) = head.get(i..i + 32) else { break };
-        let stored = u32::from_le_bytes([h[8], h[9], h[10], h[11]]);
-        if h[6] != 0 || crc32(&h[12..32]) != stored {
-            continue;
-        }
-        let next_off = u64::from_le_bytes(h[12..20].try_into().ok()?);
-        let next_len = u64::from_le_bytes(h[20..28].try_into().ok()?);
-        let end = (i as u64 + 32)
-            .checked_add(next_off)
-            .and_then(|v| v.checked_add(next_len));
-        if end.is_some_and(|e| e <= file_len) {
+        if sevenz_header_fits(h, i as u64, file_len) {
             return Some(i as u64);
         }
     }
     None
+}
+
+/// Whether the 32-byte 7z start header `h`, found at `at` in a file of
+/// `file_len` bytes, has the right CRC and a next header inside the file.
+pub(crate) fn sevenz_header_fits(h: &[u8], at: u64, file_len: u64) -> bool {
+    let Some(h) = h.get(..32) else { return false };
+    if h[..6] != SEVENZ_MAGIC || h[6] != 0 {
+        return false;
+    }
+    let stored = u32::from_le_bytes([h[8], h[9], h[10], h[11]]);
+    if crc32(&h[12..32]) != stored {
+        return false;
+    }
+    let field = |r: std::ops::Range<usize>| {
+        let mut b = [0u8; 8];
+        b.copy_from_slice(&h[r]);
+        u64::from_le_bytes(b)
+    };
+    let end = (at + 32)
+        .checked_add(field(12..20))
+        .and_then(|v| v.checked_add(field(20..28)));
+    end.is_some_and(|e| e <= file_len)
 }
 
 pub(crate) fn norm(s: &str) -> String {
@@ -298,8 +311,19 @@ pub fn extract_sfx_folder(
     )
 }
 
+/// Finds a 7z archive's start in an EXE of the given length.
+pub(crate) type Locate7z = fn(&mut io::BufReader<fs::File>, u64) -> io::Result<Option<u64>>;
+
 /// The 7z archive embedded in the self-extracting `exe`, opened.
 fn open_sfx(exe: &Path) -> Result<(Archive, OffsetReader<io::BufReader<fs::File>>), SourceError> {
+    open_7z_in(exe, find_7z)
+}
+
+/// The 7z archive inside `exe` that `locate` finds, opened.
+fn open_7z_in(
+    exe: &Path,
+    locate: Locate7z,
+) -> Result<(Archive, OffsetReader<io::BufReader<fs::File>>), SourceError> {
     let bad = |e: &dyn std::fmt::Display| SourceError::Archive {
         path: exe.to_owned(),
         message: e.to_string(),
@@ -308,7 +332,7 @@ fn open_sfx(exe: &Path) -> Result<(Archive, OffsetReader<io::BufReader<fs::File>
     let len = fs::metadata(exe)
         .map_err(|e| SourceError::io(exe, e))?
         .len();
-    let base = find_7z(&mut file, len)
+    let base = locate(&mut file, len)
         .map_err(|e| SourceError::io(exe, e))?
         .ok_or_else(|| bad(&"no 7-Zip archive inside (not a self-extracting installer)"))?;
     let mut reader = OffsetReader::new(file, base).map_err(|e| SourceError::io(exe, e))?;
@@ -344,11 +368,24 @@ pub fn extract_sfx_matching(
     progress: &dyn Fn(u64, u64),
     cancel: &AtomicBool,
 ) -> Result<usize, SourceError> {
+    extract_7z_matching(exe, find_7z, select, what, dest, progress, cancel)
+}
+
+/// [`extract_sfx_matching`] for the 7z archive `locate` finds in `exe`.
+pub(crate) fn extract_7z_matching(
+    exe: &Path,
+    locate: Locate7z,
+    select: &dyn Fn(&str) -> bool,
+    what: &str,
+    dest: &Path,
+    progress: &dyn Fn(u64, u64),
+    cancel: &AtomicBool,
+) -> Result<usize, SourceError> {
     let bad = |e: &dyn std::fmt::Display| SourceError::Archive {
         path: exe.to_owned(),
         message: e.to_string(),
     };
-    let (archive, mut reader) = open_sfx(exe)?;
+    let (archive, mut reader) = open_7z_in(exe, locate)?;
     let password = Password::empty();
 
     // Identify wanted entries by exact archive index (not by entry name, so a

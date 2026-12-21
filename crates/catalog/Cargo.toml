@@ -32,6 +32,9 @@ flate2 = { version = "1", default-features = false, features = ["rust_backend"] 
 lzxd = "0.2.5"
 # NVIDIA's installer is a 7-Zip self-extracting EXE: we extract, never run it.
 sevenz-rust2 = { version = "0.29", default-features = false }
+# Lenovo's driver packages are Inno Setup installers: read with this
+# pure-Rust parser (MIT/Apache-2.0, no unsafe), never run.
+inno = { version = "0.7.6", default-features = false, features = ["extract"] }
 
 [dev-dependencies]
 cab = "0.6"

@@ -43,6 +43,7 @@ pub mod blocking;
 mod cab_extract;
 pub mod cache;
 pub mod dedupe;
+pub mod embedded;
 pub mod error;
 pub mod extract;
 pub mod mucat;

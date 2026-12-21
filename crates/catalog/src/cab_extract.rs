@@ -25,13 +25,13 @@ use lzxd::{Lzxd, WindowSize};
 use crate::{
     error::SourceError,
     extract::{
-        MAX_DECODED_BYTES, MAX_EXTRACT_BYTES, MAX_EXTRACT_FILES, into_fresh_dir, norm,
-        safe_relative,
+        MAX_DECODED_BYTES, MAX_EXTRACT_BYTES, MAX_EXTRACT_FILES, OffsetReader, into_fresh_dir,
+        norm, safe_relative,
     },
 };
 
-const FILE_SIGNATURE: [u8; 4] = *b"MSCF";
-const MAX_TOTAL_CAB_SIZE: u32 = 0x7FFF_FFFF;
+pub(crate) const FILE_SIGNATURE: [u8; 4] = *b"MSCF";
+pub(crate) const MAX_TOTAL_CAB_SIZE: u32 = 0x7FFF_FFFF;
 const MAX_HEADER_RESERVE: usize = 60_000;
 const MAX_FILENAME_BYTES: usize = 512;
 
@@ -586,8 +586,22 @@ pub(crate) fn extract_cab_matching(
     progress: &dyn Fn(u64, u64),
     cancel: &AtomicBool,
 ) -> Result<usize, SourceError> {
+    extract_cab_at(cab, 0, select, dest, progress, cancel)
+}
+
+/// [`extract_cab_matching`] for the cabinet that starts `base` bytes into
+/// the file `cab` (one embedded in an installer).
+pub(crate) fn extract_cab_at(
+    cab: &Path,
+    base: u64,
+    select: &dyn Fn(&str) -> bool,
+    dest: &Path,
+    progress: &dyn Fn(u64, u64),
+    cancel: &AtomicBool,
+) -> Result<usize, SourceError> {
     let file = fs::File::open(cab).map_err(|e| SourceError::io(cab, e))?;
-    let mut reader = BufReader::new(file);
+    let mut reader =
+        OffsetReader::new(BufReader::new(file), base).map_err(|e| SourceError::io(cab, e))?;
     let parsed = parse_cabinet(&mut reader, cab, select)?;
     let total_files = parsed.total_files;
     let total_bytes = parsed.total_bytes;
