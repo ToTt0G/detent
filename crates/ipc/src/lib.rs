@@ -15,6 +15,9 @@
 //! before allocating. The client speaks first with [`Hello`]; the helper
 //! answers [`HelloAck`] or an error and closes on a protocol mismatch.
 
+pub mod client;
+pub mod pipe;
+
 use std::io::{Read, Write};
 
 use detent_core::{

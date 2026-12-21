@@ -1,0 +1,931 @@
+//! The unelevated side: [`HelperClient`] talks to `detent-helper.exe` and
+//! implements [`BatchRunner`] for the app and the CLI.
+//!
+//! # Connections
+//!
+//! Every connection starts with the [`Hello`] handshake. Connections are
+//! half-duplex (see [`crate::pipe`]):
+//!
+//! - a **request** connection alternates request → response;
+//! - an **event** connection sends `Subscribe`, then only reads
+//!   [`HelperEvent`]s. The helper closes it after the batch's `Finished`
+//!   event, or when the batch it was waiting for never starts (declined).
+//!
+//! # Batches
+//!
+//! [`BatchRunner::run`] starts the helper if needed (one UAC prompt per
+//! session; call [`HelperClient::ensure_running`] earlier to prompt before
+//! downloads), subscribes, then sends `Install` with the plan's ids; the
+//! helper shows its own confirmation window and answers `Accepted` or
+//! `Declined`. [`Control`]s map to requests: `Enqueue`/`Retry` → `Install`
+//! (the helper adds the items or retries them), `Dequeue` → `Cancel{item}`,
+//! `Cancel` → `Cancel{None}`. `Close` (or dropping the control sender) ends
+//! the batch once the helper reports it idle.
+//!
+//! If the batch cannot start (UAC declined, the user chose Cancel in the
+//! helper's window, a preflight check failed), every item is reported
+//! `Failed` with the reason and the batch waits locally: `Retry` tries to
+//! start it again, with every item still wanted.
+//!
+//! [`HelperClient::attach`] re-attaches to a batch the helper is already
+//! running (after an app restart, e.g. when a GPU driver replaced the
+//! renderer under the app).
+//!
+//! All methods block; call them off the UI thread. `run` and `attach` do their
+//! I/O on their own threads and return a future that resolves when the batch
+//! is over.
+
+use std::{
+    io,
+    sync::{Arc, mpsc},
+    thread,
+};
+
+use detent_core::{
+    BatchPlan,
+    device::{Candidate, CandidateSource},
+    ids::{CandidateId, DeviceInstanceId, ManifestId, UpdateId},
+    journal::RestorePointStatus,
+    pipeline::{ActionError, ItemState, ItemView, Stage, summarize},
+    policy::OfferedUpdate,
+    runner::{BatchEvent, BatchReport, Control},
+    source::{BatchHandle, BatchRunner, RollbackOutcome},
+};
+use futures::{FutureExt, StreamExt, channel::mpsc::UnboundedSender, future::BoxFuture};
+
+use crate::{
+    ClientKind, ClientMessage, ErrorCode, FrameError, Hello, HelperEvent, HelperMessage,
+    HelperStatus, InstallItem, IpcError, PROTOCOL_VERSION, Request, RequestId, Response,
+    pipe::Stream, read_frame, write_frame,
+};
+
+/// How the client reaches the helper.
+pub trait Connector: Send + Sync {
+    /// Opens a new connection to a running helper. An error of kind
+    /// [`io::ErrorKind::NotFound`] means no helper is running.
+    fn connect(&self) -> io::Result<Box<dyn Stream>>;
+
+    /// Starts the helper (the UAC prompt) and returns once it accepts
+    /// connections.
+    fn launch(&self) -> Result<(), ClientError>;
+}
+
+/// What can go wrong talking to the helper.
+#[derive(Debug, thiserror::Error)]
+pub enum ClientError {
+    /// No helper is running (and this call does not start one).
+    #[error("Detent's helper is not running")]
+    NotRunning,
+    /// The user declined the UAC prompt.
+    #[error("Administrator permission was not granted, so nothing was installed.")]
+    ElevationDeclined,
+    /// The helper could not be started.
+    #[error("Detent's helper could not be started: {0}")]
+    Launch(String),
+    /// The connection failed or closed.
+    #[error("Lost the connection to Detent's helper: {0}")]
+    Connection(String),
+    /// The helper answered with an error.
+    #[error("{}", .0.message)]
+    Helper(IpcError),
+    /// The helper sent something this client does not expect.
+    #[error("Detent's helper sent an unexpected reply ({0}); update Detent")]
+    Protocol(String),
+}
+
+impl ClientError {
+    /// Whether trying again can help.
+    #[must_use]
+    pub fn retryable(&self) -> bool {
+        !matches!(
+            self,
+            Self::Protocol(_)
+                | Self::Helper(IpcError {
+                    code: ErrorCode::VersionMismatch | ErrorCode::Invalid,
+                    ..
+                })
+        )
+    }
+}
+
+impl From<FrameError> for ClientError {
+    fn from(e: FrameError) -> Self {
+        Self::Connection(e.to_string())
+    }
+}
+
+impl From<io::Error> for ClientError {
+    fn from(e: io::Error) -> Self {
+        if e.kind() == io::ErrorKind::NotFound {
+            Self::NotRunning
+        } else {
+            Self::Connection(e.to_string())
+        }
+    }
+}
+
+/// One handshaken connection.
+struct Conn {
+    stream: Box<dyn Stream>,
+    next_id: RequestId,
+}
+
+impl Conn {
+    fn handshake(mut stream: Box<dyn Stream>, kind: ClientKind) -> Result<Self, ClientError> {
+        write_frame(&mut stream, &ClientMessage::Hello(Hello::new(kind)))?;
+        match read_frame::<HelperMessage>(&mut stream)? {
+            Some(HelperMessage::HelloAck(ack)) if ack.protocol == PROTOCOL_VERSION => {
+                Ok(Self { stream, next_id: 1 })
+            }
+            Some(HelperMessage::HelloAck(ack)) => Err(ClientError::Protocol(format!(
+                "helper speaks protocol {}, this build {PROTOCOL_VERSION}",
+                ack.protocol
+            ))),
+            Some(HelperMessage::Error(e)) => Err(ClientError::Helper(e)),
+            Some(_) => Err(ClientError::Protocol("no handshake reply".into())),
+            None => Err(ClientError::Connection(
+                "the helper closed the connection".into(),
+            )),
+        }
+    }
+
+    fn request(&mut self, body: Request) -> Result<Response, ClientError> {
+        let id = self.next_id;
+        self.next_id += 1;
+        write_frame(&mut self.stream, &ClientMessage::Request { id, body })?;
+        loop {
+            match read_frame::<HelperMessage>(&mut self.stream)? {
+                Some(HelperMessage::Response { id: got, result }) if got == id => {
+                    return result.map_err(ClientError::Helper);
+                }
+                Some(HelperMessage::Error(e)) => return Err(ClientError::Helper(e)),
+                // Events only flow on subscribed connections; ignore strays.
+                Some(HelperMessage::Event(_)) => {}
+                Some(_) => return Err(ClientError::Protocol("reply to another request".into())),
+                None => {
+                    return Err(ClientError::Connection(
+                        "the helper closed the connection".into(),
+                    ));
+                }
+            }
+        }
+    }
+
+    /// Subscribes; afterwards use only [`Conn::next_event`].
+    fn subscribe(&mut self) -> Result<(), ClientError> {
+        match self.request(Request::Subscribe)? {
+            Response::Subscribed => Ok(()),
+            other => Err(unexpected(&other)),
+        }
+    }
+
+    /// The next event; `Ok(None)` when the helper closed the stream.
+    fn next_event(&mut self) -> Result<Option<BatchEvent>, ClientError> {
+        loop {
+            match read_frame::<HelperMessage>(&mut self.stream)? {
+                Some(HelperMessage::Event(HelperEvent::Batch(e))) => return Ok(Some(e)),
+                Some(HelperMessage::Error(e)) => return Err(ClientError::Helper(e)),
+                Some(_) => {}
+                None => return Ok(None),
+            }
+        }
+    }
+}
+
+fn unexpected(r: &Response) -> ClientError {
+    ClientError::Protocol(format!("{r:?}"))
+}
+
+/// The id-only install request for a candidate.
+#[must_use]
+pub fn install_item(candidate: &Candidate) -> InstallItem {
+    match &candidate.source {
+        CandidateSource::WindowsUpdate { update_id, .. } => InstallItem::InstallWindowsUpdate {
+            update_id: update_id.clone(),
+        },
+        CandidateSource::Pack { manifest_id, .. } => InstallItem::InstallPackDriver {
+            manifest_id: manifest_id.clone(),
+        },
+    }
+}
+
+/// The install request for a candidate id (`wu:<update>:<rev>` or
+/// `pack:<manifest>`), for items known only by id after re-attaching.
+#[must_use]
+pub fn install_item_for_id(id: &CandidateId) -> Option<InstallItem> {
+    let s = id.as_str();
+    if let Some(rest) = s.strip_prefix("wu:") {
+        let (update, _rev) = rest.rsplit_once(':')?;
+        return Some(InstallItem::InstallWindowsUpdate {
+            update_id: UpdateId::new(update).ok()?,
+        });
+    }
+    let manifest = s.strip_prefix("pack:")?;
+    Some(InstallItem::InstallPackDriver {
+        manifest_id: ManifestId::new(manifest).ok()?,
+    })
+}
+
+/// Talks to the helper. Cheap to clone.
+#[derive(Clone)]
+pub struct HelperClient {
+    inner: Arc<Inner>,
+}
+
+struct Inner {
+    connector: Arc<dyn Connector>,
+    kind: ClientKind,
+    restore_point: bool,
+}
+
+impl std::fmt::Debug for HelperClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HelperClient")
+            .field("kind", &self.inner.kind)
+            .field("restore_point", &self.inner.restore_point)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Inner {
+    fn open(&self, launch: bool) -> Result<Conn, ClientError> {
+        let stream = match self.connector.connect() {
+            Ok(s) => s,
+            Err(e) if e.kind() == io::ErrorKind::NotFound && launch => {
+                self.connector.launch()?;
+                self.connector.connect()?
+            }
+            Err(e) => return Err(e.into()),
+        };
+        Conn::handshake(stream, self.kind)
+    }
+}
+
+impl HelperClient {
+    /// A client that reaches the helper through `connector`, identifying
+    /// itself as `kind`. Batches ask for a restore point unless
+    /// [`HelperClient::with_restore_point`] turns that off.
+    #[must_use]
+    pub fn new(connector: Arc<dyn Connector>, kind: ClientKind) -> Self {
+        Self {
+            inner: Arc::new(Inner {
+                connector,
+                kind,
+                restore_point: true,
+            }),
+        }
+    }
+
+    /// The user's "Restore point" setting (a `Required` plan gets one anyway).
+    #[must_use]
+    pub fn with_restore_point(self, on: bool) -> Self {
+        Self {
+            inner: Arc::new(Inner {
+                connector: self.inner.connector.clone(),
+                kind: self.inner.kind,
+                restore_point: on,
+            }),
+        }
+    }
+
+    /// Starts the helper if it is not running: the session's one UAC
+    /// prompt. Call it before downloads start.
+    pub fn ensure_running(&self) -> Result<(), ClientError> {
+        self.inner.open(true).map(drop)
+    }
+
+    /// What the helper is doing. [`ClientError::NotRunning`] if it isn't running.
+    pub fn status(&self) -> Result<HelperStatus, ClientError> {
+        match self.inner.open(false)?.request(Request::Status)? {
+            Response::Status(s) => Ok(s),
+            other => Err(unexpected(&other)),
+        }
+    }
+
+    /// Asks for a restore point now (starts the helper if needed).
+    pub fn create_restore_point(&self) -> Result<RestorePointStatus, ClientError> {
+        match self
+            .inner
+            .open(true)?
+            .request(Request::CreateRestorePoint)?
+        {
+            Response::RestorePoint(s) => Ok(s),
+            other => Err(unexpected(&other)),
+        }
+    }
+
+    /// Rolls back `device`'s driver. The helper confirms in its own window
+    /// and only rolls back devices its journal shows Detent changed.
+    pub fn rollback(&self, device: DeviceInstanceId) -> Result<RollbackOutcome, ClientError> {
+        let req = Request::Rollback {
+            device_instance_id: device,
+        };
+        match self.inner.open(true)?.request(req)? {
+            Response::Rollback(o) => Ok(o),
+            other => Err(unexpected(&other)),
+        }
+    }
+
+    /// Re-attaches to the batch a running helper is working on. `Ok(None)`
+    /// if no helper runs or it is idle. Never starts the helper. The events
+    /// begin with a `Started` built from the helper's current item list.
+    pub fn attach(&self) -> Result<Option<(BoxFuture<'static, ()>, BatchHandle)>, ClientError> {
+        let mut sub = match self.inner.open(false) {
+            Ok(c) => c,
+            Err(ClientError::NotRunning) => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        sub.subscribe()?;
+        let mut req = self.inner.open(false)?;
+        let items = match req.request(Request::Status)? {
+            Response::Status(HelperStatus::Running { items }) => items,
+            Response::Status(_) => return Ok(None),
+            other => return Err(unexpected(&other)),
+        };
+        let (session, fut, handle) = Session::new(self.inner.clone(), items.clone());
+        session.emit(BatchEvent::Started { items });
+        thread::spawn(move || session.run_attached(sub, req));
+        Ok(Some((fut, handle)))
+    }
+}
+
+impl BatchRunner for HelperClient {
+    fn run(&self, plan: BatchPlan) -> (BoxFuture<'static, ()>, BatchHandle) {
+        let items: Vec<ItemView> = plan.items.iter().map(queued).collect();
+        let (session, fut, handle) = Session::new(self.inner.clone(), items);
+        let wanted: Vec<InstallItem> = plan
+            .items
+            .iter()
+            .map(|o| install_item(&o.candidate))
+            .collect();
+        thread::spawn(move || session.run_new(wanted));
+        (fut, handle)
+    }
+}
+
+fn queued(o: &OfferedUpdate) -> ItemView {
+    ItemView {
+        id: o.candidate.id.clone(),
+        tier: o.tier,
+        size_bytes: o.candidate.size_bytes,
+        state: ItemState::Queued,
+        failures: 0,
+        failure_action: None,
+    }
+}
+
+/// Messages to a batch session's thread.
+enum Msg {
+    Control(Option<Control>),
+    /// An event from the event connection of generation `gen`.
+    Event(u64, BatchEvent),
+    /// The event connection of generation `gen` ended (cleanly or not).
+    Ended(u64),
+}
+
+/// One batch, driven from its own thread.
+struct Session {
+    inner: Arc<Inner>,
+    ev: UnboundedSender<BatchEvent>,
+    msgs: mpsc::Receiver<Msg>,
+    msg_tx: mpsc::Sender<Msg>,
+    done: Option<futures::channel::oneshot::Sender<()>>,
+    /// Last known state of every item.
+    items: Vec<ItemView>,
+    /// Event-connection generation; messages from older ones are ignored.
+    generation: u64,
+    started_sent: bool,
+    closing: bool,
+    idle: bool,
+}
+
+enum Outcome {
+    /// The batch is over: `Finished` was forwarded (or synthesized).
+    Finished,
+    /// The user gave up (Cancel/Close while the batch could not start).
+    Abandoned,
+    /// The user asked to try starting the batch again.
+    Retry,
+}
+
+impl Session {
+    fn new(inner: Arc<Inner>, items: Vec<ItemView>) -> (Self, BoxFuture<'static, ()>, BatchHandle) {
+        let (ev, events) = futures::channel::mpsc::unbounded();
+        let (control, mut ctl_rx) = futures::channel::mpsc::unbounded::<Control>();
+        let (msg_tx, msgs) = mpsc::channel();
+        let (done, done_rx) = futures::channel::oneshot::channel();
+        // Bridge the async control channel to this session's std channel.
+        let fwd = msg_tx.clone();
+        thread::spawn(move || {
+            loop {
+                let c = futures::executor::block_on(ctl_rx.next());
+                let end = c.is_none();
+                if fwd.send(Msg::Control(c)).is_err() || end {
+                    break;
+                }
+            }
+        });
+        let fut = async move {
+            let _ = done_rx.await;
+        }
+        .boxed();
+        let session = Self {
+            inner,
+            ev,
+            msgs,
+            msg_tx,
+            done: Some(done),
+            items,
+            generation: 0,
+            started_sent: false,
+            closing: false,
+            idle: false,
+        };
+        (session, fut, BatchHandle { events, control })
+    }
+
+    fn emit(&self, e: BatchEvent) {
+        let _ = self.ev.unbounded_send(e);
+    }
+
+    fn report(&self) -> BatchReport {
+        BatchReport {
+            summary: summarize(&self.items),
+            items: self.items.clone(),
+            installed: Vec::new(),
+            restore_point: None,
+        }
+    }
+
+    fn update(&mut self, view: &ItemView) {
+        match self.items.iter_mut().find(|i| i.id == view.id) {
+            Some(i) => *i = view.clone(),
+            None => self.items.push(view.clone()),
+        }
+    }
+
+    fn finish(mut self) {
+        if let Some(d) = self.done.take() {
+            let _ = d.send(());
+        }
+    }
+
+    /// Reads events from `conn` on a thread, tagged with a new generation.
+    fn spawn_reader(&mut self, mut conn: Conn) {
+        self.generation += 1;
+        let generation = self.generation;
+        let tx = self.msg_tx.clone();
+        thread::spawn(move || {
+            while let Ok(Some(e)) = conn.next_event() {
+                if tx.send(Msg::Event(generation, e)).is_err() {
+                    return;
+                }
+            }
+            let _ = tx.send(Msg::Ended(generation));
+        });
+    }
+
+    /// `run`: start a new batch with `wanted`, retrying locally on failure.
+    fn run_new(mut self, mut wanted: Vec<InstallItem>) {
+        loop {
+            match self.start(&wanted) {
+                Ok(req) => {
+                    self.remote(req);
+                    break;
+                }
+                Err(e) => match self.wait_locally(&e, &mut wanted) {
+                    Outcome::Retry => {}
+                    Outcome::Abandoned | Outcome::Finished => break,
+                },
+            }
+        }
+        self.finish();
+    }
+
+    /// `attach`: follow a batch the helper is already running.
+    fn run_attached(mut self, sub: Conn, req: Conn) {
+        self.started_sent = true;
+        self.spawn_reader(sub);
+        self.remote(req);
+        self.finish();
+    }
+
+    /// Subscribes, then asks the helper to install `wanted` (the helper
+    /// shows its confirmation window; this blocks until the user answers).
+    fn start(&mut self, wanted: &[InstallItem]) -> Result<Conn, ClientError> {
+        let mut sub = self.inner.open(true)?;
+        sub.subscribe()?;
+        self.spawn_reader(sub);
+        let mut req = self.inner.open(false)?;
+        let body = Request::Install {
+            items: wanted.to_vec(),
+            restore_point: self.inner.restore_point,
+        };
+        match req.request(body)? {
+            Response::Accepted => Ok(req),
+            other => Err(unexpected(&other)),
+        }
+    }
+
+    /// The batch could not start: report every wanted item as failed and wait
+    /// for the user. `Retry`/`Enqueue` return [`Outcome::Retry`] (try to start
+    /// again with every item still wanted); `Dequeue` drops an item;
+    /// `Cancel`/`Close` give up.
+    fn wait_locally(&mut self, err: &ClientError, wanted: &mut Vec<InstallItem>) -> Outcome {
+        if !self.started_sent {
+            self.started_sent = true;
+            self.emit(BatchEvent::Started {
+                items: self.items.clone(),
+            });
+        }
+        let declined = matches!(
+            err,
+            ClientError::Helper(IpcError {
+                code: ErrorCode::Declined,
+                ..
+            })
+        );
+        let message = if declined {
+            "You chose Cancel in Detent's confirmation window, so nothing was installed.".to_owned()
+        } else {
+            err.to_string()
+        };
+        let live: Vec<CandidateId> = self
+            .items
+            .iter()
+            .filter(|i| !matches!(i.state, ItemState::Cancelled))
+            .map(|i| i.id.clone())
+            .collect();
+        for id in live {
+            if let Some(i) = self.items.iter_mut().find(|i| i.id == id) {
+                i.failures = i.failures.saturating_add(1);
+                i.state = ItemState::Failed {
+                    stage: Stage::Install,
+                    retryable: err.retryable(),
+                    message: message.clone(),
+                };
+                i.failure_action = Some(detent_core::pipeline::FailureAction::Retry);
+                let view = i.clone();
+                self.emit(BatchEvent::Item(view));
+            }
+        }
+        self.emit(BatchEvent::Idle(self.report()));
+        loop {
+            let Ok(msg) = self.msgs.recv() else {
+                return Outcome::Abandoned;
+            };
+            match msg {
+                // Stale event connections from the failed attempt.
+                Msg::Event(..) | Msg::Ended(_) => {}
+                Msg::Control(None | Some(Control::Close | Control::Cancel)) => {
+                    self.emit(BatchEvent::Finished(self.report()));
+                    return Outcome::Abandoned;
+                }
+                Msg::Control(Some(Control::Retry(id))) => {
+                    if self.items.iter().any(|i| i.id == id) && err.retryable() {
+                        self.requeue_all();
+                        return Outcome::Retry;
+                    }
+                    self.reject(Control::Retry(id), ActionError::NotRetryable);
+                }
+                Msg::Control(Some(Control::Enqueue(o))) => {
+                    if self.items.iter().any(|i| i.id == o.candidate.id) {
+                        self.reject(Control::Enqueue(o), ActionError::AlreadyQueued);
+                        continue;
+                    }
+                    wanted.push(install_item(&o.candidate));
+                    self.items.push(queued(&o));
+                    self.emit(BatchEvent::Item(queued(&o)));
+                    self.requeue_all();
+                    return Outcome::Retry;
+                }
+                Msg::Control(Some(Control::Dequeue(id))) => {
+                    let Some(pos) = self.items.iter().position(|i| i.id == id) else {
+                        self.reject(Control::Dequeue(id), ActionError::UnknownItem);
+                        continue;
+                    };
+                    if let Some(item) = install_item_for_id(&id) {
+                        wanted.retain(|w| *w != item);
+                    }
+                    self.items[pos].state = ItemState::Cancelled;
+                    self.items[pos].failure_action = None;
+                    let view = self.items[pos].clone();
+                    self.emit(BatchEvent::Item(view));
+                    if wanted.is_empty() {
+                        self.emit(BatchEvent::Finished(self.report()));
+                        return Outcome::Abandoned;
+                    }
+                    self.emit(BatchEvent::Idle(self.report()));
+                }
+            }
+        }
+    }
+
+    /// Every failed item goes back to `Queued` for another start attempt.
+    fn requeue_all(&mut self) {
+        let mut changed = Vec::new();
+        for i in &mut self.items {
+            if matches!(i.state, ItemState::Failed { .. }) {
+                i.state = ItemState::Queued;
+                i.failure_action = None;
+                changed.push(i.clone());
+            }
+        }
+        for v in changed {
+            self.emit(BatchEvent::Item(v));
+        }
+    }
+
+    fn reject(&self, action: Control, error: ActionError) {
+        self.emit(BatchEvent::Rejected { action, error });
+    }
+
+    /// The helper runs the batch: forward its events, translate controls,
+    /// and re-attach if the event connection drops before `Finished`.
+    fn remote(&mut self, mut req: Conn) -> Outcome {
+        loop {
+            let Ok(msg) = self.msgs.recv() else {
+                return Outcome::Finished;
+            };
+            match msg {
+                Msg::Event(g, _) | Msg::Ended(g) if g != self.generation => {}
+                Msg::Event(_, e) => {
+                    let finished = matches!(e, BatchEvent::Finished(_));
+                    self.observe(&e);
+                    if !self.started_sent {
+                        self.started_sent = true;
+                        if !matches!(e, BatchEvent::Started { .. }) {
+                            self.emit(BatchEvent::Started {
+                                items: self.items.clone(),
+                            });
+                        }
+                    }
+                    self.emit(e);
+                    if finished {
+                        return Outcome::Finished;
+                    }
+                    if self.closing && self.idle {
+                        self.end_when_idle(&mut req);
+                    }
+                }
+                Msg::Ended(_) => match self.reattach() {
+                    Ok(Some(new_req)) => req = new_req,
+                    Ok(None) => {
+                        // The batch ended while we were not listening.
+                        self.emit(BatchEvent::Finished(self.report()));
+                        return Outcome::Finished;
+                    }
+                    Err(_) => {
+                        let mut report = self.report();
+                        for i in &mut report.items {
+                            if !i.state.is_terminal() {
+                                i.state = ItemState::Failed {
+                                    stage: Stage::Install,
+                                    retryable: false,
+                                    message: "Lost contact with Detent's helper; reopen Detent to see what was installed.".into(),
+                                };
+                            }
+                        }
+                        report.summary = summarize(&report.items);
+                        self.emit(BatchEvent::Finished(report));
+                        return Outcome::Finished;
+                    }
+                },
+                Msg::Control(None | Some(Control::Close)) => {
+                    self.closing = true;
+                    if self.idle {
+                        self.end_when_idle(&mut req);
+                    }
+                }
+                Msg::Control(Some(c)) => self.forward(&mut req, c),
+            }
+        }
+    }
+
+    fn observe(&mut self, e: &BatchEvent) {
+        match e {
+            BatchEvent::Started { items } => {
+                self.items.clone_from(items);
+                self.idle = false;
+            }
+            BatchEvent::Item(v) => {
+                self.update(v);
+                self.idle = false;
+            }
+            BatchEvent::Idle(r) => {
+                self.items.clone_from(&r.items);
+                self.idle = true;
+            }
+            BatchEvent::Finished(r) => self.items.clone_from(&r.items),
+            BatchEvent::RestorePoint(_)
+            | BatchEvent::Progress { .. }
+            | BatchEvent::Rejected { .. } => {}
+        }
+    }
+
+    /// Ends an idle batch: `Cancel` on an idle batch only finishes it.
+    fn end_when_idle(&mut self, req: &mut Conn) {
+        if let Err(e) = req.request(Request::Cancel { item: None }) {
+            self.reject(Control::Close, ActionError::Refused(e.to_string()));
+        }
+    }
+
+    fn forward(&mut self, req: &mut Conn, c: Control) {
+        let body = match &c {
+            Control::Cancel => Request::Cancel { item: None },
+            Control::Dequeue(id) => Request::Cancel {
+                item: Some(id.clone()),
+            },
+            Control::Retry(id) => {
+                let Some(item) = install_item_for_id(id) else {
+                    self.reject(c, ActionError::UnknownItem);
+                    return;
+                };
+                Request::Install {
+                    items: vec![item],
+                    restore_point: self.inner.restore_point,
+                }
+            }
+            Control::Enqueue(o) => Request::Install {
+                items: vec![install_item(&o.candidate)],
+                restore_point: self.inner.restore_point,
+            },
+            Control::Close => return,
+        };
+        let res = match req.request(body.clone()) {
+            // The request connection broke: open another and try once more.
+            Err(ClientError::Connection(_)) => self.inner.open(false).and_then(|mut fresh| {
+                let r = fresh.request(body);
+                *req = fresh;
+                r
+            }),
+            other => other,
+        };
+        match res {
+            Ok(Response::Accepted | Response::Cancelled) => {}
+            Ok(other) => self.reject(c, ActionError::Refused(unexpected(&other).to_string())),
+            Err(ClientError::Helper(IpcError {
+                code: ErrorCode::Declined,
+                ..
+            })) => self.reject(
+                c,
+                ActionError::Refused("You chose Cancel in Detent's confirmation window.".into()),
+            ),
+            Err(e) => self.reject(c, ActionError::Refused(e.to_string())),
+        }
+    }
+
+    /// Re-subscribes after the event connection dropped. `Ok(None)` if the
+    /// helper is idle (the batch is over).
+    fn reattach(&mut self) -> Result<Option<Conn>, ClientError> {
+        let mut sub = self.inner.open(false)?;
+        sub.subscribe()?;
+        let mut req = self.inner.open(false)?;
+        match req.request(Request::Status)? {
+            Response::Status(HelperStatus::Running { items }) => {
+                for v in &items {
+                    self.update(v);
+                    self.emit(BatchEvent::Item(v.clone()));
+                }
+                self.spawn_reader(sub);
+                Ok(Some(req))
+            }
+            Response::Status(_) => Ok(None),
+            other => Err(unexpected(&other)),
+        }
+    }
+}
+
+/// The connector for the real helper on this PC.
+#[cfg(windows)]
+#[derive(Debug, Clone)]
+pub struct PipeConnector {
+    pipe: String,
+    helper_exe: std::path::PathBuf,
+    args: String,
+}
+
+#[cfg(windows)]
+impl PipeConnector {
+    /// Connects to `detent-helper.exe` next to the current executable, on
+    /// this session's pipe.
+    pub fn new() -> io::Result<Self> {
+        let session = crate::pipe::current_session_id()?;
+        Ok(Self {
+            pipe: crate::pipe_name(session),
+            helper_exe: std::env::current_exe()?.with_file_name("detent-helper.exe"),
+            args: String::new(),
+        })
+    }
+
+    /// A connector for the helper's `--fake --test-unelevated` mode: a
+    /// separate pipe, started without UAC. For tests only.
+    pub fn test_unelevated() -> io::Result<Self> {
+        let session = crate::pipe::current_session_id()?;
+        Ok(Self {
+            pipe: crate::pipe::test_pipe_name(session),
+            helper_exe: std::env::current_exe()?.with_file_name("detent-helper.exe"),
+            args: "--fake --test-unelevated".into(),
+        })
+    }
+}
+
+#[cfg(windows)]
+impl Connector for PipeConnector {
+    fn connect(&self) -> io::Result<Box<dyn Stream>> {
+        let file = crate::pipe::connect(&self.pipe, std::time::Duration::from_secs(5))?;
+        crate::pipe::allow_server_foreground(&file);
+        Ok(Box::new(file))
+    }
+
+    fn launch(&self) -> Result<(), ClientError> {
+        use std::time::{Duration, Instant};
+        let process = if self.args.contains("--test-unelevated") {
+            None
+        } else {
+            Some(
+                crate::pipe::launch_elevated(&self.helper_exe, &self.args).map_err(|e| {
+                    if e.raw_os_error() == Some(crate::pipe::ERROR_CANCELLED) {
+                        ClientError::ElevationDeclined
+                    } else {
+                        ClientError::Launch(e.to_string())
+                    }
+                })?,
+            )
+        };
+        if process.is_none() {
+            std::process::Command::new(&self.helper_exe)
+                .args(self.args.split_whitespace())
+                .env("__COMPAT_LAYER", "RunAsInvoker")
+                .spawn()
+                .map_err(|e| ClientError::Launch(e.to_string()))?;
+        }
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            match crate::pipe::connect(&self.pipe, Duration::from_secs(1)) {
+                Ok(_) => return Ok(()),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(ClientError::Launch(e.to_string())),
+            }
+            if let Some(code) = process
+                .as_ref()
+                .and_then(crate::pipe::HelperProcess::exit_code)
+            {
+                return Err(ClientError::Launch(format!(
+                    "it exited with code {code} (details in %ProgramData%\\Detent\\helper.log)"
+                )));
+            }
+            if Instant::now() > deadline {
+                return Err(ClientError::Launch(
+                    "it did not start listening in 30 s".into(),
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    #[test]
+    fn candidate_ids_map_back_to_install_items() {
+        let u = UpdateId::new("0b4a5f2e-1c3d-4e5f-8a9b-0c1d2e3f4a5b").unwrap();
+        let id = CandidateId::windows_update(&u, 201);
+        assert_eq!(
+            install_item_for_id(&id),
+            Some(InstallItem::InstallWindowsUpdate { update_id: u })
+        );
+        let m = ManifestId::new("dp-wlan-1").unwrap();
+        assert_eq!(
+            install_item_for_id(&CandidateId::pack(&m)),
+            Some(InstallItem::InstallPackDriver { manifest_id: m })
+        );
+    }
+
+    #[test]
+    fn retryable_errors() {
+        assert!(ClientError::ElevationDeclined.retryable());
+        assert!(ClientError::Connection("x".into()).retryable());
+        assert!(!ClientError::Protocol("x".into()).retryable());
+        let declined = ClientError::Helper(IpcError {
+            code: ErrorCode::Declined,
+            message: "no".into(),
+        });
+        assert!(declined.retryable());
+        assert_eq!(declined.to_string(), "no");
+        let old = ClientError::Helper(IpcError {
+            code: ErrorCode::VersionMismatch,
+            message: "update".into(),
+        });
+        assert!(!old.retryable());
+    }
+
+    #[test]
+    fn not_found_io_errors_mean_not_running() {
+        let e: ClientError = io::Error::from(io::ErrorKind::NotFound).into();
+        assert!(matches!(e, ClientError::NotRunning));
+    }
+}
