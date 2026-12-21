@@ -8,6 +8,7 @@
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 use detent_core::{
@@ -159,6 +160,32 @@ pub struct IndexBatch {
     pub replace_all: bool,
 }
 
+/// Where a fetch reports its download: `(done, total)` bytes, from any
+/// thread. The default goes nowhere (a depot has nobody watching).
+#[derive(Clone, Default)]
+pub struct Progress(Option<Arc<dyn Fn(u64, u64) + Send + Sync>>);
+
+impl Progress {
+    /// Reports to `f`.
+    #[must_use]
+    pub fn new(f: impl Fn(u64, u64) + Send + Sync + 'static) -> Self {
+        Self(Some(Arc::new(f)))
+    }
+
+    /// `done` of `total` bytes are here.
+    pub fn report(&self, done: u64, total: u64) {
+        if let Some(f) = &self.0 {
+            f(done, total);
+        }
+    }
+}
+
+impl std::fmt::Debug for Progress {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("Progress").field(&self.0.is_some()).finish()
+    }
+}
+
 /// Shared context for indexers and fetchers.
 #[derive(Debug, Clone)]
 pub struct Ctx {
@@ -171,6 +198,8 @@ pub struct Ctx {
     pub temp_dir: PathBuf,
     /// HTTP user agent.
     pub user_agent: String,
+    /// Told how far [`Fetcher::fetch`]'s download is.
+    pub progress: Progress,
 }
 
 /// Indexes one upstream.

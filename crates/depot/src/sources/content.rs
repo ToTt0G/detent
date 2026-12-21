@@ -685,6 +685,7 @@ I225="Intel(R) Ethernet Controller I225-V"
             shelf_dir: root.path().join("shelf"),
             temp_dir: root.path().join("tmp"),
             user_agent: "test".into(),
+            progress: crate::source::Progress::default(),
         };
         let sha = "ab".repeat(32);
         let cached = Content::Unsliceable("an MSI".into());

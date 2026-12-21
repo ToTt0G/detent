@@ -53,7 +53,7 @@ use detent_core::{
 };
 use detent_depot::{
     plan,
-    source::{Ctx, Fetcher, IndexedOffer, Indexer, SourceError, upstream_name},
+    source::{Ctx, Fetcher, IndexedOffer, Indexer, Progress, SourceError, upstream_name},
     sources::{
         amd::AmdUpstream,
         asus::AsusUpstream,
@@ -483,6 +483,7 @@ impl LocalUpstreams {
             shelf_dir: self.intake.clone(),
             temp_dir: self.cache.join("tmp"),
             user_agent: self.user_agent.clone(),
+            progress: Progress::default(),
         }
     }
 
@@ -604,10 +605,18 @@ impl LocalUpstreams {
     /// Downloads `c`'s payload from its upstream and slices it into a
     /// bundle in the intake folder. Resolves to the bundle's SHA-256: `c`
     /// with it is what the install request names. Dropping the future
-    /// stops the download (fetchers are cancel-safe).
-    pub fn prepare(&self, c: &Candidate) -> BoxFuture<'static, Result<Sha256Digest, Failure>> {
+    /// stops the download (fetchers are cancel-safe). `progress` is told
+    /// how far the download is.
+    pub fn prepare(
+        &self,
+        c: &Candidate,
+        progress: Progress,
+    ) -> BoxFuture<'static, Result<Sha256Digest, Failure>> {
         let ready = self.offer_of(c).and_then(|(up, offer)| {
-            let ctx = self.ctx(up.kind);
+            let ctx = Ctx {
+                progress,
+                ..self.ctx(up.kind)
+            };
             std::fs::create_dir_all(&ctx.temp_dir)
                 .and_then(|()| std::fs::create_dir_all(&ctx.shelf_dir))
                 .map_err(|e| Failure::new(FailureKind::Other, e.to_string(), true))?;

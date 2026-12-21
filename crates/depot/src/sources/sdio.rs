@@ -63,7 +63,9 @@ use tokio::sync::{Mutex as AsyncMutex, OnceCell};
 use super::{TorrentStats, TorrentStatsSource};
 #[cfg(feature = "server")]
 use crate::config::TorrentConfig;
-use crate::source::{Bundle, Ctx, Fetcher, IndexBatch, IndexedOffer, Indexer, SourceError};
+use crate::source::{
+    Bundle, Ctx, Fetcher, IndexBatch, IndexedOffer, Indexer, Progress, SourceError,
+};
 
 /// How often SDIO's server is asked for a new torrent, at most.
 const CHECK_INTERVAL: Duration = Duration::from_secs(20 * 60 * 60);
@@ -417,6 +419,7 @@ impl SdioUpstream {
                     file,
                     &path,
                     &cancel,
+                    &Progress::default(),
                 ) {
                     Ok(()) => {}
                     // Not on the web seed: that pack gets no offers.
@@ -477,7 +480,7 @@ impl SdioUpstream {
         let lock = self.pack_lock(&pack.name);
         let guard = lock.lock().await;
         let (pack_path, lease) = self
-            .get_pack(self.http(ctx), &swarm, &catalog, &pack)
+            .get_pack(self.http(ctx), &swarm, &catalog, &pack, &ctx.progress)
             .await?;
         drop(guard);
 
@@ -521,6 +524,7 @@ impl SdioUpstream {
         swarm: &Arc<Swarm>,
         catalog: &Arc<Catalog>,
         pack: &CatalogPack,
+        progress: &Progress,
     ) -> Result<(PathBuf, swarm::Lease), SourceError> {
         if let Some(held) = swarm.complete_pack(&pack.name).await {
             return Ok(held);
@@ -535,6 +539,7 @@ impl SdioUpstream {
                 let p = pack.clone();
                 let dest = swarm.pack_path(&pack.name);
                 let c = cancel.clone();
+                let told = progress.clone();
                 // Stops the download if this future is dropped.
                 let _stop = StopOnDrop(cancel.clone());
                 let got = blocking(move || {
@@ -545,6 +550,7 @@ impl SdioUpstream {
                         &p.file,
                         &dest,
                         &c,
+                        &told,
                     )
                 })
                 .await;
@@ -560,7 +566,7 @@ impl SdioUpstream {
             }
         }
         let _stop = StopOnDrop(cancel.clone());
-        swarm.download(pack, &cancel).await
+        swarm.download(pack, &cancel, progress).await
     }
 }
 
@@ -771,6 +777,7 @@ mod tests {
             shelf_dir: dir.path().join("shelf"),
             temp_dir: dir.path().join("tmp"),
             user_agent: "test".into(),
+            progress: crate::source::Progress::default(),
         };
         fs::create_dir_all(&ctx.shelf_dir).unwrap();
         let pack = pack(dir.path());

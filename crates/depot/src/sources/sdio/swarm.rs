@@ -49,7 +49,10 @@ use super::{
     catalog::{Catalog, CatalogPack},
     storage::{PackFiles, PackStorageFactory, delete_pack},
 };
-use crate::{source::SourceError, sources::TorrentStats};
+use crate::{
+    source::{Progress, SourceError},
+    sources::TorrentStats,
+};
 
 /// How the swarm behaves.
 #[derive(Debug, Clone, PartialEq)]
@@ -536,6 +539,7 @@ impl Swarm {
         self: &Arc<Self>,
         pack: &CatalogPack,
         cancel: &AtomicBool,
+        progress: &Progress,
     ) -> Result<(PathBuf, Lease), SourceError> {
         let lease = self.lease(&pack.name);
         let handle = {
@@ -596,6 +600,7 @@ impl Swarm {
                 .get(pack.file.file_index)
                 .copied()
                 .unwrap_or(0);
+            progress.report(have.min(pack.file.len), pack.file.len);
             if have >= pack.file.len {
                 break;
             }

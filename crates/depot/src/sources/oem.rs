@@ -289,7 +289,14 @@ pub(crate) fn download_checked(
         return Err(SourceError::BadData(format!("{url}: too large")));
     }
     let got = shared::net(ctx)
-        .download(url, hosts, dest, size.unwrap_or(max), &|_, _| {}, cancel)
+        .download(
+            url,
+            hosts,
+            dest,
+            size.unwrap_or(max),
+            &|done, total| ctx.progress.report(done, total),
+            cancel,
+        )
         .map_err(from_catalog)?;
     let (hash, _) = shared::hash_file(dest)?;
     if size.is_some_and(|s| s != got) || hash != sha256 {
@@ -411,6 +418,7 @@ mod tests {
             shelf_dir: dir.join("shelf"),
             temp_dir: dir.join("tmp"),
             user_agent: "test".into(),
+            progress: crate::source::Progress::default(),
         }
     }
 

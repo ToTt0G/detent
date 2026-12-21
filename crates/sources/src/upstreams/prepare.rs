@@ -4,8 +4,8 @@
 //!
 //! It wraps the helper's runner. For a batch with such drivers it first
 //! downloads and slices each one, one at a time
-//! ([`LocalUpstreams::prepare`]), reporting them as downloading with no
-//! known progress (`total` 0: fetchers report none);
+//! ([`LocalUpstreams::prepare`]), reporting bytes and the time left as the
+//! helper's own downloads do (`total` 0 until the size is known);
 //! then it hands the batch on with each candidate's bundle hash filled in,
 //! so the helper's one confirmation window lists everything. A driver that
 //! could not be prepared fails (download stage) and the rest go on; the
@@ -13,17 +13,22 @@
 //! prepared before they are passed on. When the batch is over, the bundles
 //! are removed from the intake folder.
 
-use std::sync::Arc;
+use std::{
+    sync::{Arc, Mutex, PoisonError},
+    time::{Duration, Instant},
+};
 
 use detent_core::{
     BatchPlan, CandidateId,
     device::CandidateSource,
+    eta::{EtaEstimator, Remaining, install_prior_secs},
     ids::Sha256Digest,
     pipeline::{ActionError, FailureAction, ItemState, ItemView, Stage, Summary},
     policy::OfferedUpdate,
-    runner::{BatchEvent, BatchReport, Control},
+    runner::{BatchEvent, BatchReport, Control, DownloadProgress},
     source::{BatchHandle, BatchRunner, Failure},
 };
+use detent_depot::source::Progress;
 use futures::{
     FutureExt, StreamExt,
     channel::mpsc,
@@ -31,6 +36,94 @@ use futures::{
 };
 
 use super::LocalUpstreams;
+
+/// Shortest time between two progress events (~10 Hz, as the helper's).
+const REPORT_EVERY: Duration = Duration::from_millis(100);
+
+/// Turns the fetchers' byte counts into the batch's progress and time left.
+pub(super) struct Meter {
+    started: Instant,
+    eta: EtaEstimator,
+    /// What each item of the batch still needs, in order.
+    left: Vec<(CandidateId, Remaining)>,
+    /// Bytes of the downloads before this one.
+    before: u64,
+    /// Bytes of this download so far.
+    now: u64,
+    last: Option<Instant>,
+}
+
+impl Meter {
+    pub(super) fn new(items: &[OfferedUpdate]) -> Self {
+        Self {
+            started: Instant::now(),
+            eta: EtaEstimator::new(),
+            left: items
+                .iter()
+                .map(|o| {
+                    (
+                        o.candidate.id.clone(),
+                        Remaining {
+                            bytes_left: o.candidate.size_bytes,
+                            install_secs: install_prior_secs(o.category),
+                        },
+                    )
+                })
+                .collect(),
+            before: 0,
+            now: 0,
+            last: None,
+        }
+    }
+
+    /// `id`'s download has `done` of `total` bytes: the event to send, if
+    /// it is time for one.
+    pub(super) fn at(&mut self, id: &CandidateId, done: u64, total: u64) -> Option<BatchEvent> {
+        if total == 0 {
+            return None;
+        }
+        self.now = done.min(total);
+        let due = self.last.is_none_or(|t| t.elapsed() >= REPORT_EVERY);
+        if !due && done < total {
+            return None;
+        }
+        self.last = Some(Instant::now());
+        if let Some((_, r)) = self.left.iter_mut().find(|(i, _)| i == id) {
+            r.bytes_left = total.saturating_sub(done);
+        }
+        let now = self.started.elapsed();
+        let sum = self.before.saturating_add(done);
+        self.eta.observe_downloaded(now, sum);
+        let left: Vec<Remaining> = self.left.iter().map(|(_, r)| *r).collect();
+        Some(BatchEvent::Progress {
+            downloaded_bytes: sum,
+            total_bytes: left.iter().fold(sum, |a, r| a.saturating_add(r.bytes_left)),
+            eta: self.eta.estimate(now, &left),
+            downloads: vec![DownloadProgress {
+                id: id.clone(),
+                done,
+                total,
+            }],
+        })
+    }
+
+    /// `id` needs nothing more here: prepared, or (`gone`) out of the batch.
+    /// What it downloaded counts toward the rate; `bytes`, its expected
+    /// size, stands in when the fetcher told nothing.
+    pub(super) fn finished(&mut self, id: &CandidateId, bytes: u64, gone: bool) {
+        let got = match std::mem::take(&mut self.now) {
+            0 if !gone => bytes,
+            n => n,
+        };
+        self.before = self.before.saturating_add(got);
+        self.last = None;
+        if gone {
+            self.left.retain(|(i, _)| i != id);
+        } else if let Some((_, r)) = self.left.iter_mut().find(|(i, _)| i == id) {
+            r.bytes_left = 0;
+        }
+    }
+}
 
 /// Runs before the first download (e.g. starting the helper, which makes
 /// the intake folder).
@@ -149,8 +242,9 @@ impl PreparingRunner {
 fn prepare_one(
     upstreams: &LocalUpstreams,
     o: &OfferedUpdate,
+    progress: Progress,
 ) -> BoxFuture<'static, Result<Sha256Digest, Failure>> {
-    upstreams.prepare(&o.candidate)
+    upstreams.prepare(&o.candidate, progress)
 }
 
 impl BatchRunner for PreparingRunner {
@@ -176,6 +270,7 @@ impl BatchRunner for PreparingRunner {
             let mut cancelled = false;
             let mut started = false;
             let mut dequeued: Vec<CandidateId> = Vec::new();
+            let meter = Arc::new(Mutex::new(Meter::new(&plan.items)));
             for o in plan.items.iter().cloned() {
                 if cancelled || dequeued.contains(&o.candidate.id) {
                     let v = view(&o, ItemState::Cancelled);
@@ -205,14 +300,32 @@ impl BatchRunner for PreparingRunner {
                         break;
                     }
                 }
-                // No progress comes back from an upstream's fetch: a total
-                // of 0 says so (the app shows it as indeterminate, not 0%).
+                // The size is not known yet: a total of 0 says so (the app
+                // shows it as indeterminate, not 0%).
                 send(BatchEvent::Item(view(
                     &o,
                     ItemState::Downloading { done: 0, total: 0 },
                 )));
-                let work = prepare_one(&upstreams, &o);
+                let (m, tx, id) = (meter.clone(), ev_tx.clone(), o.candidate.id.clone());
+                let progress = Progress::new(move |done, total| {
+                    let ev = m
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .at(&id, done, total);
+                    if let Some(ev) = ev {
+                        let _ = tx.unbounded_send(ev);
+                    }
+                });
+                let work = prepare_one(&upstreams, &o, progress);
                 let outcome = wait_or_cancel(work, &mut ctl_rx, &mut dequeued).await;
+                meter
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .finished(
+                        &o.candidate.id,
+                        o.candidate.size_bytes,
+                        !matches!(outcome, Some(Ok(_))),
+                    );
                 match outcome {
                     Some(Ok(sha)) => {
                         sha_made.push(sha.clone());
@@ -282,7 +395,7 @@ impl BatchRunner for PreparingRunner {
                 while let Some(c) = ctl_rx.next().await {
                     let c = match c {
                         Control::Enqueue(o) if needs_bundle(&o) => {
-                            match prepare_one(&ups, &o).await {
+                            match prepare_one(&ups, &o, Progress::default()).await {
                                 Ok(sha) => {
                                     if let Ok(mut m) = made2.lock() {
                                         m.push(sha.clone());

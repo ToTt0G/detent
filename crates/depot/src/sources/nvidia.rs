@@ -299,7 +299,7 @@ fn fetch_offer(
             &nvidia::DOWNLOAD_HOSTS,
             &exe,
             nvidia::MAX_INSTALLER_BYTES,
-            &|_, _| {},
+            &|done, total| ctx.progress.report(done, total),
             cancel,
         )
         .map_err(from_catalog)?;

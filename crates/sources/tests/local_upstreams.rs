@@ -296,7 +296,7 @@ fn local_upstreams_stream_cache_and_prepare() {
     );
 
     // Installing starts with a bundle in the intake folder, named by its hash.
-    let sha = block_on(u.prepare(c_dell)).unwrap();
+    let sha = block_on(u.prepare(c_dell, detent_depot::source::Progress::default())).unwrap();
     let path = u.intake().join(format!("{}.zip", sha.as_str()));
     let bytes = std::fs::read(&path).unwrap();
     assert_eq!(hex(&Sha256::digest(&bytes)), sha.as_str());

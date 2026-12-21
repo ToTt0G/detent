@@ -414,6 +414,7 @@ impl Depot {
             shelf_dir: cfg.shelf_dir(),
             temp_dir,
             user_agent: format!("detent-depot/{}", env!("CARGO_PKG_VERSION")),
+            progress: crate::source::Progress::default(),
         })
     }
 

@@ -652,7 +652,7 @@ fn fetch_offer(
             &DOWNLOAD_HOSTS,
             &pkg,
             loc.size,
-            &|_, _| {},
+            &|done, total| ctx.progress.report(done, total),
             cancel,
         )
         .map_err(from_catalog)?;

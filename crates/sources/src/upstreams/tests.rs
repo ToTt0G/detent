@@ -99,6 +99,7 @@ fn ctx(dir: &Path) -> Ctx {
         work_dir: dir.join("amd"),
         shelf_dir: dir.join("intake"),
         temp_dir: dir.join("tmp"),
+        progress: Progress::default(),
         user_agent: "test".into(),
     }
 }
@@ -413,7 +414,7 @@ fn the_runner_prepares_bundles_before_the_batch() {
     );
     assert!(matches!(
         events.first(),
-        // Preparing has no progress to report: an unknown total.
+        // The size is not known yet: an unknown total.
         Some(BatchEvent::Item(v)) if v.state == ItemState::Downloading { done: 0, total: 0 }
     ));
     assert!(matches!(events.last(), Some(BatchEvent::Finished(r)) if r.summary.done == 1));
@@ -459,8 +460,57 @@ fn a_candidate_from_no_scan_cannot_be_prepared() {
     let other = temp("other");
     let mut c = scan(&local(&other, false), &d).remove(0);
     c.device = d.instance_id;
-    let e = block_on(u.prepare(&c)).unwrap_err();
+    let e = block_on(u.prepare(&c, Progress::default())).unwrap_err();
     assert!(e.message.contains("Search again"), "{e:?}");
     std::fs::remove_dir_all(&dir).unwrap();
     std::fs::remove_dir_all(&other).unwrap();
+}
+
+#[test]
+fn preparing_reports_bytes_and_time_left() {
+    use detent_core::{eta::Eta, runner::BatchEvent};
+
+    let mut items = FakeScenario::prototype();
+    let d = items.devices.remove(0);
+    let mut a = offered(items.candidates[0].clone(), &d);
+    a.candidate.size_bytes = 1_000;
+    let mut b = offered(items.candidates[1].clone(), &d);
+    b.candidate.size_bytes = 500;
+    let mut m = super::prepare::Meter::new(&[a.clone(), b.clone()]);
+    let first = m.at(&a.candidate.id, 0, 1_000).unwrap();
+    assert!(matches!(
+        &first,
+        BatchEvent::Progress { downloaded_bytes: 0, total_bytes: 1_500, eta: Eta::Measuring, downloads }
+            if downloads[0].total == 1_000
+    ));
+    // At most ten a second, but the end is always told.
+    assert!(m.at(&a.candidate.id, 10, 1_000).is_none());
+    assert!(m.at(&a.candidate.id, 1_000, 1_000).is_some());
+    // An unknown size is no progress.
+    assert!(m.at(&a.candidate.id, 10, 0).is_none());
+    m.finished(&a.candidate.id, 1_000, false);
+    assert!(matches!(
+        m.at(&b.candidate.id, 250, 500).unwrap(),
+        BatchEvent::Progress {
+            downloaded_bytes: 1_250,
+            total_bytes: 1_500,
+            ..
+        }
+    ));
+    // A failed download leaves the batch; what it fetched still counts
+    // toward the rate, its size no longer toward the total.
+    m.finished(&b.candidate.id, 500, true);
+    let mut c = offered(items.candidates[2].clone(), &d);
+    c.candidate.size_bytes = 100;
+    let mut m2 = super::prepare::Meter::new(&[a.clone(), c.clone()]);
+    m2.at(&a.candidate.id, 300, 1_000).unwrap();
+    m2.finished(&a.candidate.id, 1_000, true);
+    assert!(matches!(
+        m2.at(&c.candidate.id, 0, 100).unwrap(),
+        BatchEvent::Progress {
+            downloaded_bytes: 300,
+            total_bytes: 400,
+            ..
+        }
+    ));
 }

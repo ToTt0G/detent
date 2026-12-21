@@ -28,7 +28,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 use super::catalog::{Catalog, MAX_TORRENT_BYTES, TorrentFile};
-use crate::source::SourceError;
+use crate::source::{Progress, SourceError};
 
 /// Where SDIO publishes its torrent: the URL SDIO's own updater uses, then
 /// the one on its download page. Both serve the same file.
@@ -266,7 +266,8 @@ fn part_path(dest: &Path) -> std::path::PathBuf {
 /// Downloads `file` (at `torrent_path` in the torrent) from the web seed to
 /// `dest`, piece by piece, checking each piece against `catalog` before
 /// writing it. Writes `<dest>.part` and renames it at the end; on any error
-/// the part file is removed. Checks `cancel` between requests.
+/// the part file is removed. Checks `cancel` and tells `progress` between
+/// requests.
 pub fn download_verified(
     http: &dyn Http,
     catalog: &Catalog,
@@ -274,6 +275,7 @@ pub fn download_verified(
     file: &TorrentFile,
     dest: &Path,
     cancel: &AtomicBool,
+    progress: &Progress,
 ) -> Result<(), SourceError> {
     let part = part_path(dest);
     let result = (|| {
@@ -311,6 +313,7 @@ pub fn download_verified(
                 out.write_all(chunk)?;
                 piece += 1;
             }
+            progress.report(end, file.len);
         }
         out.sync_all()?;
         drop(out);
@@ -466,7 +469,16 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let dest = dir.path().join("DP_A_1.7z");
         let cancel = AtomicBool::new(false);
-        download_verified(&http, &catalog, &p.torrent_path(), &p.file, &dest, &cancel).unwrap();
+        download_verified(
+            &http,
+            &catalog,
+            &p.torrent_path(),
+            &p.file,
+            &dest,
+            &cancel,
+            &Progress::default(),
+        )
+        .unwrap();
         assert_eq!(fs::read(&dest).unwrap(), pack);
         // Two range requests: 8 pieces, then the last 2.
         assert_eq!(http.log.lock().unwrap().len(), 2);
@@ -476,20 +488,44 @@ pub(crate) mod tests {
         bad[PLEN * 8 + 3] ^= 0xFF;
         http.files.insert(p.torrent_path(), bad);
         let dest2 = dir.path().join("DP_A_1b.7z");
-        let err = download_verified(&http, &catalog, &p.torrent_path(), &p.file, &dest2, &cancel);
+        let err = download_verified(
+            &http,
+            &catalog,
+            &p.torrent_path(),
+            &p.file,
+            &dest2,
+            &cancel,
+            &Progress::default(),
+        );
         assert!(matches!(err, Err(SourceError::Hash(_))), "{err:?}");
         assert!(!dest2.exists() && !part_path(&dest2).exists());
 
         // A short file is an error too.
         http.files.insert(p.torrent_path(), pack[..PLEN].to_vec());
         assert!(
-            download_verified(&http, &catalog, &p.torrent_path(), &p.file, &dest2, &cancel)
-                .is_err()
+            download_verified(
+                &http,
+                &catalog,
+                &p.torrent_path(),
+                &p.file,
+                &dest2,
+                &cancel,
+                &Progress::default()
+            )
+            .is_err()
         );
         cancel.store(true, Ordering::Relaxed);
         assert!(
-            download_verified(&http, &catalog, &p.torrent_path(), &p.file, &dest2, &cancel)
-                .is_err()
+            download_verified(
+                &http,
+                &catalog,
+                &p.torrent_path(),
+                &p.file,
+                &dest2,
+                &cancel,
+                &Progress::default()
+            )
+            .is_err()
         );
     }
 }

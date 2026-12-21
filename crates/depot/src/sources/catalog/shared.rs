@@ -306,6 +306,7 @@ pub(crate) fn live_ctx() -> (tempfile::TempDir, Ctx) {
         shelf_dir: root.path().join("shelf"),
         temp_dir: root.path().join("tmp"),
         user_agent: "Detent-depot-test (+https://github.com/ToTt0G/detent)".into(),
+        progress: crate::source::Progress::default(),
     };
     (root, ctx)
 }
@@ -325,6 +326,7 @@ mod tests {
             shelf_dir: dir.join("shelf"),
             temp_dir: dir.join("tmp"),
             user_agent: "test".into(),
+            progress: crate::source::Progress::default(),
         }
     }
 

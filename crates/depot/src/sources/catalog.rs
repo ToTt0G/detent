@@ -341,7 +341,7 @@ fn fetch_update(
             &mucat::DOWNLOAD_HOSTS,
             &cab,
             mucat::MAX_PACKAGE_BYTES,
-            &|_, _| {},
+            &|done, total| ctx.progress.report(done, total),
             cancel,
         )
         .map_err(from_catalog)?;

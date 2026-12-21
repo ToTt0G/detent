@@ -31,6 +31,7 @@ async fn main() {
         shelf_dir: root.join("shelf"),
         temp_dir: root.join("tmp"),
         user_agent: "detent-depot-dev".into(),
+        progress: detent_depot::source::Progress::default(),
     };
     for d in [&ctx.work_dir, &ctx.shelf_dir, &ctx.temp_dir] {
         std::fs::create_dir_all(d).unwrap();

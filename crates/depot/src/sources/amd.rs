@@ -271,7 +271,7 @@ fn fetch_offer(
             &DOWNLOAD_HOSTS,
             &exe,
             MAX_INSTALLER_BYTES,
-            &|_, _| {},
+            &|done, total| ctx.progress.report(done, total),
             cancel,
         )
         .map_err(from_catalog)?;
