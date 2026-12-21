@@ -1,0 +1,45 @@
+Detent
+======
+
+Detent is free software: you can redistribute it and/or modify it under the
+terms of the GNU General Public License, version 3 or (at your option) any
+later version. See LICENSE.
+
+Ported code
+-----------
+
+crates/sdio contains Rust ports of parts of Snappy Driver Installer Origin
+(SDIO), Copyright (C) Glenn Delahoy and contributors, licensed under the
+GNU GPL version 3 or later. crates/sdio/NOTICE lists what was ported, from
+which revision, and what was only cross-checked against documentation.
+
+No other source code was ported from another project.
+
+Services Detent talks to (crates/catalog, crates/wu)
+----------------------------------------------------
+
+Detent is not affiliated with Microsoft or NVIDIA. It uses, as a client:
+
+- Windows Update, through the Windows Update Agent API built into Windows.
+- The Microsoft Update Catalog (catalog.update.microsoft.com), the public
+  web front end of Windows Update's packages. It has no documented API;
+  Detent reads its web pages, sends a plain "Detent/<version>" user agent,
+  limits itself to two requests at a time, and downloads packages only from
+  Microsoft's own download hosts. The drivers are Microsoft's and their
+  vendors'.
+- NVIDIA's driver lookup (the service NVIDIA's own app uses). The drivers
+  are NVIDIA's software under NVIDIA's licence
+  (https://www.nvidia.com/content/DriverDownloads/licence.php?lang=us);
+  Detent shows that licence in its confirmation window before installing
+  one. Detent never runs NVIDIA's installer: it extracts the display driver
+  from the downloaded package and installs that INF like any other driver.
+
+Detent does not include or redistribute any driver, and it does not include
+or download SDIO's driver packs; it reads packs the person already has.
+
+Rust crates
+-----------
+
+Detent is built from the crates listed in Cargo.lock, each under its own
+licence. `cargo deny check` (deny.toml) only admits licences compatible with
+GPL-3.0-or-later.
