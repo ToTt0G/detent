@@ -30,9 +30,32 @@ inst() { # src out axes...
   python3 -m fontTools.subset "$work/i.ttf" --unicodes="$unicodes" --layout-features='kern,liga,tnum,lnum,case' \
     --name-IDs='*' --name-languages='*' --output-file="$out"
 }
+# Plain family/style names. The instancer names the Bricolage instances
+# "96pt Medium" / "14pt SemiBold"; DirectWrite folds such non-weight words into
+# the family ("Bricolage Grotesque 96pt"), so a lookup of "Bricolage Grotesque"
+# falls back to a system font on Windows. Set legacy, typographic and WWS names.
+names() { # file family style
+  python3 -I - "$@" <<'PY'
+import sys
+from fontTools.ttLib import TTFont
+path, fam, style = sys.argv[1:]
+f = TTFont(path); n = f["name"]
+full = fam if style == "Regular" else f"{fam} {style}"
+for i, v in {1: full, 2: "Regular", 4: full, 6: f"{fam.replace(' ', '')}-{style}",
+             16: fam, 17: style, 21: fam, 22: style}.items():
+    n.setName(v, i, 3, 1, 0x409)
+    n.removeNames(nameID=i, platformID=1)
+f.save(path)
+PY
+}
 inst "$work/inst.ttf" InstrumentSans-Regular.ttf wght=400 wdth=100
 inst "$work/inst.ttf" InstrumentSans-Medium.ttf wght=500 wdth=100
 inst "$work/inst.ttf" InstrumentSans-SemiBold.ttf wght=600 wdth=100
 inst "$work/bric.ttf" BricolageGrotesque-Medium.ttf wght=500 wdth=100 opsz=96
 inst "$work/bric.ttf" BricolageGrotesque-SemiBold.ttf wght=600 wdth=100 opsz=14
+names InstrumentSans-Regular.ttf 'Instrument Sans' Regular
+names InstrumentSans-Medium.ttf 'Instrument Sans' Medium
+names InstrumentSans-SemiBold.ttf 'Instrument Sans' SemiBold
+names BricolageGrotesque-Medium.ttf 'Bricolage Grotesque' Medium
+names BricolageGrotesque-SemiBold.ttf 'Bricolage Grotesque' SemiBold
 ls -l ./*.ttf
