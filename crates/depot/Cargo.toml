@@ -35,6 +35,20 @@ time = { version = "0.3", features = ["formatting", "parsing"] }
 # The status page's pairing QR code, as SVG.
 qrcode = { version = "0.14", default-features = false, features = ["svg"] }
 
+# SDIO upstream (sources/sdio): the SDIO_Update torrent through librqbit
+# (Apache-2.0), embedded. No TLS in librqbit's own HTTP (SDIO's trackers are
+# http and udp); its SHA-1 comes from aws-lc (`sha1-ring`), so there is no
+# system OpenSSL. The torrent file and the web seed go through ureq with
+# rustls/ring and the OS certificate store, like detent-catalog.
+detent-sdio.workspace = true
+librqbit = { version = "9.1", default-features = false }
+librqbit-core = { version = "9.1", default-features = false, features = ["sha1-ring"] }
+librqbit-sha1-wrapper = { version = "9.1", default-features = false, features = ["sha1-ring"] }
+sha1 = "0.11"
+ureq = { version = "3.4", default-features = false, features = ["rustls-no-provider", "platform-verifier"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+anyhow = "1"
+
 # Microsoft Update Catalog, NVIDIA, AMD and Intel upstreams (sources/catalog,
 # nvidia, amd, intel): detent-catalog's HTTP client, allow-lists, CAB and 7z
 # extraction; roxmltree (MIT/Apache-2.0) reads Intel's WiX Burn manifests.
