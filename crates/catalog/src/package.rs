@@ -186,6 +186,27 @@ fn read_capped(path: &Path, max: usize) -> Result<Vec<u8>, SourceError> {
     Ok(buf)
 }
 
+/// The INF files below `dir` (relative paths with `\`, sorted) that list
+/// at least one of `hwids` (upper case) on a model line in any section,
+/// each with how many of them it lists. Reads at most 500 INFs, 8 folders
+/// deep, without following links. A pure "which INF is this driver" query
+/// for slicing a package; it checks nothing about OS, catalog or signature.
+pub fn infs_listing(dir: &Path, hwids: &[&str]) -> Result<Vec<(String, usize)>, SourceError> {
+    let mut out = Vec::new();
+    for rel in find_infs(dir)? {
+        let path = dir.join(
+            crate::extract::safe_relative(&rel)
+                .ok_or_else(|| SourceError::Verification(format!("unsafe INF path {rel:?}")))?,
+        );
+        let parsed = inf::parse(&read_capped(&path, MAX_INF_SIZE)?);
+        let n = hwids.iter().filter(|h| lists(&parsed, h)).count();
+        if n > 0 {
+            out.push((rel, n));
+        }
+    }
+    Ok(out)
+}
+
 /// Whether the parsed INF lists `hwid` on any model line (any section; the
 /// OS/arch rules are checked afterwards by `verify_package`).
 fn lists(parsed: &inf::InfIndex, hwid: &str) -> bool {

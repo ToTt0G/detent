@@ -58,6 +58,9 @@ pub struct Request {
     /// A package download (a long body allowed); otherwise a page or API
     /// answer, which must arrive within minutes.
     pub download: bool,
+    /// `Referer` header, for download hosts that refuse hot-linked
+    /// requests without one (AMD). `None` for everything else.
+    pub referer: Option<String>,
 }
 
 impl Request {
@@ -71,6 +74,7 @@ impl Request {
             range_from: None,
             if_range: None,
             download: false,
+            referer: None,
         }
     }
 }
@@ -171,6 +175,9 @@ impl Transport for UreqTransport {
                 }
                 if let Some(v) = &req.if_range {
                     b = b.header("If-Range", v);
+                }
+                if let Some(v) = &req.referer {
+                    b = b.header("Referer", v);
                 }
                 b.call()
             }
@@ -536,6 +543,22 @@ impl Net {
         progress: &dyn Fn(u64, u64),
         cancel: &AtomicBool,
     ) -> Result<u64, SourceError> {
+        self.download_with_referer(url, None, allow, dest, max, progress, cancel)
+    }
+
+    /// [`Net::download`], sending `referer` as the `Referer` header on every
+    /// hop (for hosts that refuse downloads without one).
+    #[allow(clippy::too_many_arguments, reason = "download's arguments plus one")]
+    pub fn download_with_referer(
+        &self,
+        url: &str,
+        referer: Option<&str>,
+        allow: &AllowList,
+        dest: &Path,
+        max: u64,
+        progress: &dyn Fn(u64, u64),
+        cancel: &AtomicBool,
+    ) -> Result<u64, SourceError> {
         let part = dest.with_extension("part");
         let tag_file = dest.with_extension("etag");
         let discard_partial = || {
@@ -556,6 +579,7 @@ impl Net {
                 .filter(|t| is_strong_etag(t));
             let mut req = Request::get(url);
             req.download = true;
+            req.referer = referer.map(str::to_owned);
             let ranged = resume && have > 0 && have < max && old_tag.is_some();
             if ranged {
                 req.range_from = Some(have);
@@ -836,6 +860,40 @@ pub(crate) mod tests {
             ),
             Err(SourceError::NotAllowed(_))
         ));
+    }
+
+    #[test]
+    fn referer_is_sent_on_every_hop() {
+        let dir = crate::extract::tests::temp_dir("net-referer");
+        let t = Arc::new(MapTransport::default());
+        t.redirect(
+            "https://download.windowsupdate.com/a.exe",
+            "https://au.download.windowsupdate.com/a.exe",
+        );
+        t.route(
+            "GET",
+            "https://au.download.windowsupdate.com/a.exe",
+            200,
+            "x",
+        );
+        let net = Net::new(t.clone());
+        net.download_with_referer(
+            "https://download.windowsupdate.com/a.exe",
+            Some("https://example.com/"),
+            &MS,
+            &dir.join("a.exe"),
+            10,
+            &|_, _| {},
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        let reqs = t.requests();
+        assert_eq!(reqs.len(), 2);
+        assert!(
+            reqs.iter()
+                .all(|r| r.referer.as_deref() == Some("https://example.com/"))
+        );
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]

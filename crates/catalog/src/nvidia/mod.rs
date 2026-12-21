@@ -238,7 +238,31 @@ impl NvidiaSource {
     /// The newest driver NVIDIA offers for PCI device id `dev` (4 hex
     /// digits), from the cache if `cached`.
     pub fn lookup(&self, dev: &str, cached: bool) -> Result<Option<NvDriver>, SourceError> {
-        self.inner.lookup(dev, cached, self.inner.config.studio)
+        self.inner.lookup(
+            dev,
+            &self.inner.config.target,
+            cached,
+            self.inner.config.studio,
+        )
+    }
+
+    /// Like [`NvidiaSource::lookup`], for another PC (`target`) and channel
+    /// than the configured ones: how a server asks on behalf of several PCs.
+    pub fn lookup_for(
+        &self,
+        dev: &str,
+        target: &Target,
+        studio: bool,
+        cached: bool,
+    ) -> Result<Option<NvDriver>, SourceError> {
+        self.inner.lookup(dev, target, cached, studio)
+    }
+
+    /// The installer's size from a HEAD request (cached for a month), if
+    /// `url` is on [`DOWNLOAD_HOSTS`] and the server says.
+    #[must_use]
+    pub fn installer_size(&self, url: &str) -> Option<u64> {
+        DOWNLOAD_HOSTS.check(url).and_then(|u| self.inner.size(&u))
     }
 
     /// Scans one device (blocking).
@@ -286,9 +310,12 @@ impl NvidiaSource {
         // Ask for the candidate's own channel: the helper's download source
         // is not built per channel, and a Studio driver must be re-found
         // as a Studio driver.
-        let driver = self.inner.lookup(dev, false, studio)?.ok_or_else(|| {
-            SourceError::Mismatch("NVIDIA no longer offers a driver for this GPU".into())
-        })?;
+        let driver = self
+            .inner
+            .lookup(dev, &self.inner.config.target, false, studio)?
+            .ok_or_else(|| {
+                SourceError::Mismatch("NVIDIA no longer offers a driver for this GPU".into())
+            })?;
         if driver.id != id || driver.studio != studio {
             return Err(SourceError::Mismatch(format!(
                 "NVIDIA now offers driver {} instead of the one found by the scan; scan again",
@@ -386,10 +413,11 @@ impl Inner {
     fn lookup(
         &self,
         dev: &str,
+        target: &Target,
         cached: bool,
         studio: bool,
     ) -> Result<Option<NvDriver>, SourceError> {
-        let url = lookup_url(dev, &self.config.target, studio);
+        let url = lookup_url(dev, target, studio);
         let key = format!("nvidia-lookup:{url}");
         let parse = |body: &str| {
             parse::parse_lookup(body).map_err(|e| SourceError::Unexpected {
@@ -446,7 +474,7 @@ impl Inner {
         let Some((hwid, dev)) = nvidia_gpu(d) else {
             return Ok(None);
         };
-        let Some(driver) = self.lookup(&dev, true, self.config.studio)? else {
+        let Some(driver) = self.lookup(&dev, &self.config.target, true, self.config.studio)? else {
             return Ok(None);
         };
         if !driver.whql || !driver.dch || driver.beta {

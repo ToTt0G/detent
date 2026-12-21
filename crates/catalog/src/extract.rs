@@ -272,6 +272,19 @@ pub fn extract_sfx_folder(
     progress: &dyn Fn(u64, u64),
     cancel: &AtomicBool,
 ) -> Result<usize, SourceError> {
+    let prefix = format!("{}/", norm(folder).trim_end_matches('/'));
+    extract_sfx_matching(
+        exe,
+        &|name| name.starts_with(&prefix),
+        &format!("{folder} folder"),
+        dest,
+        progress,
+        cancel,
+    )
+}
+
+/// The 7z archive embedded in the self-extracting `exe`, opened.
+fn open_sfx(exe: &Path) -> Result<(Archive, OffsetReader<io::BufReader<fs::File>>), SourceError> {
     let bad = |e: &dyn std::fmt::Display| SourceError::Archive {
         path: exe.to_owned(),
         message: e.to_string(),
@@ -284,10 +297,44 @@ pub fn extract_sfx_folder(
         .map_err(|e| SourceError::io(exe, e))?
         .ok_or_else(|| bad(&"no 7-Zip archive inside (not a self-extracting installer)"))?;
     let mut reader = OffsetReader::new(file, base).map_err(|e| SourceError::io(exe, e))?;
+    let archive =
+        Archive::read_with_memory_limit(&mut reader, &Password::empty(), DECODER_MEMORY_LIMIT_KB)
+            .map_err(|e| bad(&e))?;
+    Ok((archive, reader))
+}
+
+/// The file names (as stored, not normalised) and sizes in the 7z archive
+/// embedded in the self-extracting `exe`, without decoding any data. Names
+/// are untrusted; check them with [`safe_relative`] before use.
+pub fn list_sfx(exe: &Path) -> Result<Vec<(String, u64)>, SourceError> {
+    let (archive, _) = open_sfx(exe)?;
+    Ok(archive
+        .files
+        .iter()
+        .filter(|e| !e.is_directory())
+        .map(|e| (e.name().to_owned(), e.size()))
+        .collect())
+}
+
+/// Extracts the files of the 7z archive embedded in the self-extracting
+/// `exe` whose name `select` accepts (it sees the name with `/` separators,
+/// lower case) into a fresh `dest`, keeping their paths. `what` names the
+/// selection in the error when nothing matches. Returns the number of
+/// files written.
+pub fn extract_sfx_matching(
+    exe: &Path,
+    select: &dyn Fn(&str) -> bool,
+    what: &str,
+    dest: &Path,
+    progress: &dyn Fn(u64, u64),
+    cancel: &AtomicBool,
+) -> Result<usize, SourceError> {
+    let bad = |e: &dyn std::fmt::Display| SourceError::Archive {
+        path: exe.to_owned(),
+        message: e.to_string(),
+    };
+    let (archive, mut reader) = open_sfx(exe)?;
     let password = Password::empty();
-    let archive = Archive::read_with_memory_limit(&mut reader, &password, DECODER_MEMORY_LIMIT_KB)
-        .map_err(|e| bad(&e))?;
-    let prefix = format!("{}/", norm(folder).trim_end_matches('/'));
 
     // Identify wanted entries by exact archive index (not by entry name, so a
     // duplicate name in an unrelated solid block can never trick us into
@@ -297,7 +344,7 @@ pub fn extract_sfx_folder(
     let mut blocks = BTreeSet::new();
     let mut total = 0u64;
     for (i, e) in archive.files.iter().enumerate() {
-        if e.is_directory() || !norm(e.name()).starts_with(&prefix) {
+        if e.is_directory() || !select(&norm(e.name())) {
             continue;
         }
         if archive.is_file_encrypted(i) {
@@ -322,7 +369,7 @@ pub fn extract_sfx_folder(
         }
     }
     if wanted.is_empty() {
-        return Err(bad(&format!("the installer has no {folder} folder")));
+        return Err(bad(&format!("the installer has no {what}")));
     }
     if wanted.len() > MAX_EXTRACT_FILES || total > MAX_EXTRACT_BYTES {
         return Err(bad(&"driver folder is implausibly large"));

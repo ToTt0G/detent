@@ -217,13 +217,20 @@ impl CatalogSource {
     /// A source over `net` (tests use canned responses).
     #[must_use]
     pub fn with_net(config: CatalogConfig, net: Net) -> Self {
+        Self::with_net_and_limiter(config, net, Limiter::polite())
+    }
+
+    /// A source over `net` whose page requests wait for `limiter` (a
+    /// server indexing for many PCs asks more slowly than one PC's scan).
+    #[must_use]
+    pub fn with_net_and_limiter(config: CatalogConfig, net: Net, limiter: Limiter) -> Self {
         let cache = Cache::new(config.cache.clone());
         Self {
             inner: Arc::new(Inner {
                 config,
                 net,
                 cache,
-                limiter: Limiter::polite(),
+                limiter,
             }),
         }
     }
