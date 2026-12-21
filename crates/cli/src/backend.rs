@@ -338,6 +338,7 @@ pub struct SystemBackend;
 /// Why installs and rollbacks can't run from this build yet. The seam is
 /// `detent-ipc`'s helper client (`crates/ipc/src/client.rs`), which
 /// implements `BatchRunner` and sends `Request::Rollback`.
+#[cfg(windows)]
 const HELPER_NOT_CONNECTED: &str = "Installing and undoing need detent-helper, and this build of \
      detent can't talk to it yet. Use the Detent app, or try the CLI with --fake";
 
@@ -348,7 +349,7 @@ impl Backend for SystemBackend {
 
     #[cfg(windows)]
     fn inventory(&self) -> Result<Arc<dyn Inventory>, CliError> {
-        Ok(Arc::new(detent_wu::DeviceInventory::default()))
+        Ok(Arc::new(detent_wu::DeviceInventory))
     }
 
     #[cfg(not(windows))]
@@ -369,11 +370,7 @@ impl Backend for SystemBackend {
     }
 
     fn runner(&self, _client: ClientKind) -> Result<Arc<dyn BatchRunner>, CliError> {
-        if cfg!(windows) {
-            Err(CliError::unavailable(HELPER_NOT_CONNECTED))
-        } else {
-            Err(not_windows())
-        }
+        Err(no_helper())
     }
 
     fn journal(&self) -> Result<Journal, CliError> {
@@ -395,13 +392,19 @@ impl Backend for SystemBackend {
         _target: &'a UndoTarget,
         _client: ClientKind,
     ) -> BoxFuture<'a, Result<RollbackOutcome, CliError>> {
-        let err = if cfg!(windows) {
-            CliError::unavailable(HELPER_NOT_CONNECTED)
-        } else {
-            not_windows()
-        };
-        futures::future::ready(Err(err)).boxed()
+        futures::future::ready(Err(no_helper())).boxed()
     }
+}
+
+/// Why installs and rollbacks fail on this system.
+#[cfg(windows)]
+fn no_helper() -> CliError {
+    CliError::unavailable(HELPER_NOT_CONNECTED)
+}
+
+#[cfg(not(windows))]
+fn no_helper() -> CliError {
+    not_windows()
 }
 
 #[cfg(not(windows))]

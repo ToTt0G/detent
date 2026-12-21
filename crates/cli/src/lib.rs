@@ -158,6 +158,8 @@ async fn command(cli: &Cli, backend: &dyn Backend, io: &mut Io<'_>) -> Result<Ex
             Ok(Exit::Ok)
         }
         Command::Install(a) => {
+            // Fail before a minute-long search if installing can't work here.
+            backend.runner(ClientKind::Cli)?;
             let search = ops::search(backend).await?;
             for w in &search.warnings {
                 if !cli.json {
