@@ -3,7 +3,7 @@
 //! | Task | What |
 //! |---|---|
 //! | `build-windows` | `scripts/build-windows.sh`: the three .exe files into `dist/windows/` |
-//! | `dist [--no-build] [--bin-dir D] [--out D] [--channel C] [--release-notes F] [--sign-template T] [--azure-sign-file F]` | Velopack package + feed (Linux), plus the per-machine MSI (Windows) |
+//! | `dist [--no-build] [--bin-dir D] [--out D] [--channel C] [--release-notes F] [--version V] [--sign-template T] [--azure-sign-file F]` | Velopack package + feed (Linux), plus the per-machine MSI (Windows) |
 //! | `zip` | `dist/detent-<ver>-windows-x64.zip` of the bare binaries |
 //! | `icons [--check]` | PNGs + `detent.ico` from `assets/icon/*.svg` |
 //! | `keygen --dev` / `keygen --out DIR` | minisign feed key (dev / release ceremony) |
@@ -109,6 +109,7 @@ fn main() -> ExitCode {
                 azure_sign_file: a.value("--azure-sign-file")?.map(PathBuf::from),
                 channel: a.value("--channel")?,
                 release_notes: a.value("--release-notes")?.map(PathBuf::from),
+                version: a.value("--version")?,
             };
             a.done()?;
             dist::run_dist(&repo(), &opt)

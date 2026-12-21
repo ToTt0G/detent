@@ -9155,6 +9155,7 @@ dependencies = [
  "detent-update",
  "minisign",
  "resvg",
+ "semver",
  "serde_json",
  "sha1",
  "sha2",

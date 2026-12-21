@@ -11,6 +11,10 @@
 //!
 //! Output: `dist/windows/pkg/` (override with `--out`). Feed signing is a
 //! separate step (`cargo xtask sign-feed`) because the key is offline.
+//!
+//! `--version` replaces the package version (the workspace's by default).
+//! CI's test builds use it to mark their MSI as a prerelease of the last
+//! release (`0.2.1-ci.17`); see docs/RELEASING.md, "Test builds".
 
 use std::{
     path::{Path, PathBuf},
@@ -50,6 +54,21 @@ pub(crate) struct Options {
     pub(crate) azure_sign_file: Option<PathBuf>,
     pub(crate) channel: Option<String>,
     pub(crate) release_notes: Option<PathBuf>,
+    /// Package version instead of the workspace's (CI test builds).
+    pub(crate) version: Option<String>,
+}
+
+/// The package version: `requested` if given (a SemVer 2 version without
+/// build metadata, which NuGet and the feed would drop), else the workspace's.
+fn pack_version(requested: Option<&str>) -> Result<String, String> {
+    let Some(v) = requested else {
+        return Ok(env!("CARGO_PKG_VERSION").to_owned());
+    };
+    let parsed = semver::Version::parse(v).map_err(|e| format!("--version {v:?}: {e}"))?;
+    if !parsed.build.is_empty() {
+        return Err(format!("--version {v:?}: no build metadata (+...), please"));
+    }
+    Ok(parsed.to_string())
 }
 
 fn vpk() -> Result<(PathBuf, Vec<(String, String)>), String> {
@@ -114,7 +133,7 @@ pub(crate) fn run_dist(repo: &Path, opt: &Options) -> Result<(), String> {
         std::fs::copy(repo.join(src), &to).map_err(|e| format!("{src}: {e}"))?;
     }
 
-    let version = env!("CARGO_PKG_VERSION");
+    let version = pack_version(opt.version.as_deref())?;
     let channel = opt
         .channel
         .clone()
@@ -127,7 +146,7 @@ pub(crate) fn run_dist(repo: &Path, opt: &Options) -> Result<(), String> {
     }
     cmd.args(["pack", "--yes", "--skip-updates"])
         .args(["--packId", detent_update::PACKAGE_ID])
-        .args(["--packVersion", version])
+        .args(["--packVersion", &version])
         .arg("--packDir")
         .arg(&stage)
         .args(["--mainExe", "detent-app.exe"])
@@ -253,4 +272,18 @@ pub(crate) fn refresh_feed(feed: &Path) -> Result<(), String> {
     }
     let out = serde_json::to_string_pretty(&json).map_err(|e| e.to_string())?;
     std::fs::write(feed, out).map_err(|e| format!("{}: {e}", feed.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::pack_version;
+
+    #[test]
+    fn pack_version_defaults_to_the_workspace_and_checks_overrides() {
+        assert_eq!(pack_version(None).unwrap(), env!("CARGO_PKG_VERSION"));
+        assert_eq!(pack_version(Some("0.2.1-ci.17")).unwrap(), "0.2.1-ci.17");
+        assert!(pack_version(Some("0.2")).is_err());
+        assert!(pack_version(Some("0.2.1-ci.1+abc")).is_err());
+        assert!(pack_version(Some("v0.2.2")).is_err());
+    }
 }
