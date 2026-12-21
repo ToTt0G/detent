@@ -826,9 +826,8 @@ mod imp {
         };
         let name = HSTRING::from(dir.as_os_str());
         // SAFETY: `name` is NUL-terminated and `sa` + `sd` outlive the call.
-        unsafe { CreateDirectoryW(&name, Some(&raw const sa)) }.map_err(|e| {
-            UpdateError::Apply(format!("creating {}: {e}", dir.display()))
-        })
+        unsafe { CreateDirectoryW(&name, Some(&raw const sa)) }
+            .map_err(|e| UpdateError::Apply(format!("creating {}: {e}", dir.display())))
     }
 
     fn is_regular_non_reparse_file(p: &Path) -> bool {

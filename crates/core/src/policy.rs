@@ -648,7 +648,10 @@ mod tests {
         );
         assert_eq!(e.offered.len(), 1);
         assert_eq!(e.offered[0].candidate.id, whql.id);
-        assert!(e.rejected.contains(&(att.id, RejectReason::WeakerSignature)));
+        assert!(
+            e.rejected
+                .contains(&(att.id, RejectReason::WeakerSignature))
+        );
     }
 
     #[test]

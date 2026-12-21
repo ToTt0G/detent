@@ -890,8 +890,8 @@ impl Helper {
         let device = &target.device;
         // The confirmation window may have been open for minutes: read the
         // device again and undo only if the plan still holds (REVIEW M16).
-        let current = futures::executor::block_on(self.svc.devices.read(device))?
-            .ok_or_else(|| {
+        let current =
+            futures::executor::block_on(self.svc.devices.read(device))?.ok_or_else(|| {
                 Failure::new(
                     FailureKind::Policy,
                     format!("{} is no longer present.", target.device_name),
@@ -920,9 +920,7 @@ impl Helper {
                 current.installed.clone(),
             ),
             Undo::RemoveExtension(e) => (
-                futures::executor::block_on(
-                    self.svc.installer.remove_extension(device, e),
-                ),
+                futures::executor::block_on(self.svc.installer.remove_extension(device, e)),
                 Some(e.clone()),
             ),
         };
@@ -1161,7 +1159,8 @@ fn undo_kind(
         format!(
             "{} {}",
             d.provider,
-            d.version.map_or_else(|| "(version unknown)".to_owned(), |v| v.to_string())
+            d.version
+                .map_or_else(|| "(version unknown)".to_owned(), |v| v.to_string())
         )
     };
     match (after, now) {
@@ -1331,7 +1330,10 @@ mod undo_tests {
         let old = dev(drv("oem124.inf", "SteelSeries ApS", "1.0.18.0"), vec![]);
         assert!(undo_kind(&j, id, &old.instance_id, &old).is_err());
         let new = dev(drv("oem7.inf", "Contoso", "2.0.0.0"), vec![]);
-        assert_eq!(undo_kind(&j, id, &new.instance_id, &new), Ok(Undo::Rollback));
+        assert_eq!(
+            undo_kind(&j, id, &new.instance_id, &new),
+            Ok(Undo::Rollback)
+        );
     }
 
     #[test]

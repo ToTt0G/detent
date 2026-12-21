@@ -229,7 +229,8 @@ pub(crate) fn kept_driver(
                 "Windows added the driver but kept {} {} on this device (Windows ranks it \
                  higher). Nothing on this device changed.",
                 b.provider,
-                b.version.map_or_else(|| "(version unknown)".to_owned(), |v| v.to_string())
+                b.version
+                    .map_or_else(|| "(version unknown)".to_owned(), |v| v.to_string())
             ),
             None => "Windows added the driver but the device still has no driver.".to_owned(),
         })
