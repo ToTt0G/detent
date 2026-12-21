@@ -229,9 +229,64 @@ impl SdioUpstream {
     }
 
     async fn refresh_inner(&self, ctx: &Ctx) -> Result<IndexBatch, SourceError> {
+        let mut state = self.state.lock().await;
+        self.sync(ctx, &mut state).await?;
+        let Some(current) = state.current.as_ref() else {
+            return Ok(IndexBatch::default());
+        };
+        if state.published {
+            return Ok(IndexBatch::default());
+        }
+        let catalog = current.catalog.clone();
+        let work = ctx.work_dir.clone();
+        let offers =
+            blocking(move || Ok(offers_from_disk(&work.join("indexes"), &catalog, None))).await?;
+        state.published = true;
+        Ok(IndexBatch {
+            offers,
+            replace_all: true,
+        })
+    }
+
+    /// The offers of the current release that list one of `ids`
+    /// (normalised upper case), after bringing the release up to date as
+    /// [`Indexer::refresh`] does (the torrent at most every
+    /// [`CHECK_INTERVAL`], conditionally; indexes only when it changed).
+    /// Indexes are read one pack at a time, so memory holds one index and
+    /// the matching offers, never the whole release: this is how a PC
+    /// without a depot searches SDIO's packs.
+    ///
+    /// # Errors
+    /// SDIO could not be reached and nothing is on disk yet, or the disk
+    /// failed.
+    pub async fn offers_for_ids(
+        &self,
+        ctx: &Ctx,
+        ids: std::collections::HashSet<String>,
+    ) -> Result<Vec<IndexedOffer>, SourceError> {
+        let mut state = self.state.lock().await;
+        self.sync(ctx, &mut state).await?;
+        let Some(current) = state.current.as_ref() else {
+            return Ok(Vec::new());
+        };
+        let catalog = current.catalog.clone();
+        drop(state);
+        let work = ctx.work_dir.clone();
+        blocking(move || {
+            Ok(offers_from_disk(
+                &work.join("indexes"),
+                &catalog,
+                Some(&ids),
+            ))
+        })
+        .await
+    }
+
+    /// Brings the release on disk and in `state` up to date (see the
+    /// module docs, steps 1–3).
+    async fn sync(&self, ctx: &Ctx, state: &mut State) -> Result<(), SourceError> {
         let work = ctx.work_dir.clone();
         fs::create_dir_all(work.join("indexes"))?;
-        let mut state = self.state.lock().await;
         let mut persisted: Persisted = fs::read(work.join("state.json"))
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok())
@@ -316,7 +371,7 @@ impl SdioUpstream {
         }
 
         let Some(current) = state.current.as_ref() else {
-            return Ok(IndexBatch::default());
+            return Ok(());
         };
         // Held packs follow the current release (a new one drops packs it
         // no longer has). Only if a swarm exists or packs are on disk.
@@ -326,17 +381,7 @@ impl SdioUpstream {
                 .resume(current.torrent.clone(), &current.catalog)
                 .await?;
         }
-        if state.published {
-            return Ok(IndexBatch::default());
-        }
-        let catalog = current.catalog.clone();
-        let offers =
-            blocking(move || Ok(offers_from_disk(&work.join("indexes"), &catalog))).await?;
-        state.published = true;
-        Ok(IndexBatch {
-            offers,
-            replace_all: true,
-        })
+        Ok(())
     }
 
     /// Makes `indexes/` hold exactly the verified indexes of `catalog`.
@@ -460,6 +505,12 @@ impl SdioUpstream {
         })
         .await;
         drop(lease);
+        if !self.config.seeds() {
+            // Not a seeder (a PC): the pack goes once nothing uses it.
+            if let Err(e) = swarm.tick().await {
+                tracing::warn!("SDIO: removing a used pack: {e}");
+            }
+        }
         result
     }
 
@@ -522,21 +573,28 @@ impl Drop for StopOnDrop {
     }
 }
 
-/// Offers for every pack in `catalog` whose index is in `index_dir`.
-fn offers_from_disk(index_dir: &Path, catalog: &Catalog) -> Vec<IndexedOffer> {
-    let names: Vec<String> = catalog.packs.keys().cloned().collect();
-    let set = IndexSet::load(index_dir, &names);
-    for p in &set.problems {
-        tracing::warn!("SDIO: {p}");
-    }
+/// Offers for every pack in `catalog` whose index is in `index_dir`; with
+/// `only`, just those listing one of those ids. Each pack's index is
+/// loaded, read and dropped in turn.
+fn offers_from_disk(
+    index_dir: &Path,
+    catalog: &Catalog,
+    only: Option<&std::collections::HashSet<String>>,
+) -> Vec<IndexedOffer> {
     let mut offers = Vec::new();
-    for indexed in &set.packs {
-        let Some(pack) = catalog.packs.get(&indexed.name) else {
-            continue;
-        };
-        for inf in list_infs(&indexed.index) {
-            if let Some(o) = offers::offer_for(pack, &catalog.info_hash, &inf) {
-                offers.push(o);
+    for (name, pack) in &catalog.packs {
+        let set = IndexSet::load(index_dir, std::slice::from_ref(name));
+        for p in &set.problems {
+            tracing::warn!("SDIO: {p}");
+        }
+        for indexed in &set.packs {
+            for inf in list_infs(&indexed.index) {
+                if let Some(o) = offers::offer_for(pack, &catalog.info_hash, &inf)
+                    && only
+                        .is_none_or(|ids| o.hardware_ids.iter().any(|h| ids.contains(h.as_str())))
+                {
+                    offers.push(o);
+                }
             }
         }
     }

@@ -5,7 +5,10 @@
 //! - **Selective:** a pack is selected when a fetch needs it and nothing
 //!   else is ever downloaded. Packs live flat in `<dir>/` ([`super::storage`]).
 //! - **Seeding:** upload is capped for the whole session
-//!   ([`SwarmConfig::upload_bps`], changeable at runtime). A complete pack
+//!   ([`SwarmConfig::upload_bps`], changeable at runtime). With
+//!   [`SwarmConfig::seed`] off (a PC, which is no seeder), peers get that
+//!   capped upload only while a pack downloads: the pack leaves the session
+//!   the moment it completes and is deleted once its fetch is done. A complete pack
 //!   seeds until it has uploaded [`SwarmConfig::seed_ratio`] × its size or
 //!   [`SwarmConfig::seed_window`] has passed since it completed, whichever
 //!   comes first; then it is dropped from the session and deleted. With
@@ -53,10 +56,16 @@ use crate::{source::SourceError, sources::TorrentStats};
 pub struct SwarmConfig {
     /// Session upload cap in bytes per second; 0 = never seed.
     pub upload_bps: u32,
+    /// Keep complete packs in the session for others (the depot). Off:
+    /// upload happens only while a pack downloads (a PC).
+    pub seed: bool,
     /// TCP port for incoming peers (and the DHT's UDP port); 0 = random.
     pub peer_port: u16,
     /// Use the DHT to find peers.
     pub dht: bool,
+    /// Accept incoming peer connections on `peer_port`. Off on a PC: it
+    /// only connects out (and Windows asks nobody about a firewall rule).
+    pub listen: bool,
     /// Stop seeding a pack once it uploaded this many times its size.
     pub seed_ratio: f64,
     /// Stop seeding a pack this long after it completed.
@@ -71,13 +80,40 @@ impl Default for SwarmConfig {
     fn default() -> Self {
         Self {
             upload_bps: 1_000_000,
+            seed: true,
             peer_port: 6881,
             dht: true,
+            listen: true,
             seed_ratio: 1.0,
             seed_window: Duration::from_secs(24 * 60 * 60),
             grace: Duration::from_secs(15 * 60),
             stall_timeout: Duration::from_secs(15 * 60),
         }
+    }
+}
+
+impl SwarmConfig {
+    /// A PC's settings (no depot): upload capped at 256 KiB/s and only
+    /// while a pack downloads, no seeding, no listening port or DHT
+    /// (trackers find peers), and each pack deleted as soon as it is
+    /// sliced.
+    #[must_use]
+    pub fn pc() -> Self {
+        Self {
+            upload_bps: 256 * 1024,
+            seed: false,
+            peer_port: 0,
+            dht: false,
+            listen: false,
+            grace: Duration::ZERO,
+            ..Self::default()
+        }
+    }
+
+    /// Whether complete packs stay in the session to seed.
+    #[must_use]
+    pub fn seeds(&self) -> bool {
+        self.seed && self.upload_bps > 0
     }
 }
 
@@ -128,7 +164,7 @@ fn done_with(h: &Held, uploaded: u64, leased: bool, cfg: &SwarmConfig, now: u64)
         // A download nobody waits for any more.
         return true;
     }
-    if cfg.upload_bps == 0 {
+    if !cfg.seeds() {
         return now.saturating_sub(h.last_used) >= cfg.grace.as_secs();
     }
     let window_over = h
@@ -249,7 +285,7 @@ impl Swarm {
     }
 
     fn save(&self, inner: &Inner) {
-        let seeding = self.config().upload_bps > 0 && inner.torrent.is_some();
+        let seeding = self.config().seeds() && inner.torrent.is_some();
         let held = inner.state.held.values();
         *self
             .counts
@@ -316,7 +352,7 @@ impl Swarm {
             disable_trackers: false,
             fastresume: false,
             persistence: None,
-            listen: Some(ListenerOptions {
+            listen: cfg.listen.then(|| ListenerOptions {
                 mode: ListenerMode::TcpOnly,
                 listen_addr: SocketAddr::from((Ipv6Addr::UNSPECIFIED, cfg.peer_port)),
                 enable_upnp_port_forwarding: false,
@@ -346,7 +382,7 @@ impl Swarm {
     /// Torrent file indexes the session should have selected: every pack
     /// being downloaded, plus complete packs if seeding is on.
     fn wanted(&self, inner: &Inner) -> Vec<usize> {
-        let seeding = self.config().upload_bps > 0;
+        let seeding = self.config().seeds();
         inner
             .state
             .held
@@ -486,7 +522,7 @@ impl Swarm {
                 uploaded_before: 0,
             },
         );
-        if self.config().upload_bps > 0 {
+        if self.config().seeds() {
             self.reload(&mut inner).await?;
         }
         self.save(&inner);
@@ -584,6 +620,10 @@ impl Swarm {
         if let Some(f) = self.files.get(pack.file.file_index) {
             f.arm(true);
         }
+        if !self.config().seeds() {
+            // Not a seeder: stop serving the pack now.
+            self.reload(&mut inner).await?;
+        }
         self.save(&inner);
         Ok((self.pack_path(&pack.name), lease))
     }
@@ -601,7 +641,7 @@ impl Swarm {
             .filter(|(name, h)| done_with(h, self.uploaded(h), self.leased(name), &cfg, t))
             .map(|(n, _)| n.clone())
             .collect();
-        let stop_seeding = cfg.upload_bps == 0
+        let stop_seeding = !cfg.seeds()
             && inner.torrent.is_some()
             && inner.state.held.values().all(|h| h.complete);
         if done.is_empty() && !stop_seeding {
@@ -721,6 +761,15 @@ mod tests {
         };
         assert!(!done_with(&h, 0, false, &off, 10_000 + 14 * 60));
         assert!(done_with(&h, 0, false, &off, 10_000 + 15 * 60));
+        // Seeding off with upload on (a PC): like not seeding at all.
+        let pc = SwarmConfig {
+            seed: false,
+            grace: Duration::ZERO,
+            ..SwarmConfig::default()
+        };
+        assert!(!pc.seeds());
+        assert!(done_with(&h, 0, false, &pc, 10_000));
+        assert!(!done_with(&h, 0, true, &pc, 10_000));
         // A ratio of 0 means: done as soon as it completed.
         let zero = SwarmConfig {
             seed_ratio: 0.0,
