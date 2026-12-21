@@ -123,6 +123,9 @@ struct Running {
     idle: bool,
     /// An `Install` that adds items is showing its window.
     adding: bool,
+    /// Told to finish (`Close`, `Cancel`, or nobody watching): it takes no
+    /// more items, and an `Install` waits (`Busy`) until it has finished.
+    closing: bool,
     /// A restore point was successfully created for this batch.
     restore_point_created: bool,
     _guard: BatchGuard,
@@ -373,6 +376,7 @@ impl Helper {
                 "Subscribe is handled by the connection",
             )),
             Request::Cancel { item } => self.cancel(item),
+            Request::Close => self.close(),
             Request::CreateRestorePoint => self.restore_point(),
             Request::Rollback { device_instance_id } => self.rollback(&device_instance_id, client),
             Request::RollbackEntry { entry } => self.rollback_entry(entry, client),
@@ -400,13 +404,32 @@ impl Helper {
     }
 
     fn cancel(&self, item: Option<CandidateId>) -> Result<Response, IpcError> {
-        let s = self.lock();
-        match &s.phase {
+        let mut s = self.lock();
+        match &mut s.phase {
             Phase::Running(r) => {
+                let ends = item.is_none();
                 let c = item.map_or(Control::Cancel, Control::Dequeue);
                 r.control
                     .unbounded_send(c)
                     .map_err(|_| err(ErrorCode::NotFound, "The batch has already finished."))?;
+                r.closing |= ends;
+                Ok(Response::Cancelled)
+            }
+            Phase::Idle => Err(err(ErrorCode::NotFound, "No batch is running.")),
+            Phase::Confirming | Phase::Working => Err(busy()),
+        }
+    }
+
+    /// `Close`: the batch finishes once nothing is left to do. Unlike
+    /// `Cancel`, nothing queued is cancelled, including items another
+    /// client added a moment ago; later `Install`s wait for the next batch.
+    fn close(&self) -> Result<Response, IpcError> {
+        let mut s = self.lock();
+        match &mut s.phase {
+            Phase::Running(r) => {
+                r.closing = true;
+                // A second `Close` is harmless: the batch stops reading after the first.
+                let _ = r.control.unbounded_send(Control::Close);
                 Ok(Response::Cancelled)
             }
             Phase::Idle => Err(err(ErrorCode::NotFound, "No batch is running.")),
@@ -459,7 +482,7 @@ impl Helper {
                     s.phase = Phase::Confirming;
                     false
                 }
-                Phase::Running(r) if !r.adding => {
+                Phase::Running(r) if !r.adding && !r.closing => {
                     r.adding = true;
                     true
                 }
@@ -591,6 +614,7 @@ impl Helper {
                 offers: plan.items.clone(),
                 idle: false,
                 adding: false,
+                closing: false,
                 restore_point_created: false,
                 _guard: guard,
             });
@@ -1022,7 +1046,7 @@ impl Helper {
         let s = &mut *guard;
         s.subs.retain(|sub| sub.alive.load(Ordering::SeqCst));
         let watched = !s.subs.is_empty();
-        match &s.phase {
+        match &mut s.phase {
             Phase::Idle => {
                 s.subs
                     .retain(|sub| now.duration_since(sub.since) < IDLE_SUBSCRIPTION_TTL);
@@ -1030,7 +1054,8 @@ impl Helper {
             }
             Phase::Running(r) if r.idle && !watched && !r.adding => {
                 let since = *s.unwatched_since.get_or_insert(now);
-                if now.duration_since(since) >= UNWATCHED_BATCH_GRACE {
+                if now.duration_since(since) >= UNWATCHED_BATCH_GRACE && !r.closing {
+                    r.closing = true;
                     let _ = r.control.unbounded_send(Control::Close);
                 }
             }

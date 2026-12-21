@@ -37,7 +37,7 @@ use futures::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 /// Protocol version. Bump on any incompatible change to the messages below.
-pub const PROTOCOL_VERSION: u32 = 4;
+pub const PROTOCOL_VERSION: u32 = 5;
 
 /// Largest accepted frame payload (1 MiB). A 300-driver status fits easily.
 pub const MAX_FRAME_LEN: usize = 1 << 20;
@@ -124,6 +124,11 @@ pub enum Request {
     Subscribe,
     /// `item: None` cancels the batch; `Some` takes one item out (skip).
     Cancel { item: Option<CandidateId> },
+    /// The client is done with the batch: it finishes once nothing is left
+    /// to do. Nothing queued is cancelled (items another client added a
+    /// moment ago still install); an `Install` sent after it waits for the
+    /// next batch (`Busy` until this one has finished). Protocol 5.
+    Close,
     /// Replaces the helper's list of driver-pack folders it may install
     /// from ([`files::PACK_FOLDERS_FILE`]). Folders that are not on the list
     /// yet are shown in the helper's window first; taking folders off needs
@@ -500,6 +505,10 @@ mod tests {
             ClientMessage::Request {
                 id: 5,
                 body: Request::Cancel { item: None },
+            },
+            ClientMessage::Request {
+                id: 9,
+                body: Request::Close,
             },
             ClientMessage::Request {
                 id: 6,

@@ -19,8 +19,12 @@
 //! helper shows its own confirmation window and answers `Accepted` or
 //! `Declined`. [`Control`]s map to requests: `Enqueue`/`Retry` → `Install`
 //! (the helper adds the items or retries them), `Dequeue` → `Cancel{item}`,
-//! `Cancel` → `Cancel{None}`. `Close` (or dropping the control sender) ends
-//! the batch once the helper reports it idle.
+//! `Cancel` → `Cancel{None}`. `Close` (or dropping the control sender) →
+//! `Close`: the helper finishes the batch once nothing is left to do,
+//! without cancelling anything (another client may have just added items).
+//! A batch that starts while an earlier one is closing waits for it: the
+//! helper answers `Busy` until then, and `run` retries for
+//! [`START_BUSY_PATIENCE`].
 //!
 //! If the batch cannot start (UAC declined, the user chose Cancel in the
 //! helper's window, a preflight check failed), every item is reported
@@ -307,6 +311,10 @@ impl std::fmt::Debug for HelperClient {
 /// second helper (another UAC prompt) or give up on a running batch.
 pub const RECONNECT_PATIENCE: Duration = Duration::from_millis(5000);
 
+/// How long starting a batch waits while the helper is `Busy` finishing an
+/// earlier one (closed a moment ago, e.g. by Done and then Install again).
+pub const START_BUSY_PATIENCE: Duration = Duration::from_secs(15);
+
 /// Pause between attempts within [`RECONNECT_PATIENCE`].
 const RECONNECT_STEP: Duration = Duration::from_millis(100);
 
@@ -530,8 +538,8 @@ struct Session {
     /// Event-connection generation; messages from older ones are ignored.
     generation: u64,
     started_sent: bool,
+    /// `Close` was sent to the helper.
     closing: bool,
-    idle: bool,
     /// This session has talked to the helper (reconnects are patient).
     reached: bool,
 }
@@ -576,7 +584,6 @@ impl Session {
             generation: 0,
             started_sent: false,
             closing: false,
-            idle: false,
             reached: false,
         };
         (session, fut, BatchHandle { events, control })
@@ -651,7 +658,27 @@ impl Session {
 
     /// Subscribes, then asks the helper to install `wanted` (the helper
     /// shows its confirmation window; this blocks until the user answers).
+    /// An earlier batch that is closing makes the helper answer `Busy`:
+    /// tries again (with a fresh subscription, so that batch's events are
+    /// not taken for this one's) for up to [`START_BUSY_PATIENCE`].
     fn start(&mut self, wanted: &[InstallItem]) -> Result<Conn, ClientError> {
+        let deadline = std::time::Instant::now() + START_BUSY_PATIENCE;
+        loop {
+            match self.try_start(wanted) {
+                Err(ClientError::Helper(IpcError {
+                    code: ErrorCode::Busy,
+                    ..
+                })) if std::time::Instant::now() < deadline => {
+                    // Drop the reader just started: its events are stale.
+                    self.generation += 1;
+                    thread::sleep(Duration::from_millis(100));
+                }
+                other => return other,
+            }
+        }
+    }
+
+    fn try_start(&mut self, wanted: &[InstallItem]) -> Result<Conn, ClientError> {
         let patience = if self.reached {
             RECONNECT_PATIENCE
         } else {
@@ -816,9 +843,6 @@ impl Session {
                     if finished {
                         return Outcome::Finished;
                     }
-                    if self.closing && self.idle {
-                        self.end_when_idle(&mut req);
-                    }
                 }
                 Msg::Ended(_) => match self.reattach() {
                     Ok(Some(new_req)) => req = new_req,
@@ -844,9 +868,9 @@ impl Session {
                     }
                 },
                 Msg::Control(None | Some(Control::Close)) => {
-                    self.closing = true;
-                    if self.idle {
-                        self.end_when_idle(&mut req);
+                    if !self.closing {
+                        self.closing = true;
+                        self.close(&mut req);
                     }
                 }
                 Msg::Control(Some(c)) => self.forward(&mut req, c),
@@ -856,28 +880,20 @@ impl Session {
 
     fn observe(&mut self, e: &BatchEvent) {
         match e {
-            BatchEvent::Started { items } => {
-                self.items.clone_from(items);
-                self.idle = false;
-            }
-            BatchEvent::Item(v) => {
-                self.update(v);
-                self.idle = false;
-            }
-            BatchEvent::Idle(r) => {
-                self.items.clone_from(&r.items);
-                self.idle = true;
-            }
-            BatchEvent::Finished(r) => self.items.clone_from(&r.items),
+            BatchEvent::Started { items } => self.items.clone_from(items),
+            BatchEvent::Item(v) => self.update(v),
+            BatchEvent::Idle(r) | BatchEvent::Finished(r) => self.items.clone_from(&r.items),
             BatchEvent::RestorePoint(_)
             | BatchEvent::Progress { .. }
             | BatchEvent::Rejected { .. } => {}
         }
     }
 
-    /// Ends an idle batch: `Cancel` on an idle batch only finishes it.
-    fn end_when_idle(&mut self, req: &mut Conn) {
-        match req.request(Request::Cancel { item: None }) {
+    /// Done with the batch: the helper finishes it once nothing is left to
+    /// do. Not `Cancel`: by the time it arrives, another client may have
+    /// added items to the same batch (REVIEW round 2, ipc `Session`).
+    fn close(&mut self, req: &mut Conn) {
+        match req.request(Request::Close) {
             // Already finished on its own: its Finished event is on the way.
             Ok(_)
             | Err(ClientError::Helper(IpcError {

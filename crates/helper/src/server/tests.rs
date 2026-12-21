@@ -1046,3 +1046,120 @@ mod restore {
         assert!(!e.dir.join("staging").exists());
     }
 }
+
+/// Reads `h`'s events until `stop` matches one (inclusive).
+fn events_until(
+    h: &mut detent_core::source::BatchHandle,
+    mut stop: impl FnMut(&BatchEvent) -> bool,
+) -> Vec<BatchEvent> {
+    let mut out = Vec::new();
+    loop {
+        let ev = futures::executor::block_on(h.events.next()).expect("events ended early");
+        let end = stop(&ev);
+        out.push(ev);
+        if end {
+            return out;
+        }
+    }
+}
+
+/// REVIEW round 2 (ipc `Session`): the app closes a finished batch and at
+/// once installs a skipped driver. The new session's `Install` may join the
+/// old batch before the old session's close reaches the helper; closing
+/// must not cancel the item just added.
+#[test]
+fn closing_an_old_session_never_cancels_a_new_one() {
+    let e = env(&[true, true], Facts::default());
+    let all = offers();
+    let c = client(&e, ClientKind::App);
+    let (fut_a, mut a) = c.run(plan(&all[..1], &Selection::All, &SkipSet::default()));
+    let ta = std::thread::spawn(move || futures::executor::block_on(fut_a));
+    events_until(&mut a, |ev| matches!(ev, BatchEvent::Idle(_)));
+
+    // The new session starts while the old batch is still open (idle).
+    let (fut_b, mut b) = c.run(plan(&all[1..2], &Selection::All, &SkipSet::default()));
+    let tb = std::thread::spawn(move || futures::executor::block_on(fut_b));
+    events_until(&mut b, |ev| matches!(ev, BatchEvent::Started { .. }));
+    // Now the old session closes.
+    let _ = a.control.unbounded_send(Control::Close);
+
+    let want = all[1].candidate.id.clone();
+    let ctl_b = b.control.clone();
+    let b_events = events_until(&mut b, |ev| {
+        if let BatchEvent::Idle(r) = ev
+            && r.items.iter().all(|i| i.state.is_terminal())
+        {
+            let _ = ctl_b.unbounded_send(Control::Close);
+        }
+        matches!(ev, BatchEvent::Finished(_))
+    });
+    let Some(BatchEvent::Finished(r)) = b_events.last() else {
+        panic!("{b_events:?}");
+    };
+    let mine = r.items.iter().find(|i| i.id == want).expect("B's item");
+    assert!(
+        matches!(mine.state, ItemState::Done { .. }),
+        "the new session's item was {:?}",
+        mine.state
+    );
+    events_until(&mut a, |ev| matches!(ev, BatchEvent::Finished(_)));
+    ta.join().unwrap();
+    tb.join().unwrap();
+    assert!(matches!(e.helper.status(), HelperStatus::Idle));
+}
+
+#[test]
+fn an_install_while_a_batch_closes_waits_for_the_next_batch() {
+    let e = env(&[true, true], Facts::default());
+    let all = offers();
+    let mut conn = raw(&e);
+    let r = request(
+        &mut conn,
+        Request::Install {
+            items: vec![install_item(&all[0].candidate)],
+            restore_point: false,
+        },
+    );
+    assert_eq!(r.unwrap(), Response::Accepted);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !matches!(&e.helper.lock().phase, super::Phase::Running(r) if r.idle) {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // Closing (as if `Close` had just arrived): no item joins it, and no
+    // window is shown for one.
+    if let super::Phase::Running(r) = &mut e.helper.lock().phase {
+        r.closing = true;
+    }
+    let add = Request::Install {
+        items: vec![install_item(&all[1].candidate)],
+        restore_point: false,
+    };
+    assert_eq!(
+        request(&mut conn, add.clone()).unwrap_err().code,
+        ErrorCode::Busy
+    );
+    assert_eq!(e.script.shown().len(), 1);
+    // Close ends it; then the install starts a batch of its own.
+    assert_eq!(
+        request(&mut conn, Request::Close).unwrap(),
+        Response::Cancelled
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !matches!(e.helper.status(), HelperStatus::Idle) {
+        assert!(Instant::now() < deadline, "batch not closed");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(request(&mut conn, add).unwrap(), Response::Accepted);
+    assert_eq!(e.script.shown()[1].action, Action::Install);
+    // Close on no batch: NotFound.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match request(&mut conn, Request::Close) {
+            Err(err) if err.code == ErrorCode::NotFound => break,
+            _ => {}
+        }
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
