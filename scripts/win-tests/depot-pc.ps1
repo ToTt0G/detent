@@ -65,6 +65,7 @@ public static class DW {
     [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
     [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
     [DllImport("user32.dll")] public static extern IntPtr SendMessageW(IntPtr h, uint m, IntPtr w, IntPtr l);
+    [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr h, IntPtr hdc, uint flags);
 }
 '@
 # Physical pixels for screenshots (the app is DPI aware).
@@ -135,13 +136,35 @@ function Shot-Element($w, [string]$file) {
     Shot-Rect ([int]$r.X) ([int]$r.Y) ([int]$r.Width) ([int]$r.Height) $file
 }
 
+# The window's own pixels (PrintWindow with PW_RENDERFULLCONTENT), so a
+# window on top of it (an always-on-top one, a notification) doesn't show.
 function Shot-Window([IntPtr]$h, [string]$file) {
     [DW]::SetForegroundWindow($h) | Out-Null
     Start-Sleep -Milliseconds 400
     $r = New-Object DW+RECT
     [DW]::GetWindowRect($h, [ref]$r) | Out-Null
-    Shot-Rect $r.L $r.T ($r.R - $r.L) ($r.B - $r.T) $file
-    "$($r.R - $r.L)x$($r.B - $r.T)"
+    $w = $r.R - $r.L; $ht = $r.B - $r.T
+    $bmp = New-Object System.Drawing.Bitmap $w, $ht
+    $g = [System.Drawing.Graphics]::FromImage($bmp)
+    $hdc = $g.GetHdc()
+    $ok = [DW]::PrintWindow($h, $hdc, 2)
+    $g.ReleaseHdc($hdc)
+    if ($ok) { $bmp.Save("$Dir\out\$file", [System.Drawing.Imaging.ImageFormat]::Png) }
+    $g.Dispose(); $bmp.Dispose()
+    if (-not $ok) { Shot-Rect $r.L $r.T $w $ht $file }
+    "${w}x${ht}"
+}
+
+$AppId = 'velopack.Detent'
+# Detent's notifications in the notification centre (Windows PowerShell
+# only: PowerShell 7 has no WinRT projection). $null when unavailable.
+function Toast-History {
+    if ($PSVersionTable.PSVersion.Major -ge 6) { return $null }
+    try {
+        $null = [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime]
+        @([Windows.UI.Notifications.ToastNotificationManager]::History.GetHistory($AppId) |
+            ForEach-Object { $_.Content.GetXml() })
+    } catch { $null }
 }
 
 # Presses the TaskDialog button: 2 = Cancel, 100 = the helper's accept
@@ -192,7 +215,9 @@ function Start-Mock([string]$name) {
 }
 
 function Start-App([string[]]$argv) {
-    $p = Start-Process -FilePath "$Dir\detent-app.exe" -ArgumentList $argv -PassThru
+    # Windows PowerShell refuses an empty -ArgumentList.
+    $p = if ($argv.Count) { Start-Process -FilePath "$Dir\detent-app.exe" -ArgumentList $argv -PassThru }
+         else { Start-Process -FilePath "$Dir\detent-app.exe" -PassThru }
     $sw = [Diagnostics.Stopwatch]::StartNew()
     while ($sw.Elapsed.TotalSeconds -lt 20) {
         Start-Sleep -Milliseconds 250
@@ -289,6 +314,14 @@ if ($real) {
 # --- 4. notify: one real toast --------------------------------------------------------
 $r = Run-Detent '--json notify' 'notify-1' 300
 $doc = Json $r.out
+$toasts = Toast-History
+if ($doc.data.shown) {
+    if ($null -eq $toasts) { Write-Host '      (notification history not readable here)' }
+    else {
+        $hit = @($toasts | Where-Object { $_ -match [regex]::Escape($doc.data.message) })
+        Check 'the toast reached the notification centre' ($hit.Count -ge 1) "$($toasts.Count) Detent notification(s): $($hit | Select-Object -First 1)"
+    }
+}
 if ($real) {
     Check 'notify: checked the real depot' ($r.code -eq 0 -and $doc.data.checked) "exit=$($r.code) msg='$($doc.data.message)' shown=$($doc.data.shown) $($r.err)"
 } else {
@@ -313,9 +346,10 @@ Check 'install-task: exit 0, task exists' ($r.code -eq 0 -and $t) "exit=$($r.cod
 if ($t) {
     $xml = Export-ScheduledTask -TaskName $t.TaskName
     Set-Content "out\task.xml" $xml
-    Check 'task runs detent-app.exe --notify, logon + every 4 h, least privilege' (
+    # Least privilege is the default, which the export leaves out.
+    Check 'task runs detent-app.exe --notify, logon + every 4 h, not elevated' (
         $xml -match 'detent-app\.exe' -and $xml -match '<Arguments>--notify</Arguments>' -and
-        $xml -match 'LogonTrigger' -and $xml -match 'PT4H' -and $xml -match 'LeastPrivilege')
+        $xml -match 'LogonTrigger' -and $xml -match 'PT4H' -and $xml -notmatch 'HighestAvailable')
 }
 $r = Run-Detent 'notify --remove-task' 'task-remove'
 $t = Get-ScheduledTask -TaskName 'Detent notify*' -ErrorAction SilentlyContinue
@@ -348,7 +382,13 @@ finally {
             Unregister-ScheduledTask -Confirm:$false -ErrorAction SilentlyContinue
     }
     if (-not $hadScheme) { Remove-Item "$hkcu\detent" -Recurse -Force -ErrorAction SilentlyContinue }
-    if (-not $hadAumid) { Remove-Item "$hkcu\AppUserModelId\velopack.Detent" -Recurse -Force -ErrorAction SilentlyContinue }
+    if (-not $hadAumid) {
+        if ($PSVersionTable.PSVersion.Major -lt 6) {
+            try { [Windows.UI.Notifications.ToastNotificationManager]::History.Clear($AppId) } catch {}
+        }
+        Remove-Item "$hkcu\AppUserModelId\velopack.Detent" -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    Remove-Item "$env:TEMP\detent-helper-fake" -Recurse -Force -ErrorAction SilentlyContinue
 }
 
 Write-Host ''
