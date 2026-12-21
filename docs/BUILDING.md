@@ -98,7 +98,8 @@ cargo test --workspace --exclude detent-app
 scripts/build-windows.sh                 # release, all three
 PROFILE=dev scripts/build-windows.sh     # debug (fast; app can't render, CLI fine)
 cargo xtask build-windows                # same as the script
-cargo xtask dist                         # + dist/detent-<ver>-windows-x64.zip
+cargo xtask zip                          # + dist/detent-<ver>-windows-x64.zip
+cargo xtask dist                         # Velopack nupkg + feed (MSI on Windows); docs/RELEASING.md
 cargo xtask icons                        # checks assets/icon/detent.ico
 
 # A single crate for Windows
