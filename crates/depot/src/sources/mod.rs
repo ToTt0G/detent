@@ -16,7 +16,7 @@ use crate::{
     source::{Fetcher, Indexer},
 };
 
-// One line per upstream, kept in this order:
+// One `mod` line per upstream (cargo fmt keeps them sorted):
 pub mod amd;
 pub mod catalog;
 pub mod intel;
