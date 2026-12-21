@@ -1,26 +1,26 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! The same driver is often offered by more than one source: Windows Update
-//! and the catalog serve the very same packages, and NVIDIA's driver is
-//! usually in the catalog too. Windows trusts its own channel most, so we
-//! keep **Windows Update over the catalog over NVIDIA** for the same device
-//! and the same driver, and drop the others before policy sees them.
+//! and the catalog serve the very same packages, NVIDIA's driver is
+//! usually in the catalog too, and driver packs repackage vendor drivers.
+//! Windows trusts its own channel most, so for the same device and the same
+//! driver we keep **Windows Update over the catalog over NVIDIA over driver
+//! packs**, and drop the others before policy sees them.
 //!
 //! Callers (app, cli) run [`prefer_trusted`] on the merged scan results,
-//! before `policy::evaluate_all`. Driver-pack candidates are left alone
-//! (policy already ranks them separately).
+//! before `policy::evaluate_all`.
 
 use detent_core::{Candidate, CandidateId, device::SourceKind};
 
 use crate::nvidia::version::NvVersion;
 
 /// Lower is preferred.
-fn preference(k: SourceKind) -> Option<u8> {
+fn preference(k: SourceKind) -> u8 {
     match k {
-        SourceKind::WindowsUpdate => Some(0),
-        SourceKind::Catalog => Some(1),
-        SourceKind::Nvidia => Some(2),
-        SourceKind::Pack => None,
+        SourceKind::WindowsUpdate => 0,
+        SourceKind::Catalog => 1,
+        SourceKind::Nvidia => 2,
+        SourceKind::Pack => 3,
     }
 }
 
@@ -48,19 +48,17 @@ fn same_driver(a: &Candidate, b: &Candidate) -> bool {
         && matches!((&a.provider, &b.provider), (Some(p), Some(q)) if p.eq_ignore_ascii_case(q))
 }
 
-/// Drops catalog and NVIDIA candidates another, more trusted source offers
-/// too. Returns the kept candidates (in input order) and the ids dropped.
+/// Drops candidates a more trusted source offers too (same device, same
+/// driver). Returns the kept candidates (in input order) and the ids dropped.
 #[must_use]
 pub fn prefer_trusted(candidates: Vec<Candidate>) -> (Vec<Candidate>, Vec<CandidateId>) {
     let drop: Vec<bool> = candidates
         .iter()
         .map(|c| {
-            let Some(mine) = preference(c.source.kind()).filter(|&p| p > 0) else {
-                return false;
-            };
+            let mine = preference(c.source.kind());
             candidates
                 .iter()
-                .any(|o| preference(o.source.kind()).is_some_and(|p| p < mine) && same_driver(c, o))
+                .any(|o| preference(o.source.kind()) < mine && same_driver(c, o))
         })
         .collect();
     let mut kept = Vec::new();
@@ -147,6 +145,46 @@ mod tests {
         ]);
         assert_eq!(kept.len(), 1);
         assert_eq!(kept[0].source.kind(), SourceKind::Catalog);
+    }
+
+    fn pack() -> CandidateSource {
+        CandidateSource::Pack {
+            pack: "DP_Video_nVIDIA.7z".into(),
+            inf_path: "nv/nv_dispig.inf".into(),
+            manifest_id: detent_core::ManifestId::new("DP_Video_nVIDIA.7z-12").unwrap(),
+        }
+    }
+
+    #[test]
+    fn packs_lose_to_every_other_source() {
+        for other in [wu(), cat(), nv()] {
+            let (kept, dropped) = prefer_trusted(vec![
+                cand(pack(), Some("32.0.15.8278"), Some((2026, 9, 18))),
+                cand(other.clone(), Some("32.0.15.8278"), Some((2026, 9, 18))),
+            ]);
+            assert_eq!(kept.len(), 1);
+            assert_eq!(kept[0].source.kind(), other.kind());
+            assert_eq!(dropped, vec![cand(pack(), None, None).id]);
+        }
+        // A different pack driver stays.
+        let (kept, _) = prefer_trusted(vec![
+            cand(pack(), Some("31.0.15.1000"), Some((2024, 1, 1))),
+            cand(wu(), Some("32.0.15.8278"), Some((2026, 9, 18))),
+        ]);
+        assert_eq!(kept.len(), 2);
+    }
+
+    #[test]
+    fn full_order_wu_catalog_nvidia_pack() {
+        let (kept, dropped) = prefer_trusted(vec![
+            cand(pack(), Some("32.0.15.8278"), None),
+            cand(nv(), Some("32.0.15.8278"), None),
+            cand(cat(), Some("32.0.15.8278"), None),
+            cand(wu(), Some("32.0.15.8278"), None),
+        ]);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].source.kind(), SourceKind::WindowsUpdate);
+        assert_eq!(dropped.len(), 3);
     }
 
     #[test]
