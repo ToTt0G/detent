@@ -13,11 +13,12 @@
 //! `7z`, then the subfolder, with `\` and spaces turned into `_`.
 //!
 //! Packs without an index are reported, not indexed: indexing means reading
-//! every INF out of the pack, which SDIO already does well.
+//! every INF out of the pack, which SDIO already does well. To read indexes
+//! without their packs (a server that downloads packs on demand), see
+//! [`crate::listing`].
 
 use std::{
     fs,
-    io::Read,
     path::{Path, PathBuf},
 };
 
@@ -96,7 +97,7 @@ impl Collection {
 
 /// Whether a pack file name can be used in a manifest id
 /// (`[A-Za-z0-9._-]`, ending in `.7z`).
-fn usable_name(name: &str) -> bool {
+pub(crate) fn usable_name(name: &str) -> bool {
     name.len() <= 100
         && is_7z(name)
         && !name.starts_with('.')
@@ -185,20 +186,7 @@ fn load_pack(path: &Path, rel_dir: &str, index_dirs: &[PathBuf]) -> Result<Pack,
         .map(|d| d.join(&file))
         .find(|p| is_plain_file(p))
         .ok_or_else(|| PackError::NoIndex(path.to_owned()))?;
-    let mut bytes = Vec::new();
-    fs::File::open(&index_path)
-        .and_then(|f| f.take(MAX_INDEX_FILE + 1).read_to_end(&mut bytes))
-        .map_err(|e| PackError::io(&index_path, e))?;
-    if bytes.len() as u64 > MAX_INDEX_FILE {
-        return Err(PackError::Index {
-            path: index_path,
-            source: crate::error::IndexError::TooLarge(bytes.len() as u64),
-        });
-    }
-    let index = Index::from_file_bytes(&bytes).map_err(|source| PackError::Index {
-        path: index_path,
-        source,
-    })?;
+    let index = crate::listing::read_index_file(&index_path)?;
     Ok(Pack {
         name,
         path: path.to_owned(),

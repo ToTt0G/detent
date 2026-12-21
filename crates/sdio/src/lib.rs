@@ -28,6 +28,9 @@
 //!    helper then checks the catalog's signature (WinVerifyTrust) on the
 //!    [`VerifiedPackage`](verify::VerifiedPackage) this returns.
 //!
+//! [`listing`] reads indexes without their packs, one record per INF, for
+//! a server that only knows the packs from a torrent's file list.
+//!
 //! All parsers take untrusted bytes: they bound sizes and counts, return
 //! errors instead of panicking, and are property-tested on garbage input.
 
@@ -38,6 +41,7 @@ pub mod error;
 pub mod extract;
 pub mod index;
 pub mod inf;
+pub mod listing;
 pub mod matcher;
 pub mod sdw;
 pub mod source;

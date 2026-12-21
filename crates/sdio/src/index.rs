@@ -404,7 +404,7 @@ impl Index {
         self.lookup = lookup;
     }
 
-    fn section_offset(&self, m: &ManufRec, i: u32) -> Option<u32> {
+    pub(crate) fn section_offset(&self, m: &ManufRec, i: u32) -> Option<u32> {
         let at = (m.sections as usize).checked_add(i as usize * 4)?;
         let b = self.text.get(at..at + 4)?;
         Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
