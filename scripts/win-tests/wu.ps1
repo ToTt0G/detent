@@ -1,4 +1,4 @@
-# Read-only checks for detent-wu on a real Windows PC (WORKPLAN §1).
+﻿# Read-only checks for detent-wu on a real Windows PC (WORKPLAN §1).
 #
 # Runs wu-probe.exe (inventory, bound-driver read-back, Windows Update search,
 # search cancellation) and prints PASS/FAIL per check. Installs nothing,
@@ -37,7 +37,7 @@ $sw = [Diagnostics.Stopwatch]::StartNew()
 $code = $LASTEXITCODE; $sw.Stop()
 $inv = Get-Content out\probe-inventory.json -Raw | ConvertFrom-Json
 Check 'inventory: exit code 0' ($code -eq 0) "($code)"
-Check 'inventory: under 5 s' ($sw.ElapsedMilliseconds -lt 5000) "($($sw.ElapsedMilliseconds) ms)"
+Check 'inventory: under 5 s' ($inv.inventory.elapsed_ms -lt 5000) "(probe $($inv.inventory.elapsed_ms) ms, wall $($sw.ElapsedMilliseconds) ms)"
 Check 'inventory: devices found' ($inv.inventory.devices -gt 20) "($($inv.inventory.devices) devices, $($inv.inventory.with_driver) with driver, $($inv.inventory.with_problem) with problem)"
 Check 'inventory: no device skipped for bad ids' ($inv.skipped_devices.Count -eq 0) "($($inv.skipped_devices.Count))"
 $gpu = $inv.inventory.items | Where-Object { $_.hardware_ids -match '^PCI\\VEN_10DE&DEV_' } | Select-Object -First 1

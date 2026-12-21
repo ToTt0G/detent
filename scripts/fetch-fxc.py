@@ -21,8 +21,10 @@ CHANNEL = "https://aka.ms/vs/17/release/channel"
 
 
 def get(url):
+    if not url.startswith("https://"):
+        sys.exit(f"refused non-HTTPS URL: {url}")
     req = urllib.request.Request(url, headers={"User-Agent": "detent-build"})
-    with urllib.request.urlopen(req) as r:
+    with urllib.request.urlopen(req, timeout=60) as r:
         return r.read()
 
 
@@ -55,7 +57,8 @@ def main():
 
         fetch(MSI)
         # The MSI references external .cab files by name; fetch the ones it names.
-        raw = open(os.path.join(work, MSI), "rb").read()
+        with open(os.path.join(work, MSI), "rb") as f:
+            raw = f.read()
         cabs = sorted({m.decode() for m in re.findall(rb"[0-9a-f]{32}\.cab", raw)})
         for cab in cabs:
             if cab in payloads:

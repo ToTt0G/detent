@@ -133,7 +133,7 @@ jobs:
         run: |
           jq -n --arg e "$AZ_ENDPOINT" --arg a "$AZ_ACCOUNT" --arg p "$AZ_PROFILE" \
             '{Endpoint:$e, CodeSigningAccountName:$a, CertificateProfileName:$p}' > "$RUNNER_TEMP/azure-signing.json"
-          echo "VPK_AZURE_ARGS=--azure-sign-file $RUNNER_TEMP/azure-signing.json" >> "$GITHUB_ENV"
+          echo "AZURE_SIGN_FILE=$RUNNER_TEMP/azure-signing.json" >> "$GITHUB_ENV"
 
       # ---- Velopack pack: per-machine MSI + full nupkg + feed --------------
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
@@ -146,12 +146,17 @@ jobs:
         env:
           DOTNET_CLI_TELEMETRY_OPTOUT: "1"
         run: |
-          notes=""
           # A tag name only reaches this script through GITHUB_REF_NAME, and
           # tags are matched against v*.*.*; still, only plain versions pass.
           [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$ ]] || { echo "bad tag $GITHUB_REF_NAME"; exit 1; }
-          if [ -f "docs/releases/${GITHUB_REF_NAME}.md" ]; then notes="--release-notes docs/releases/${GITHUB_REF_NAME}.md"; fi
-          cargo xtask dist --bin-dir dist/windows --out dist/release $notes ${VPK_AZURE_ARGS:-}
+          args=(--bin-dir dist/windows --out dist/release)
+          if [ -f "docs/releases/${GITHUB_REF_NAME}.md" ]; then
+            args+=(--release-notes "docs/releases/${GITHUB_REF_NAME}.md")
+          fi
+          if [ -n "${AZURE_SIGN_FILE:-}" ]; then
+            args+=(--azure-sign-file "$AZURE_SIGN_FILE")
+          fi
+          cargo xtask dist "${args[@]}"
           ls -l dist/release
       - name: Upload (unsigned or Azure-signed) release files
         id: unsigned
@@ -169,6 +174,7 @@ jobs:
     needs: build
     if: vars.SIGNING_PROVIDER == 'signpath'
     runs-on: ubuntu-24.04
+    timeout-minutes: 60
     environment: release
     permissions:
       contents: read
@@ -206,6 +212,7 @@ jobs:
     # signpath is skipped unless enabled; run anyway when the rest succeeded.
     if: always() && needs.checks.result == 'success' && needs.build.result == 'success' && needs.signpath.result != 'failure' && needs.signpath.result != 'cancelled'
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     environment: release
     permissions:
       contents: write # create the draft release

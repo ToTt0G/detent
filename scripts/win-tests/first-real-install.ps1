@@ -153,7 +153,7 @@ Get-ComputerRestorePoint | Sort-Object SequenceNumber | Select-Object -Last 3 | 
     $after = Detent-Json @('scan') "scan-after-install-$stamp.json"
     $extAfter = Extension-Packages "extension-packages-after-install-$stamp.txt"
     $hist = Detent-Json @('history') "history-after-install-$stamp.json"
-    $entry = @($hist.doc.data.entries) | Select-Object -Last 1
+    $entry = @($hist.doc.data.entries) | Select-Object -First 1
     if ($entry) {
         Write-Host "Journal entry $($entry.id) ($($entry.kind)), restore point: $($entry.restore_point.status)"
         foreach ($i in @($entry.items)) {

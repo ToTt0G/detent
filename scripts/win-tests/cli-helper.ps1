@@ -189,7 +189,7 @@ $r = Run-Answering 'undo --fake --test-helper --json' 'undo-cancel' 'Cancel'
 Check 'undo, Cancel: exit 4 (declined)' ($r.code -eq 4) "($($r.code), $($r.windows) windows)"
 $r = Run-Answering 'undo --fake --test-helper --json' 'undo-accept' 'Roll back'
 $j = Last-Json $r.out
-Check 'undo, Roll back: one window per device' ($r.windows -ge 1) "($($r.windows))"
+Check 'undo, Roll back: one confirmation window' ($r.windows -eq 1) "($($r.windows))"
 Check 'undo, Roll back: exit 0 or 3' ($r.code -in @(0, 3)) "($($r.code)) $($j.kind)"
 
 # 6. Without the helper next to it, install fails cleanly: exit 6.

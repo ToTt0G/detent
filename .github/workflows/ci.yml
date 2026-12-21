@@ -54,7 +54,7 @@ jobs:
       # Linux). The app is its own step, so a lint there doesn't hide the
       # results of the others; each check runs even when one failed.
       - name: Clippy (Windows-only code)
-        run: cargo clippy -p detent-helper -p detent-wu -p detent-ipc -p detent-cli -p detent-catalog -p detent-sdio -p detent-sources -p detent-update --all-targets --locked -- -D warnings
+        run: cargo clippy -p detent-helper -p detent-wu -p detent-ipc -p detent-cli -p detent-catalog -p detent-sdio -p detent-sources -p detent-update -p detent-core -p detent-winres -p xtask --all-targets --locked -- -D warnings
       # fxc.exe comes from the Windows SDK on the runner; no GPUI_SHADERS_DIR needed.
       - name: Clippy (app)
         if: ${{ !cancelled() }}
