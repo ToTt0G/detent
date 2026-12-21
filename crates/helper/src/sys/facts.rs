@@ -9,9 +9,9 @@ use windows::{
         Storage::FileSystem::GetDiskFreeSpaceExW,
         System::{
             Com::{
-                CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
-                CoSetProxyBlanket, CoUninitialize, EOAC_NONE, RPC_C_AUTHN_LEVEL_CALL,
-                RPC_C_IMP_LEVEL_IMPERSONATE,
+                CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoIncrementMTAUsage,
+                CoInitializeEx, CoSetProxyBlanket, CoUninitialize, EOAC_NONE,
+                RPC_C_AUTHN_LEVEL_CALL, RPC_C_IMP_LEVEL_IMPERSONATE,
             },
             Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS},
             Registry::{
@@ -40,9 +40,25 @@ use crate::preflight::{FactSource, Facts, Power};
 #[derive(Debug, Default)]
 pub struct WindowsFacts;
 
+/// Keeps the process's multithreaded COM apartment alive until the process
+/// exits. Call once at start-up, before any [`WindowsFacts::gather`].
+///
+/// [`WindowsFacts::gather`] runs on short-lived connection threads. Without
+/// this, the `CoUninitialize` of the last thread in the MTA tears it down,
+/// but the `windows` crate keeps WinRT activation factories (here
+/// `NetworkInformation`'s) in process-wide caches. The next request then
+/// called into a factory of a dead apartment: an access violation, seen on
+/// the Windows test PC on every second preflight.
+pub fn keep_mta_alive() -> windows::core::Result<()> {
+    // SAFETY: no preconditions. The cookie is deliberately never passed to
+    // CoDecrementMTAUsage: the apartment must outlive every thread.
+    unsafe { CoIncrementMTAUsage() }.map(|_cookie| ())
+}
+
 impl FactSource for WindowsFacts {
     fn gather(&self) -> Facts {
-        // COM for WinRT and WMI, on this (connection) thread only.
+        // COM for WinRT and WMI on this (connection) thread. The MTA itself is
+        // kept alive by `keep_mta_alive`, so leaving it here is harmless.
         // SAFETY: balanced with CoUninitialize below when it succeeded.
         let com = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
         let facts = Facts {

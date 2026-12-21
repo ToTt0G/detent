@@ -1,7 +1,8 @@
 //! Windows-only parts of the helper and its start-up sequence.
 //!
 //! [`run`]:
-//! 1. restrict DLL loading to System32;
+//! 1. restrict DLL loading to System32, and keep the process's COM MTA
+//!    alive (see [`facts::keep_mta_alive`]);
 //! 2. require elevation (unless `--fake --test-unelevated`);
 //! 3. prepare `%ProgramData%\Detent` with locked ACLs (fake modes use
 //!    `%TEMP%\detent-helper-fake` and never touch it);
@@ -79,6 +80,10 @@ fn dirs(args: &Args) -> std::io::Result<PathBuf> {
 pub fn run(args: &Args) -> i32 {
     if let Err(e) = security::restrict_dll_search() {
         crate::log::line(format!("SetDefaultDllDirectories failed: {e}"));
+        return 4;
+    }
+    if let Err(e) = facts::keep_mta_alive() {
+        crate::log::line(format!("could not set up COM: {e}"));
         return 4;
     }
     let elevated = security::is_elevated().unwrap_or(false);
