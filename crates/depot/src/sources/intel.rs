@@ -22,10 +22,10 @@
 //! Windows 11 release. The date is unknown: Intel's release date is not the
 //! INF's `DriverVer` date.
 //!
-//! **Not stored by default.** Intel's terms (§9.3) forbid copying its
-//! software to another server, so offers are informational
-//! (`storable = false`) unless `depot.toml` sets `store = true` for Intel
-//! ([`IntelUpstream::new`]). Then fetching downloads the file, requires
+//! **Stored by default**, like every upstream. Intel's terms (§9.3) forbid
+//! copying its software to another server; a depot is for its operator's
+//! private use, and `store = false` for Intel in `depot.toml` makes its offers
+//! informational only ([`IntelUpstream::new`]). Fetching downloads the file, requires
 //! Intel's SHA-1 and size, and slices it by format:
 //!
 //! - **ZIP** (LAN): extracted with path and size checks.
@@ -762,7 +762,8 @@ impl Fetcher for IntelUpstream {
         run_blocking("depot-intel-fetch", move |cancel| {
             if !store || !offer.payload.storable {
                 return Err(SourceError::Other(
-                    "Intel packages are not stored by this depot (store = false)".into(),
+                    "Intel packages are not stored by this depot (store = false in depot.toml)"
+                        .into(),
                 ));
             }
             fetch_offer(&ctx, &offer, cancel)
