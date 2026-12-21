@@ -36,7 +36,7 @@
 //! device has no fetchable offer of a kind is the best unavailable one
 //! shown, as `Payload::Unavailable`, for information.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use detent_core::{
     device::{Candidate, CandidateSource, Device, SignerClass, UntrustedText},
@@ -203,15 +203,41 @@ pub fn plan(
         BTreeMap::new();
     let mut fetch: Vec<(&IndexedOffer, Candidate)> = Vec::new();
     let mut info: Vec<(&IndexedOffer, Candidate)> = Vec::new();
-    for device in &inv.devices {
-        for offer in offers {
-            if !enabled(offer.upstream)
-                || (offer.firmware && !inv.include_firmware)
-                || !os_fits(offer, &inv.target)
-                || !valid_offer_id(offer.upstream, &offer.offer_id)
-            {
-                continue;
+    // Which usable offers list each of the inventory's ids, so each device
+    // looks at the offers for its own ids only (SDIO alone can match
+    // thousands of offers through generic compatible ids).
+    let wanted: HashSet<&str> = inv
+        .devices
+        .iter()
+        .flat_map(|d| d.hardware_ids.iter().chain(&d.compatible_ids))
+        .map(HardwareId::as_str)
+        .collect();
+    let mut listing: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (i, offer) in offers.iter().enumerate() {
+        if !enabled(offer.upstream)
+            || (offer.firmware && !inv.include_firmware)
+            || !os_fits(offer, &inv.target)
+            || !valid_offer_id(offer.upstream, &offer.offer_id)
+        {
+            continue;
+        }
+        for h in &offer.hardware_ids {
+            if let Some(&id) = wanted.get(h.as_str()) {
+                listing.entry(id).or_default().push(i);
             }
+        }
+    }
+    for device in &inv.devices {
+        // In `offers` order, each once.
+        let mine: BTreeSet<usize> = device
+            .hardware_ids
+            .iter()
+            .chain(&device.compatible_ids)
+            .filter_map(|h| listing.get(h.as_str()))
+            .flatten()
+            .copied()
+            .collect();
+        for offer in mine.into_iter().map(|i| &offers[i]) {
             let Some(hwid) = matched_id(device, offer) else {
                 continue;
             };

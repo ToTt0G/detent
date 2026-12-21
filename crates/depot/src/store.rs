@@ -1,19 +1,28 @@
-//! The depot's SQLite database (`<data>/depot.sqlite`, WAL): the offer index,
+//! The depot's SQLite databases: `<data>/depot.sqlite` (WAL) holds
 //! upstream status, subscribers, pairing codes, the shelf's bundles and each
-//! subscriber's feed state.
+//! subscriber's feed state; each upstream's offer index is its own file,
+//! `<data>/index/<upstream>.sqlite`, attached to the same connection.
 //!
 //! [`Store`] is synchronous; the server reaches it through [`Db`], which
-//! runs every call on Tokio's blocking pool behind one mutex. A full index
-//! (hundreds of thousands of offers) is written in one transaction, so
-//! readers see either the old index or the new one.
+//! runs every call on Tokio's blocking pool behind one mutex.
 //!
-//! Offers are stored as JSON with one row per hardware id they list in
-//! `offer_hwids`, which is what matching reads. Secrets are never stored:
-//! tokens and pairing codes are kept as SHA-256 hashes.
+//! **Index files.** Offers are stored as JSON, with one row per hardware id
+//! they list in `offer_hwids`, which is what matching reads. SDIO's full
+//! index is about 50 000 offers listing 2.4 million hardware ids: written
+//! into a live B-tree in hardware-id order, that rewrites most of the tree
+//! on every commit. So a full index is built into a new file by an
+//! [`IndexBuilder`] on its own connection, without the lock (rows appended,
+//! indexes made at the end), and swapped in with [`Store::swap_index`],
+//! which holds the lock for milliseconds. Readers see the old index or the
+//! new one. On-demand lookups add a few offers in place
+//! ([`Store::put_offer_rows`]).
+//!
+//! Secrets are never stored: tokens and pairing codes are kept as SHA-256
+//! hashes.
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
-    path::Path,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
 
@@ -23,7 +32,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     bundle::InfFacts,
-    config::{parse_upstream, upstream_name},
+    config::{ALL_UPSTREAMS, parse_upstream, upstream_name},
     source::IndexedOffer,
 };
 
@@ -44,20 +53,51 @@ pub enum DbError {
 /// Result alias.
 pub type DbResult<T> = Result<T, DbError>;
 
-const SCHEMA: &str = "
-CREATE TABLE IF NOT EXISTS offers (
-    offer_id TEXT PRIMARY KEY,
-    upstream TEXT NOT NULL,
+/// `PRAGMA user_version` of [`SCHEMA`]. Version 2 moved the offer index
+/// out to one file per upstream.
+const SCHEMA_VERSION: i64 = 2;
+
+/// Before [`SCHEMA`] on an older database: the index is rebuilt (the
+/// upstreams' status is cleared, so every upstream reindexes at once).
+const MIGRATE_TO_2: &str = "
+DROP TABLE IF EXISTS offer_hwids;
+DROP TABLE IF EXISTS offers;
+DELETE FROM upstream_status;
+";
+
+/// Tables of an index file (`<schema>` is replaced by its schema name).
+/// The hardware-id indexes come last: a builder makes them after the rows.
+const INDEX_TABLES: &str = "
+CREATE TABLE IF NOT EXISTS <schema>.offers (
+    key INTEGER PRIMARY KEY,
+    offer_id TEXT NOT NULL UNIQUE,
     json TEXT NOT NULL,
     json_hash TEXT NOT NULL
 );
-CREATE INDEX IF NOT EXISTS offers_upstream ON offers(upstream);
-CREATE TABLE IF NOT EXISTS offer_hwids (
+CREATE TABLE IF NOT EXISTS <schema>.offer_hwids (
     hwid TEXT NOT NULL,
-    offer_id TEXT NOT NULL,
-    PRIMARY KEY (hwid, offer_id)
-) WITHOUT ROWID;
-CREATE INDEX IF NOT EXISTS offer_hwids_offer ON offer_hwids(offer_id);
+    offer_key INTEGER NOT NULL
+);
+";
+const INDEX_INDEXES: &str = "
+CREATE INDEX IF NOT EXISTS <schema>.offer_hwids_hwid ON offer_hwids(hwid, offer_key);
+CREATE INDEX IF NOT EXISTS <schema>.offer_hwids_offer ON offer_hwids(offer_key);
+";
+
+/// The folder of index files in the data folder.
+pub const INDEX_DIR: &str = "index";
+
+/// An upstream's index schema name (`idx_sdio`, ...).
+fn schema(upstream: UpstreamKind) -> String {
+    format!("idx_{}", upstream_name(upstream))
+}
+
+/// The upstream an offer id belongs to (`sdio:...` → SDIO).
+fn upstream_of(offer_id: &str) -> Option<UpstreamKind> {
+    parse_upstream(offer_id.split_once(':')?.0)
+}
+
+const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS upstream_status (
     upstream TEXT PRIMARY KEY,
     last_indexed INTEGER,
@@ -186,70 +226,320 @@ fn to_i64(v: u64) -> i64 {
     i64::try_from(v).unwrap_or(i64::MAX)
 }
 
+/// One offer serialized for the index (built off the database lock).
+#[derive(Debug, Clone)]
+pub struct OfferRow {
+    /// Its id.
+    pub offer_id: String,
+    /// The offer as JSON.
+    pub json: String,
+    /// SHA-256 of `json`.
+    pub hash: String,
+    /// The hardware ids it lists.
+    pub hwids: Vec<String>,
+}
+
+impl OfferRow {
+    /// Serializes `offer`.
+    pub fn new(offer: &IndexedOffer) -> DbResult<Self> {
+        let json = serde_json::to_string(offer).map_err(|e| DbError::Corrupt(e.to_string()))?;
+        Ok(Self {
+            offer_id: offer.offer_id.clone(),
+            hash: sha256_hex(json.as_bytes()),
+            json,
+            hwids: {
+                let mut h: Vec<String> = offer
+                    .hardware_ids
+                    .iter()
+                    .map(|h| h.as_str().to_owned())
+                    .collect();
+                h.sort_unstable();
+                h.dedup();
+                h
+            },
+        })
+    }
+}
+
 /// The database.
 #[derive(Debug)]
 pub struct Store {
     conn: Connection,
+    /// Where the index files are.
+    index_dir: PathBuf,
+    /// An in-memory store's index files live here.
+    _scratch: Option<tempfile::TempDir>,
+}
+
+/// Builds a new index file for one upstream on its own connection (no
+/// lock on the [`Store`]); [`Store::swap_index`] puts it in place.
+#[derive(Debug)]
+pub struct IndexBuilder {
+    conn: Connection,
+    path: PathBuf,
+    offers: usize,
+}
+
+impl IndexBuilder {
+    /// Starts a new, empty file at `path` (replacing any leftover).
+    pub fn create(path: &Path) -> DbResult<Self> {
+        remove_db_files(path);
+        let conn = Connection::open(path)?;
+        // A scratch file until it is swapped in: no journal.
+        conn.pragma_update(None, "journal_mode", "OFF")?;
+        conn.pragma_update(None, "synchronous", "OFF")?;
+        conn.pragma_update(None, "cache_size", -32_768)?;
+        conn.execute_batch(&INDEX_TABLES.replace("<schema>", "main"))?;
+        conn.execute_batch("BEGIN")?;
+        Ok(Self {
+            conn,
+            path: path.to_owned(),
+            offers: 0,
+        })
+    }
+
+    /// Appends `rows` (an id already added keeps its first row).
+    pub fn add(&mut self, rows: &[OfferRow]) -> DbResult<()> {
+        let mut put = self.conn.prepare_cached(
+            "INSERT OR IGNORE INTO offers (offer_id, json, json_hash) VALUES (?1, ?2, ?3)",
+        )?;
+        let mut put_hw = self
+            .conn
+            .prepare_cached("INSERT INTO offer_hwids (hwid, offer_key) VALUES (?1, ?2)")?;
+        for r in rows {
+            if put.execute(params![r.offer_id, r.json, r.hash])? == 0 {
+                continue;
+            }
+            let key = self.conn.last_insert_rowid();
+            for h in &r.hwids {
+                put_hw.execute(params![h, key])?;
+            }
+            self.offers += 1;
+        }
+        Ok(())
+    }
+
+    /// Makes the indexes and closes the file. Returns its path.
+    pub fn finish(self) -> DbResult<PathBuf> {
+        self.conn.execute_batch("COMMIT")?;
+        self.conn
+            .execute_batch(&INDEX_INDEXES.replace("<schema>", "main"))?;
+        self.conn.pragma_update(None, "journal_mode", "WAL")?;
+        self.conn.close().map_err(|(_, e)| e)?;
+        std::fs::File::open(&self.path)
+            .and_then(|f| f.sync_all())
+            .map_err(|e| DbError::Corrupt(format!("{}: {e}", self.path.display())))?;
+        Ok(self.path)
+    }
+
+    /// Offers added.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.offers
+    }
+
+    /// Nothing added yet.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.offers == 0
+    }
+}
+
+/// Removes an index file [`Store::swap_index`] replaced.
+pub fn remove_index_file(path: &Path) {
+    remove_db_files(path);
+}
+
+/// Removes a database file and its WAL and shared-memory files.
+fn remove_db_files(path: &Path) {
+    let _ = std::fs::remove_file(path);
+    for ext in ["-wal", "-shm", "-journal"] {
+        let mut p = path.as_os_str().to_owned();
+        p.push(ext);
+        let _ = std::fs::remove_file(PathBuf::from(p));
+    }
 }
 
 impl Store {
-    /// Opens (creating if needed) the database at `path`.
+    /// Opens (creating if needed) the database at `path`, with its index
+    /// files in [`INDEX_DIR`] next to it.
     pub fn open(path: &Path) -> DbResult<Self> {
         let conn = Connection::open(path)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
-        Self::init(conn)
+        let index_dir = path.parent().unwrap_or(Path::new(".")).join(INDEX_DIR);
+        Self::init(conn, index_dir, None)
     }
 
-    /// A private in-memory database (tests).
+    /// A private in-memory database (tests); its index files go in a
+    /// temporary folder.
     pub fn open_in_memory() -> DbResult<Self> {
-        Self::init(Connection::open_in_memory()?)
+        let scratch = tempfile::tempdir().map_err(|e| DbError::Corrupt(e.to_string()))?;
+        let dir = scratch.path().to_owned();
+        Self::init(Connection::open_in_memory()?, dir, Some(scratch))
     }
 
-    fn init(conn: Connection) -> DbResult<Self> {
+    fn init(
+        conn: Connection,
+        index_dir: PathBuf,
+        scratch: Option<tempfile::TempDir>,
+    ) -> DbResult<Self> {
         conn.busy_timeout(std::time::Duration::from_secs(60))?;
+        let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        if version > SCHEMA_VERSION {
+            return Err(DbError::Corrupt(format!(
+                "schema version {version} (this build knows {SCHEMA_VERSION}); update detent-depot"
+            )));
+        }
+        let has_status: bool = conn.query_row(
+            "SELECT COUNT(*) > 0 FROM sqlite_master WHERE name = 'upstream_status'",
+            [],
+            |r| r.get(0),
+        )?;
+        if version < 2 && has_status {
+            conn.execute_batch(MIGRATE_TO_2)?;
+        }
         conn.execute_batch(SCHEMA)?;
-        Ok(Self { conn })
+        conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        std::fs::create_dir_all(&index_dir)
+            .map_err(|e| DbError::Corrupt(format!("{}: {e}", index_dir.display())))?;
+        let store = Self {
+            conn,
+            index_dir,
+            _scratch: scratch,
+        };
+        for u in ALL_UPSTREAMS {
+            store.attach(u)?;
+        }
+        Ok(store)
+    }
+
+    /// An upstream's index file.
+    #[must_use]
+    pub fn index_path(&self, upstream: UpstreamKind) -> PathBuf {
+        self.index_dir
+            .join(format!("{}.sqlite", upstream_name(upstream)))
+    }
+
+    /// Where a full index of `upstream` is built before [`Self::swap_index`].
+    #[must_use]
+    pub fn next_index_path(&self, upstream: UpstreamKind) -> PathBuf {
+        self.index_dir
+            .join(format!("{}.next.sqlite", upstream_name(upstream)))
+    }
+
+    fn attach(&self, upstream: UpstreamKind) -> DbResult<()> {
+        let path = self.index_path(upstream);
+        let path = path
+            .to_str()
+            .ok_or_else(|| DbError::Corrupt(format!("{}: not UTF-8", path.display())))?;
+        let s = schema(upstream);
+        self.conn
+            .execute(&format!("ATTACH DATABASE ?1 AS {s}"), [path])?;
+        self.conn
+            .pragma_update(Some(s.as_str()), "journal_mode", "WAL")?;
+        self.conn
+            .execute_batch(&INDEX_TABLES.replace("<schema>", &s))?;
+        self.conn
+            .execute_batch(&INDEX_INDEXES.replace("<schema>", &s))?;
+        Ok(())
+    }
+
+    /// Puts a file an [`IndexBuilder`] finished in place of `upstream`'s
+    /// index (renames only, so the lock is held briefly). Returns the old
+    /// file, for [`remove_index_file`] once the lock is released.
+    pub fn swap_index(&mut self, upstream: UpstreamKind, built: &Path) -> DbResult<PathBuf> {
+        let s = schema(upstream);
+        let path = self.index_path(upstream);
+        let old = self
+            .index_dir
+            .join(format!("{}.old.sqlite", upstream_name(upstream)));
+        remove_db_files(&old);
+        self.conn.flush_prepared_statement_cache();
+        self.conn.execute_batch(&format!("DETACH DATABASE {s}"))?;
+        let moved = std::fs::rename(&path, &old)
+            .and_then(|()| std::fs::rename(built, &path))
+            .map_err(|e| DbError::Corrupt(format!("{}: {e}", path.display())));
+        if moved.is_err() && !path.exists() {
+            let _ = std::fs::rename(&old, &path);
+        }
+        self.attach(upstream)?;
+        moved.map(|()| old)
     }
 
     // ---- index ------------------------------------------------------------
 
-    /// Stores `offers` for `upstream`. `replace_all`: every other offer of
-    /// that upstream is removed in the same transaction.
+    /// Stores `offers` for `upstream`. `replace_all`: they replace every
+    /// offer it had (built as a new file and swapped in); else they are
+    /// added in place.
     pub fn put_offers(
         &mut self,
         upstream: UpstreamKind,
         offers: &[IndexedOffer],
         replace_all: bool,
     ) -> DbResult<()> {
-        let up = upstream_name(upstream);
-        let tx = self.conn.transaction()?;
+        let rows = offers
+            .iter()
+            .map(OfferRow::new)
+            .collect::<DbResult<Vec<_>>>()?;
         if replace_all {
-            tx.execute(
-                "DELETE FROM offer_hwids WHERE offer_id IN
-                   (SELECT offer_id FROM offers WHERE upstream = ?1)",
-                [up],
-            )?;
-            tx.execute("DELETE FROM offers WHERE upstream = ?1", [up])?;
+            let mut b = IndexBuilder::create(&self.next_index_path(upstream))?;
+            b.add(&rows)?;
+            let built = b.finish()?;
+            remove_index_file(&self.swap_index(upstream, &built)?);
+            Ok(())
+        } else {
+            self.put_offer_rows(upstream, &rows)
         }
+    }
+
+    /// Every offer of `upstream`: id → hash of its JSON.
+    pub fn offer_hashes(&self, upstream: UpstreamKind) -> DbResult<HashMap<String, String>> {
+        let mut q = self.conn.prepare_cached(&format!(
+            "SELECT offer_id, json_hash FROM {}.offers",
+            schema(upstream)
+        ))?;
+        let rows = q.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Adds or replaces `rows` in `upstream`'s index, in one transaction.
+    pub fn put_offer_rows(&mut self, upstream: UpstreamKind, rows: &[OfferRow]) -> DbResult<()> {
+        let s = schema(upstream);
+        let tx = self.conn.transaction()?;
         {
-            let mut del_hw = tx.prepare_cached("DELETE FROM offer_hwids WHERE offer_id = ?1")?;
-            let mut put = tx.prepare_cached(
-                "INSERT OR REPLACE INTO offers (offer_id, upstream, json, json_hash)
-                 VALUES (?1, ?2, ?3, ?4)",
-            )?;
-            let mut put_hw = tx.prepare_cached(
-                "INSERT OR IGNORE INTO offer_hwids (hwid, offer_id) VALUES (?1, ?2)",
-            )?;
-            for o in offers {
-                let json = serde_json::to_string(o).map_err(|e| DbError::Corrupt(e.to_string()))?;
-                let hash = sha256_hex(json.as_bytes());
-                if !replace_all {
-                    del_hw.execute([&o.offer_id])?;
-                }
-                put.execute(params![o.offer_id, up, json, hash])?;
-                for h in &o.hardware_ids {
-                    put_hw.execute(params![h.as_str(), o.offer_id])?;
+            let mut old = tx.prepare_cached(&format!(
+                "SELECT key, json_hash FROM {s}.offers WHERE offer_id = ?1"
+            ))?;
+            let mut del_hw =
+                tx.prepare_cached(&format!("DELETE FROM {s}.offer_hwids WHERE offer_key = ?1"))?;
+            let mut update = tx.prepare_cached(&format!(
+                "UPDATE {s}.offers SET json = ?2, json_hash = ?3 WHERE key = ?1"
+            ))?;
+            let mut insert = tx.prepare_cached(&format!(
+                "INSERT INTO {s}.offers (offer_id, json, json_hash) VALUES (?1, ?2, ?3)"
+            ))?;
+            let mut put_hw = tx.prepare_cached(&format!(
+                "INSERT INTO {s}.offer_hwids (hwid, offer_key) VALUES (?1, ?2)"
+            ))?;
+            for r in rows {
+                let had: Option<(i64, String)> = old
+                    .query_row([&r.offer_id], |row| Ok((row.get(0)?, row.get(1)?)))
+                    .optional()?;
+                let key = match had {
+                    Some((_, hash)) if hash == r.hash => continue,
+                    Some((key, _)) => {
+                        del_hw.execute([key])?;
+                        update.execute(params![key, r.json, r.hash])?;
+                        key
+                    }
+                    None => {
+                        insert.execute(params![r.offer_id, r.json, r.hash])?;
+                        tx.last_insert_rowid()
+                    }
+                };
+                for h in &r.hwids {
+                    put_hw.execute(params![h, key])?;
                 }
             }
         }
@@ -261,31 +551,44 @@ impl Store {
         serde_json::from_str(json).map_err(|e| DbError::Corrupt(format!("offer: {e}")))
     }
 
-    /// Every offer listing any of `hwids` (upper case), each once.
+    /// Every offer listing any of `hwids` (upper case), each once, by id.
     pub fn offers_for_hwids(&self, hwids: &BTreeSet<String>) -> DbResult<Vec<IndexedOffer>> {
-        let mut ids = BTreeSet::new();
-        let mut q = self
-            .conn
-            .prepare_cached("SELECT offer_id FROM offer_hwids WHERE hwid = ?1")?;
-        for h in hwids {
-            for id in q.query_map([h], |r| r.get::<_, String>(0))? {
-                ids.insert(id?);
+        let mut out = Vec::new();
+        for u in ALL_UPSTREAMS {
+            let s = schema(u);
+            let mut keys = BTreeSet::new();
+            let mut q = self.conn.prepare_cached(&format!(
+                "SELECT offer_key FROM {s}.offer_hwids WHERE hwid = ?1"
+            ))?;
+            for h in hwids {
+                for k in q.query_map([h], |r| r.get::<_, i64>(0))? {
+                    keys.insert(k?);
+                }
+            }
+            let mut json = self
+                .conn
+                .prepare_cached(&format!("SELECT json FROM {s}.offers WHERE key = ?1"))?;
+            for k in keys {
+                if let Some(j) = json.query_row([k], |r| r.get::<_, String>(0)).optional()? {
+                    out.push(Self::decode_offer(&j)?);
+                }
             }
         }
-        let mut out = Vec::with_capacity(ids.len());
-        for id in ids {
-            if let Some(o) = self.offer(&id)? {
-                out.push(o);
-            }
-        }
+        out.sort_by(|a, b| a.offer_id.cmp(&b.offer_id));
         Ok(out)
     }
 
     /// One offer.
     pub fn offer(&self, offer_id: &str) -> DbResult<Option<IndexedOffer>> {
+        let Some(u) = upstream_of(offer_id) else {
+            return Ok(None);
+        };
         let json: Option<String> = self
             .conn
-            .prepare_cached("SELECT json FROM offers WHERE offer_id = ?1")?
+            .prepare_cached(&format!(
+                "SELECT json FROM {}.offers WHERE offer_id = ?1",
+                schema(u)
+            ))?
             .query_row([offer_id], |r| r.get(0))
             .optional()?;
         json.as_deref().map(Self::decode_offer).transpose()
@@ -294,9 +597,15 @@ impl Store {
     /// The stored hash of an offer's JSON (changes when the upstream
     /// changes anything about it).
     pub fn offer_hash(&self, offer_id: &str) -> DbResult<Option<String>> {
+        let Some(u) = upstream_of(offer_id) else {
+            return Ok(None);
+        };
         Ok(self
             .conn
-            .prepare_cached("SELECT json_hash FROM offers WHERE offer_id = ?1")?
+            .prepare_cached(&format!(
+                "SELECT json_hash FROM {}.offers WHERE offer_id = ?1",
+                schema(u)
+            ))?
             .query_row([offer_id], |r| r.get(0))
             .optional()?)
     }
@@ -349,12 +658,12 @@ impl Store {
                 );
             }
         }
-        let mut q = self
-            .conn
-            .prepare("SELECT upstream, COUNT(*) FROM offers GROUP BY upstream")?;
-        for row in q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))? {
-            let (up, n) = row?;
-            if let Some(k) = parse_upstream(&up) {
+        for k in ALL_UPSTREAMS {
+            let n: i64 = self
+                .conn
+                .prepare_cached(&format!("SELECT COUNT(*) FROM {}.offers", schema(k)))?
+                .query_row([], |r| r.get(0))?;
+            if n > 0 {
                 out.entry(k).or_default().offers = to_u64(n);
             }
         }
@@ -820,6 +1129,43 @@ pub(crate) mod tests {
 
     fn ids(s: &[&str]) -> BTreeSet<String> {
         s.iter().map(|x| (*x).to_owned()).collect()
+    }
+
+    #[test]
+    fn a_version_1_database_rebuilds_its_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("depot.sqlite");
+        {
+            let c = Connection::open(&path).unwrap();
+            c.execute_batch(
+                "CREATE TABLE offers (offer_id TEXT PRIMARY KEY, upstream TEXT NOT NULL,
+                   json TEXT NOT NULL, json_hash TEXT NOT NULL);
+                 CREATE TABLE offer_hwids (hwid TEXT NOT NULL, offer_id TEXT NOT NULL,
+                   PRIMARY KEY (hwid, offer_id)) WITHOUT ROWID;
+                 CREATE TABLE upstream_status (upstream TEXT PRIMARY KEY,
+                   last_indexed INTEGER, last_attempt INTEGER, last_error TEXT);
+                 INSERT INTO offers VALUES ('sdio:a', 'sdio', '{}', 'h');
+                 INSERT INTO upstream_status VALUES ('sdio', 1, 1, NULL);
+                 CREATE TABLE subscribers (id TEXT PRIMARY KEY, name TEXT NOT NULL,
+                   client_version TEXT NOT NULL, token_hash TEXT NOT NULL UNIQUE,
+                   created_at INTEGER NOT NULL, last_seen INTEGER NOT NULL,
+                   inventory TEXT, inventory_hash TEXT,
+                   generation INTEGER NOT NULL DEFAULT 0);
+                 INSERT INTO subscribers (id, name, client_version, token_hash, created_at,
+                   last_seen) VALUES ('pc', 'PC', '1', 't', 1, 1);",
+            )
+            .unwrap();
+        }
+        let mut s = Store::open(&path).unwrap();
+        assert!(s.upstream_rows().unwrap().is_empty());
+        assert!(s.offer("sdio:a").unwrap().is_none());
+        assert_eq!(s.subscribers().unwrap().len(), 1);
+        let a = offer("sdio:a", UpstreamKind::Sdio, &["PCI\\VEN_1"], "1.0.0.0");
+        s.put_offers(UpstreamKind::Sdio, &[a], true).unwrap();
+        drop(s);
+        // Opening it again changes nothing.
+        let s = Store::open(&path).unwrap();
+        assert!(s.offer("sdio:a").unwrap().is_some());
     }
 
     #[test]
