@@ -248,7 +248,9 @@ window); on Windows by `scripts/win-tests/helper.ps1` (no admin, `--fake
     unfiltered process, or a `uiAccess` application, can still drive the
     window. Both are already outside our boundary (§2).
   - In `--test-unelevated` mode the window is medium integrity, and the
-    test script clicks it through UI Automation. That mode installs nothing.
+    test script presses its buttons by sending it `TDM_CLICK_BUTTON`, the
+    very message UIPI blocks for the elevated window. That mode installs
+    nothing.
   - The secure desktop remains an open question (§6).
 
 ### Files (`journal_store.rs`, `sys/paths.rs`) (T2, T7)
