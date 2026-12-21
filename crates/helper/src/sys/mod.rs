@@ -174,9 +174,11 @@ pub fn run(args: &Args) -> i32 {
         match rx.recv_timeout(std::time::Duration::from_secs(1)) {
             Ok(Err(e)) => {
                 crate::log::line(format!("pipe server stopped: {e}"));
-                // ERROR_ACCESS_DENIED / ERROR_PIPE_BUSY on the first instance:
-                // another helper (or a squatter) owns the name.
-                return 5;
+                return match e {
+                    // Another helper (or a squatter) owns the name.
+                    pipe_server::ServeError::Taken(_) => 5,
+                    _ => 4,
+                };
             }
             Ok(Ok(())) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return 4,
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}

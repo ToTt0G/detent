@@ -55,17 +55,18 @@ use crate::server::{Helper, ServerConn};
 /// Covers `detent_ipc::pipe::CLIENT_PIPE_ACCESS`; excludes FILE_CREATE_PIPE_INSTANCE.
 pub const USER_PIPE_ACCESS: u32 = 0x0012_0183;
 
-/// [`USER_PIPE_ACCESS`] plus FILE_CREATE_PIPE_INSTANCE: the session user's
-/// access in `--test-unelevated` mode only.
+/// The session user's access in `--test-unelevated` mode only: generic all.
 ///
-/// After the first instance, every new instance is created with an access
-/// check of FILE_CREATE_PIPE_INSTANCE against the pipe's DACL. Elevated,
-/// the helper gets it through Administrators. Unelevated, Administrators is
-/// deny-only in its token, so the user's entry must grant it, or the server
-/// fails as soon as its first client connects. Test mode runs at medium
-/// integrity, installs nothing and serves a separate pipe name, so letting
-/// the same user add instances there gives nothing away.
-pub const TEST_USER_PIPE_ACCESS: u32 = USER_PIPE_ACCESS | 0x4;
+/// Each pipe instance after the first is created through an access check
+/// against the existing pipe's DACL, for FILE_CREATE_PIPE_INSTANCE plus
+/// everything `CreateNamedPipeW` asks for (generic read and write on a
+/// duplex pipe, so also the extended-attribute rights). Elevated, the
+/// helper gets that through Administrators. Unelevated, Administrators is
+/// deny-only in its token, so the user's entry must grant it, or the
+/// server fails as soon as its first client connects. Test mode runs at
+/// medium integrity, installs nothing and serves its own pipe name, so the
+/// same user's full access to that pipe gives nothing away.
+pub const TEST_USER_PIPE_ACCESS: &str = "GA";
 
 const MAX_INSTANCES: u32 = 32;
 const BUFFER: u32 = 64 * 1024;
@@ -74,11 +75,11 @@ const BUFFER: u32 = 64 * 1024;
 #[must_use]
 pub fn pipe_sddl(user_sid: &str, test: bool) -> String {
     let user = if test {
-        TEST_USER_PIPE_ACCESS
+        TEST_USER_PIPE_ACCESS.to_owned()
     } else {
-        USER_PIPE_ACCESS
+        format!("{USER_PIPE_ACCESS:#x}")
     };
-    format!("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;{user:#x};;;{user_sid})S:(ML;;NW;;;ME)")
+    format!("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;{user};;;{user_sid})S:(ML;;NW;;;ME)")
 }
 
 /// One connected pipe instance.
@@ -231,6 +232,21 @@ fn vet(pipe: &OwnedHandle, rules: &ClientRules) -> Result<(), String> {
     }
 }
 
+/// Why the pipe server stopped.
+#[derive(Debug, thiserror::Error)]
+pub enum ServeError {
+    /// The pipe's security descriptor could not be built.
+    #[error("building the pipe's security descriptor: {0}")]
+    Setup(io::Error),
+    /// The first instance could not be created: another helper, or a
+    /// squatter, already owns the name.
+    #[error("creating the pipe (is another helper running?): {0}")]
+    Taken(io::Error),
+    /// A later instance could not be created.
+    #[error("creating another pipe instance: {0}")]
+    Instance(io::Error),
+}
+
 /// Serves `pipe_name` forever (until the process exits). Fails at once if
 /// the name is already taken.
 pub fn serve(
@@ -239,15 +255,16 @@ pub fn serve(
     test: bool,
     rules: &ClientRules,
     helper: &Arc<Helper>,
-) -> io::Result<()> {
-    let sd = SecurityDescriptor::from_sddl(&pipe_sddl(user_sid, test)).map_err(io::Error::other)?;
+) -> Result<(), ServeError> {
+    let sd = SecurityDescriptor::from_sddl(&pipe_sddl(user_sid, test))
+        .map_err(|e| ServeError::Setup(io::Error::other(e)))?;
     let sa = SECURITY_ATTRIBUTES {
         nLength: u32::try_from(size_of::<SECURITY_ATTRIBUTES>()).unwrap_or(0),
         lpSecurityDescriptor: sd.as_ptr().0,
         bInheritHandle: false.into(),
     };
     let name = HSTRING::from(pipe_name);
-    let mut next = Some(create_instance(&name, &sa, true)?);
+    let mut next = Some(create_instance(&name, &sa, true).map_err(ServeError::Taken)?);
     loop {
         let pipe = match next.take() {
             Some(p) => p,
@@ -258,7 +275,7 @@ pub fn serve(
                     std::thread::sleep(std::time::Duration::from_millis(200));
                     continue;
                 }
-                Err(e) => return Err(e),
+                Err(e) => return Err(ServeError::Instance(e)),
             },
         };
         // SAFETY: `pipe` is a fresh pipe instance; synchronous connect.
@@ -302,7 +319,7 @@ mod tests {
         assert!(SecurityDescriptor::from_sddl(&s).is_ok());
         // Only the unelevated test helper lets the user add instances.
         let t = pipe_sddl("S-1-5-21-1-2-3-1001", true);
-        assert!(t.contains("(A;;0x120187;;;S-1-5-21-1-2-3-1001)"));
+        assert!(t.contains("(A;;GA;;;S-1-5-21-1-2-3-1001)"));
         assert!(SecurityDescriptor::from_sddl(&t).is_ok());
     }
 
