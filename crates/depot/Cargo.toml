@@ -20,7 +20,7 @@ detent-wu.workspace = true
 clap = { workspace = true, features = ["env"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "fs", "io-util", "sync", "time", "signal"] }
 tokio-util = { version = "0.7", features = ["io"] }
-axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio", "tracing"] }
+axum = { version = "0.8", default-features = false, features = ["form", "http1", "json", "query", "tokio", "tracing"] }
 # 0.41+ bundles SQLite 3.54+ (RUSTSEC-2026-0459).
 rusqlite = { version = "0.44", features = ["bundled"] }
 tracing = "0.1"
