@@ -125,9 +125,18 @@ pub struct UreqTransport {
 }
 
 impl Default for UreqTransport {
+    fn default() -> Self {
+        Self::with_user_agent(crate::USER_AGENT)
+    }
+}
+
+impl UreqTransport {
+    /// The real transport, sending `user_agent` instead of
+    /// [`USER_AGENT`](crate::USER_AGENT) (a server names itself).
     // ring lacks only post-quantum key exchange; see detent-update's fetch.rs.
     #[allow(deprecated, reason = "ring's only gap is PQ key exchange")]
-    fn default() -> Self {
+    #[must_use]
+    pub fn with_user_agent(user_agent: &str) -> Self {
         let tls = ureq::tls::TlsConfig::builder()
             .provider(ureq::tls::TlsProvider::Rustls)
             .root_certs(ureq::tls::RootCerts::PlatformVerifier)
@@ -145,7 +154,7 @@ impl Default for UreqTransport {
                 .timeout_connect(Some(Duration::from_secs(20)))
                 .timeout_recv_response(Some(Duration::from_secs(60)))
                 .timeout_recv_body(Some(body))
-                .user_agent(crate::USER_AGENT)
+                .user_agent(user_agent)
                 .build()
                 .into()
         };
