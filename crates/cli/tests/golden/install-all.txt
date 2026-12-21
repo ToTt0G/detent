@@ -1,0 +1,18 @@
+Installing 5 drivers · 1.0 GB. Confirm in Detent's window.
+Restore point created.
+Installing NVIDIA GeForce RTX 4070
+Installed NVIDIA GeForce RTX 4070
+Installing Realtek High Definition Audio
+Realtek High Definition Audio failed: Windows couldn't install this driver (0x800f0247). Trying again usually works.
+Installing Intel Serial IO I2C Host Controller
+Installed Intel Serial IO I2C Host Controller
+Installing Fingerprint reader (Goodix)
+Installed Fingerprint reader (Goodix)
+Installing Intel Wi-Fi 6E AX211
+Installed Intel Wi-Fi 6E AX211
+Trying Realtek High Definition Audio again
+Installing Realtek High Definition Audio
+Installed Realtek High Definition Audio
+---
+Done. 5 installed.
+Restart to finish.

@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "kind": "error",
+  "backend": "fake:prototype",
+  "untrusted_fields": [
+    "data.message"
+  ],
+  "data": {
+    "error": "not_found",
+    "exit_code": 5,
+    "message": "No update with id wu:0000:1. Run `detent updates` to see what's offered"
+  }
+}

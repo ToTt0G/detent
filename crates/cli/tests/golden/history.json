@@ -1,0 +1,57 @@
+{
+  "schema_version": 1,
+  "kind": "history",
+  "backend": "fake:prototype",
+  "untrusted_fields": [
+    "data.entries[].restore_point.reason",
+    "data.entries[].items[].device_name",
+    "data.entries[].items[].before.provider",
+    "data.entries[].items[].after.provider",
+    "data.entries[].items[].message"
+  ],
+  "data": {
+    "entries": [
+      {
+        "id": 1,
+        "kind": "batch",
+        "at": "2026-12-01T09:20:00Z",
+        "finished_at": "2026-12-01T09:21:35Z",
+        "restore_point": {
+          "status": "created",
+          "sequence": 100,
+          "reason": null
+        },
+        "undoes": null,
+        "method": null,
+        "items": [
+          {
+            "device_id": "FAKE\\SYSTEM\\0005",
+            "device_name": "Intel Core i7-13700H",
+            "update_id": "wu:de7e0000-0000-4000-8000-0000000000ff:200",
+            "before": {
+              "inf_name": "oem5.inf",
+              "provider": "Contoso",
+              "version": "10.0.22621.1",
+              "date": "2024-03-15",
+              "signer": "whql"
+            },
+            "after": {
+              "inf_name": "oem5.inf",
+              "provider": "Contoso",
+              "version": "10.0.26100.1",
+              "date": "2025-06-01",
+              "signer": "whql"
+            },
+            "outcome": "installed",
+            "message": null,
+            "reboot_required": false
+          }
+        ],
+        "reboot_pending": false,
+        "undoable": true
+      }
+    ],
+    "last_undoable": 1,
+    "pending_reboot": null
+  }
+}

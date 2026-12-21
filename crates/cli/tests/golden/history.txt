@@ -1,0 +1,4 @@
+#1   2026-12-01  1 driver · restore point
+      Intel Core i7-13700H                    10.0.22621.1 → 10.0.26100.1
+
+Undo #1: detent undo

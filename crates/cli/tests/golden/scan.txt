@@ -1,0 +1,38 @@
+Display
+  Generic PnP Monitor                           10.0.26100.1
+  NVIDIA GeForce RTX 4070                       566.36
+
+Network
+  Intel Wi-Fi 6E AX211                          23.30.0.6
+
+Audio
+  Realtek High Definition Audio                 6.0.9549.1
+
+System
+  High Precision Event Timer                    10.0.26100.1
+  Intel Core i7-13700H                          10.0.26100.1
+  Intel Management Engine Interface             10.0.26100.1
+  Intel SMBus Controller                        10.0.26100.1
+  Intel Serial IO I2C Host Controller           30.100.2031.2
+
+Storage
+  Samsung SSD 990 PRO 2TB                       10.0.26100.1
+  Standard NVM Express Controller               10.0.26100.1
+
+USB
+  USB Root Hub (USB 3.0)                        10.0.26100.1
+
+Bluetooth
+  Intel Wireless Bluetooth                      10.0.26100.1
+
+Input
+  Logitech USB Receiver                         10.0.26100.1
+  Synaptics Precision Touchpad                  10.0.26100.1
+
+Printers
+  HP DeskJet 2700 series                        10.0.26100.1
+  Microsoft Print to PDF                        10.0.26100.1
+
+Sensors
+  Fingerprint reader (Goodix)                   no driver
+  Integrated Webcam                             10.0.26100.1

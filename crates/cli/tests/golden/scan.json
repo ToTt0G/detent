@@ -1,0 +1,369 @@
+{
+  "schema_version": 1,
+  "kind": "scan",
+  "backend": "fake:prototype",
+  "untrusted_fields": [
+    "data.devices[].name",
+    "data.devices[].manufacturer",
+    "data.devices[].driver.provider"
+  ],
+  "data": {
+    "devices": [
+      {
+        "id": "FAKE\\DISPLAY\\0008",
+        "name": "Generic PnP Monitor",
+        "manufacturer": null,
+        "category": "display",
+        "class_name": "Display",
+        "hardware_ids": [
+          "FAKE\\VEN_DE7E&DEV_0008"
+        ],
+        "status": "ok",
+        "problem_code": null,
+        "driver": {
+          "inf_name": "oem8.inf",
+          "provider": "Contoso",
+          "version": "10.0.26100.1",
+          "date": "2025-06-01",
+          "signer": "whql"
+        }
+      },
+      {
+        "id": "FAKE\\DISPLAY\\0000",
+        "name": "NVIDIA GeForce RTX 4070",
+        "manufacturer": null,
+        "category": "display",
+        "class_name": "Display",
+        "hardware_ids": [
+          "FAKE\\VEN_DE7E&DEV_0000"
+        ],
+        "status": "ok",
+        "problem_code": null,
+        "driver": {
+          "inf_name": "oem0.inf",
+          "provider": "NVIDIA",
+          "version": "566.36.0.0",
+          "date": "2024-12-05",
+          "signer": "whql"
+        }
+      },
+      {
+        "id": "FAKE\\NETWORK\\0001",
+        "name": "Intel Wi-Fi 6E AX211",
+        "manufacturer": null,
+        "category": "network",
+        "class_name": "Net",
+        "hardware_ids": [
+          "FAKE\\VEN_DE7E&DEV_0001"
+        ],
+        "status": "ok",
+        "problem_code": null,
+        "driver": {
+          "inf_name": "oem1.inf",
+          "provider": "Intel",
+          "version": "23.30.0.6",
+          "date": "2024-01-15",
+          "signer": "whql"
+        }
+      },
+      {
+        "id": "FAKE\\AUDIO\\0002",
+        "name": "Realtek High Definition Audio",
+        "manufacturer": null,
+        "category": "audio",
+        "class_name": "MEDIA",
+        "hardware_ids": [
+          "FAKE\\VEN_DE7E&DEV_0002"
+        ],
+        "status": "ok",
+        "problem_code": null,
+        "driver": {
+          "inf_name": "oem2.inf",
+          "provider": "Realtek",
+          "version": "6.0.9549.1",
+          "date": "2023-03-10",
+          "signer": "whql"
+        }
+      },
+      {
+        "id": "FAKE\\SYSTEM\\0015",
+        "name": "High Precision Event Timer",
+        "manufacturer": null,
+        "category": "system",
+        "class_name": "System",
+        "hardware_ids": [
+          "FAKE\\VEN_DE7E&DEV_000F"
+        ],
+        "status": "ok",
+        "problem_code": null,
+        "driver": {
+          "inf_name": "oem15.inf",
+          "provider": "Contoso",
+          "version": "10.0.26100.1",
+          "date": "2025-06-01",
+          "signer": "whql"
+        }
+      },
+      {
+        "id": "FAKE\\SYSTEM\\0005",
+        "name": "Intel Core i7-13700H",
+        "manufacturer": null,
+        "category": "system",
+        "class_name": "System",
+        "hardware_ids": [
+          "FAKE\\VEN_DE7E&DEV_0005"
+        ],
+        "status": "ok",
+        "problem_code": null,
+        "driver": {
+          "inf_name": "oem5.inf",
+          "provider": "Contoso",
+          "version": "10.0.26100.1",
+          "date": "2025-06-01",
+          "signer": "whql"
+        }
+      },
+      {
+        "id": "FAKE\\SYSTEM\\0009",
+        "name": "Intel Management Engine Interface",
+        "manufacturer": null,
+        "category": "system",
+        "class_name": "System",
+        "hardware_ids": [
+          "FAKE\\VEN_DE7E&DEV_0009"
+        ],
+        "status": "ok",
+        "problem_code": null,
+        "driver": {
+          "inf_name": "oem9.inf",
+          "provider": "Contoso",
+          "version": "10.0.26100.1",
+          "date": "2025-06-01",
+          "signer": "whql"
+        }
+      },
+      {
+        "id": "FAKE\\SYSTEM\\0016",
+        "name": "Intel SMBus Controller",
+        "manufacturer": null,
+        "category": "system",
+        "class_name": "System",
+        "hardware_ids": [
+          "FAKE\\VEN_DE7E&DEV_0010"
+        ],
+        "status": "ok",
+        "problem_code": null,
+        "driver": {
+          "inf_name": "oem16.inf",
+          "provider": "Contoso",
+          "version": "10.0.26100.1",
+          "date": "2025-06-01",
+          "signer": "whql"
+        }
+      },
+      {
+        "id": "FAKE\\SYSTEM\\0003",
+        "name": "Intel Serial IO I2C Host Controller",
+        "manufacturer": null,
+        "category": "system",
+        "class_name": "System",
+        "hardware_ids": [
+          "FAKE\\VEN_DE7E&DEV_0003"
+        ],
+        "status": "ok",
+        "problem_code": null,
+        "driver": {
+          "inf_name": "oem3.inf",
+          "provider": "Intel",
+          "version": "30.100.2031.2",
+          "date": "2023-05-02",
+          "signer": "whql"
+        }
+      },
+      {
+        "id": "FAKE\\STORAGE\\0007",
+        "name": "Samsung SSD 990 PRO 2TB",
+        "manufacturer": null,
+        "category": "storage",
+        "class_name": "DiskDrive",
+        "hardware_ids": [
+          "FAKE\\VEN_DE7E&DEV_0007"
+        ],
+        "status": "ok",
+        "problem_code": null,
+        "driver": {
+          "inf_name": "oem7.inf",
+          "provider": "Contoso",
+          "version": "10.0.26100.1",
+          "date": "2025-06-01",
+          "signer": "whql"
+        }
+      },
+      {
+        "id": "FAKE\\STORAGE\\0018",
+        "name": "Standard NVM Express Controller",
+        "manufacturer": null,
+        "category": "storage",
+        "class_name": "DiskDrive",
+        "hardware_ids": [
+          "FAKE\\VEN_DE7E&DEV_0012"
+        ],
+        "status": "ok",
+        "problem_code": null,
+        "driver": {
+          "inf_name": "oem18.inf",
+          "provider": "Contoso",
+          "version": "10.0.26100.1",
+          "date": "2025-06-01",
+          "signer": "whql"
+        }
+      },
+      {
+        "id": "FAKE\\USB\\0010",
+        "name": "USB Root Hub (USB 3.0)",
+        "manufacturer": null,
+        "category": "usb",
+        "class_name": "USB",
+        "hardware_ids": [
+          "FAKE\\VEN_DE7E&DEV_000A"
+        ],
+        "status": "ok",
+        "problem_code": null,
+        "driver": {
+          "inf_name": "oem10.inf",
+          "provider": "Contoso",
+          "version": "10.0.26100.1",
+          "date": "2025-06-01",
+          "signer": "whql"
+        }
+      },
+      {
+        "id": "FAKE\\BLUETOOTH\\0013",
+        "name": "Intel Wireless Bluetooth",
+        "manufacturer": null,
+        "category": "bluetooth",
+        "class_name": "Bluetooth",
+        "hardware_ids": [
+          "FAKE\\VEN_DE7E&DEV_000D"
+        ],
+        "status": "ok",
+        "problem_code": null,
+        "driver": {
+          "inf_name": "oem13.inf",
+          "provider": "Contoso",
+          "version": "10.0.26100.1",
+          "date": "2025-06-01",
+          "signer": "whql"
+        }
+      },
+      {
+        "id": "FAKE\\INPUT\\0006",
+        "name": "Logitech USB Receiver",
+        "manufacturer": null,
+        "category": "input",
+        "class_name": "HIDClass",
+        "hardware_ids": [
+          "FAKE\\VEN_DE7E&DEV_0006"
+        ],
+        "status": "ok",
+        "problem_code": null,
+        "driver": {
+          "inf_name": "oem6.inf",
+          "provider": "Contoso",
+          "version": "10.0.26100.1",
+          "date": "2025-06-01",
+          "signer": "whql"
+        }
+      },
+      {
+        "id": "FAKE\\INPUT\\0011",
+        "name": "Synaptics Precision Touchpad",
+        "manufacturer": null,
+        "category": "input",
+        "class_name": "HIDClass",
+        "hardware_ids": [
+          "FAKE\\VEN_DE7E&DEV_000B"
+        ],
+        "status": "ok",
+        "problem_code": null,
+        "driver": {
+          "inf_name": "oem11.inf",
+          "provider": "Contoso",
+          "version": "10.0.26100.1",
+          "date": "2025-06-01",
+          "signer": "whql"
+        }
+      },
+      {
+        "id": "FAKE\\PRINTERS\\0014",
+        "name": "HP DeskJet 2700 series",
+        "manufacturer": null,
+        "category": "printers",
+        "class_name": "Printer",
+        "hardware_ids": [
+          "FAKE\\VEN_DE7E&DEV_000E"
+        ],
+        "status": "ok",
+        "problem_code": null,
+        "driver": {
+          "inf_name": "oem14.inf",
+          "provider": "Contoso",
+          "version": "10.0.26100.1",
+          "date": "2025-06-01",
+          "signer": "whql"
+        }
+      },
+      {
+        "id": "FAKE\\PRINTERS\\0017",
+        "name": "Microsoft Print to PDF",
+        "manufacturer": null,
+        "category": "printers",
+        "class_name": "Printer",
+        "hardware_ids": [
+          "FAKE\\VEN_DE7E&DEV_0011"
+        ],
+        "status": "ok",
+        "problem_code": null,
+        "driver": {
+          "inf_name": "oem17.inf",
+          "provider": "Contoso",
+          "version": "10.0.26100.1",
+          "date": "2025-06-01",
+          "signer": "whql"
+        }
+      },
+      {
+        "id": "FAKE\\SENSORS\\0004",
+        "name": "Fingerprint reader (Goodix)",
+        "manufacturer": null,
+        "category": "sensors",
+        "class_name": "Biometric",
+        "hardware_ids": [
+          "FAKE\\VEN_DE7E&DEV_0004"
+        ],
+        "status": "needs_driver",
+        "problem_code": null,
+        "driver": null
+      },
+      {
+        "id": "FAKE\\SENSORS\\0012",
+        "name": "Integrated Webcam",
+        "manufacturer": null,
+        "category": "sensors",
+        "class_name": "Sensor",
+        "hardware_ids": [
+          "FAKE\\VEN_DE7E&DEV_000C"
+        ],
+        "status": "ok",
+        "problem_code": null,
+        "driver": {
+          "inf_name": "oem12.inf",
+          "provider": "Contoso",
+          "version": "10.0.26100.1",
+          "date": "2025-06-01",
+          "signer": "whql"
+        }
+      }
+    ]
+  }
+}

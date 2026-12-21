@@ -1,0 +1,18 @@
+5 updates · 1.0 GB
+
+Display
+  NVIDIA GeForce RTX 4070                 566.36 → 581.42                  912 MB  wu:de7e0000-0000-4000-8000-000000000000:200
+
+Network
+  Intel Wi-Fi 6E AX211                    23.30.0.6 → 23.110.0.4            38 MB  wu:de7e0000-0000-4000-8000-000000000001:200
+
+Audio
+  Realtek High Definition Audio           6.0.9549.1 → 6.0.9733.1           64 MB  wu:de7e0000-0000-4000-8000-000000000002:200
+
+System
+  Intel Serial IO I2C Host Controller     30.100.2031.2 → 30.100.2237.20     2 MB  wu:de7e0000-0000-4000-8000-000000000003:200
+
+Sensors
+  Fingerprint reader (Goodix)             none → 3.12.804.1                  9 MB  pack:fake-pack-4
+
+Install all: detent install --all

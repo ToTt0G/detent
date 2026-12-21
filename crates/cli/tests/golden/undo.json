@@ -1,0 +1,31 @@
+{
+  "schema_version": 1,
+  "kind": "undo",
+  "backend": "fake:prototype",
+  "untrusted_fields": [
+    "data.items[].device_name",
+    "data.items[].driver.provider",
+    "data.items[].message"
+  ],
+  "data": {
+    "entry": 1,
+    "items": [
+      {
+        "device_id": "FAKE\\SYSTEM\\0005",
+        "device_name": "Intel Core i7-13700H",
+        "succeeded": true,
+        "method": "di_rollback_driver",
+        "driver": {
+          "inf_name": "oem5.inf",
+          "provider": "Contoso",
+          "version": "10.0.22621.1",
+          "date": "2024-03-15",
+          "signer": "whql"
+        },
+        "message": null,
+        "reboot_required": false
+      }
+    ],
+    "reboot_required": false
+  }
+}
