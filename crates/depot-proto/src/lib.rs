@@ -143,6 +143,8 @@ pub enum UpstreamKind {
     Hp,
     /// Lenovo update catalogs.
     Lenovo,
+    /// ASUS support-site driver lists.
+    Asus,
 }
 
 /// Where an offer's files are.

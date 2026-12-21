@@ -40,7 +40,7 @@ pub const TEMPLATE: &str = r#"# Detent depot settings. Every key is optional; th
 # seed_ratio = 1.0
 # peer_port = 8741
 
-# Upstreams: sdio, catalog, nvidia, amd, intel, dell, hp, lenovo.
+# Upstreams: sdio, catalog, nvidia, amd, intel, dell, hp, lenovo, asus.
 #
 # Some vendors' terms (Intel's, for example) don't allow copies of their
 # downloads on another server; NVIDIA's allow one private copy. A depot is
@@ -55,7 +55,7 @@ pub const TEMPLATE: &str = r#"# Detent depot settings. Every key is optional; th
 "#;
 
 /// Every upstream, in the order the status page lists them.
-pub const ALL_UPSTREAMS: [UpstreamKind; 8] = [
+pub const ALL_UPSTREAMS: [UpstreamKind; 9] = [
     UpstreamKind::Sdio,
     UpstreamKind::Catalog,
     UpstreamKind::Nvidia,
@@ -64,6 +64,7 @@ pub const ALL_UPSTREAMS: [UpstreamKind; 8] = [
     UpstreamKind::Dell,
     UpstreamKind::Hp,
     UpstreamKind::Lenovo,
+    UpstreamKind::Asus,
 ];
 
 /// The depot's settings.
@@ -363,6 +364,7 @@ pub fn upstream_name(upstream: UpstreamKind) -> &'static str {
         UpstreamKind::Dell => "dell",
         UpstreamKind::Hp => "hp",
         UpstreamKind::Lenovo => "lenovo",
+        UpstreamKind::Asus => "asus",
     }
 }
 

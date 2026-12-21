@@ -26,7 +26,7 @@
 //! match rank, date and version), the first one wins. Candidates are
 //! ordered so that the first is the one the PC would prefer: Microsoft
 //! Update Catalog, then the device vendor's own upstreams (NVIDIA, AMD,
-//! Intel, Dell, HP, Lenovo), then SDIO packs; among SDIO offers, the lower
+//! Intel, Dell, HP, Lenovo, ASUS), then SDIO packs; among SDIO offers, the lower
 //! `score_hint` (SDIO's own score, lower is better) first; then by offer id,
 //! so the result is stable.
 //!
@@ -164,7 +164,8 @@ fn upstream_order(u: UpstreamKind) -> u8 {
         UpstreamKind::Dell => 4,
         UpstreamKind::Hp => 5,
         UpstreamKind::Lenovo => 6,
-        UpstreamKind::Sdio => 7,
+        UpstreamKind::Asus => 7,
+        UpstreamKind::Sdio => 8,
     }
 }
 
