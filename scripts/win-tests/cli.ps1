@@ -1,8 +1,8 @@
-# Read-only checks for detent.exe on a real Windows PC (WORKPLAN §4).
+# Read-only checks for detent.exe on a real Windows PC (WORKPLAN section 4).
 #
 # Fake-data commands, the real device inventory (detent-wu), the Windows
 # Update search, history, read-only MCP over stdio, and that installs are
-# refused while the helper isn't connected. Installs nothing, rolls nothing
+# refused when detent-helper.exe isn't next to detent.exe. Installs nothing, rolls nothing
 # back, changes no settings, needs no admin rights. Run in a normal PowerShell:
 #
 #   mkdir C:\detent-test\cli -Force; cd C:\detent-test\cli
@@ -104,8 +104,9 @@ $r = Detent @('history', '--json')
 $h = $null; try { $h = $r.out | ConvertFrom-Json } catch {}
 Check 'history --json: exit 0, history document' ($r.code -eq 0 -and $h.kind -eq 'history') "($($r.code), $($h.data.entries.Count) entries)"
 
-# 5. Installing must not be possible from this build (no helper client yet),
-#    and must fail cleanly. The id is a made-up one; nothing is installed.
+# 5. This folder has no detent-helper.exe, so installing must fail cleanly
+#    (exit 6) before anything starts. Nothing is installed. The helper path
+#    itself is tested by cli-helper.ps1 in its own folder.
 $r = Detent @('install', '--all', '--json')
 $e = $null; try { $e = ($r.out -split "`r?`n" | Where-Object { $_ })[-1] | ConvertFrom-Json } catch {}  # JSON lines: the last line is the result or error
 Check 'install --all: refused, exit 6 (unavailable) or 0 (nothing offered)' (($r.code -eq 6 -and $e.data.error -eq 'unavailable') -or ($r.code -eq 0)) "($($r.code)) $($e.data.message)"
