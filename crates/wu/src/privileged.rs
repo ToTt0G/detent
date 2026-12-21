@@ -15,26 +15,28 @@ use windows::{
     Win32::{
         Devices::DeviceAndDriverInstallation::{DiRollbackDriver, ROLLBACK_FLAG_NO_UI},
         Foundation::{
-            ERROR_DISK_FULL, ERROR_SERVICE_DISABLED, ERROR_SUCCESS, VARIANT_FALSE, VARIANT_TRUE,
+            ERROR_DISK_FULL, ERROR_SERVICE_DISABLED, ERROR_SUCCESS, FreeLibrary, HMODULE,
+            VARIANT_FALSE, VARIANT_TRUE,
         },
         System::{
             Com::{
                 CLSCTX_INPROC_SERVER, CoCreateInstance, CoSetProxyBlanket, CoTaskMemFree,
                 EOAC_NONE, RPC_C_AUTHN_LEVEL_CALL, RPC_C_IMP_LEVEL_IMPERSONATE,
             },
+            LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW},
             Restore::{
                 APPLICATION_INSTALL, BEGIN_SYSTEM_CHANGE, DEVICE_DRIVER_INSTALL, END_SYSTEM_CHANGE,
-                RESTOREPOINTINFOW, SRSetRestorePointW, STATEMGRSTATUS,
+                RESTOREPOINTINFOW, STATEMGRSTATUS,
             },
             UpdateAgent::IUpdateInstaller2,
             Variant::{VARIANT, VariantClear, VariantToStringAlloc},
             Wmi::{
                 IWbemClassObject, IWbemLocator, WBEM_FLAG_FORWARD_ONLY,
-                WBEM_FLAG_RETURN_IMMEDIATELY, WBEM_INFINITE, WbemLocator,
+                WBEM_FLAG_RETURN_IMMEDIATELY, WbemLocator,
             },
         },
     },
-    core::{BOOL, BSTR, Interface, PCWSTR, w},
+    core::{BOOL, BSTR, HRESULT, Interface, PCWSTR, s, w},
 };
 
 use crate::{
@@ -161,10 +163,65 @@ pub(crate) fn set_hidden(update: &UpdateId, revision: u32, hidden: bool) -> Resu
         .map_err(failure("hiding the update"))
 }
 
+/// Dynamically loaded `SRSetRestorePointW` from `%SystemRoot%\System32\srclient.dll`.
+/// Linking it at load time would prevent the helper from starting on Windows
+/// Server SKUs where `srclient.dll` is absent.
+struct SrClient {
+    module: HMODULE,
+    set_restore_point:
+        unsafe extern "system" fn(*const RESTOREPOINTINFOW, *mut STATEMGRSTATUS) -> BOOL,
+}
+
+impl Drop for SrClient {
+    fn drop(&mut self) {
+        // SAFETY: `self.module` was loaded by LoadLibraryExW and is freed once.
+        let _ = unsafe { FreeLibrary(self.module) };
+    }
+}
+
+impl SrClient {
+    fn load() -> Option<Self> {
+        // SAFETY: loads only from System32 (never the application or current
+        // directory); balanced by FreeLibrary on drop.
+        let module =
+            unsafe { LoadLibraryExW(w!("srclient.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32) }
+                .ok()?;
+        // SAFETY: `module` is valid; the symbol name is a static C string.
+        let Some(sym) = (unsafe { GetProcAddress(module, s!("SRSetRestorePointW")) }) else {
+            // SAFETY: module loaded above, not wrapped in Self yet.
+            let _ = unsafe { FreeLibrary(module) };
+            return None;
+        };
+        // SAFETY: `SRSetRestorePointW` has the exact Win32 ABI signature
+        // `BOOL WINAPI SRSetRestorePointW(PRESTOREPOINTINFOW, PSTATEMGRSTATUS)`.
+        let set_restore_point = unsafe {
+            std::mem::transmute::<
+                unsafe extern "system" fn() -> isize,
+                unsafe extern "system" fn(*const RESTOREPOINTINFOW, *mut STATEMGRSTATUS) -> BOOL,
+            >(sym)
+        };
+        Some(Self {
+            module,
+            set_restore_point,
+        })
+    }
+
+    fn call(&self, info: &RESTOREPOINTINFOW, status: &mut STATEMGRSTATUS) -> BOOL {
+        // SAFETY: `self.module` is loaded for `&self`; both structs are live
+        // and initialized.
+        unsafe { (self.set_restore_point)(info, status) }
+    }
+}
+
 /// Creates one System Restore point for a batch of driver installs, then
 /// confirms through WMI that Windows really made it (Windows silently reuses
 /// a point from the last 24 hours instead).
 pub(crate) fn create_restore_point(description: &str) -> Result<RestorePointStatus, Failure> {
+    let Some(sr) = SrClient::load() else {
+        return Ok(RestorePointStatus::Skipped {
+            reason: "System Restore is not available on this edition of Windows".into(),
+        });
+    };
     let desc = restore_point_description(description);
     let mut text = [0u16; 256];
     for (slot, unit) in text.iter_mut().zip(desc.encode_utf16()) {
@@ -181,8 +238,7 @@ pub(crate) fn create_restore_point(description: &str) -> Result<RestorePointStat
     // a new point. `None`: unknown (WMI unavailable).
     let newest_before = newest_restore_point_wmi().ok();
     let mut status = STATEMGRSTATUS::default();
-    // SAFETY: both structs are fully initialized and live for the call.
-    let ok = unsafe { SRSetRestorePointW(&raw const info, &raw mut status) }.as_bool();
+    let ok = sr.call(&info, &mut status).as_bool();
     let code = status.nStatus;
     let sequence = status.llSequenceNumber;
     if !ok || code != ERROR_SUCCESS {
@@ -203,8 +259,7 @@ pub(crate) fn create_restore_point(description: &str) -> Result<RestorePointStat
     info.dwRestorePtType = APPLICATION_INSTALL;
     info.llSequenceNumber = sequence;
     let mut end_status = STATEMGRSTATUS::default();
-    // SAFETY: as above.
-    let _ = unsafe { SRSetRestorePointW(&raw const info, &raw mut end_status) };
+    let _ = sr.call(&info, &mut end_status);
 
     let Ok(seq) = u32::try_from(sequence) else {
         return Ok(RestorePointStatus::Failed {
@@ -280,13 +335,22 @@ fn system_restore_column(query: &str, column: PCWSTR) -> Result<Vec<String>, Fai
             .map_err(&f)?;
         let mut out = Vec::new();
         // System Restore keeps a few dozen points at most; the cap only
-        // bounds a misbehaving provider.
+        // bounds a misbehaving provider, and a finite timeout stops a wedged
+        // WMI service from hanging the helper forever.
+        const WMI_ROW_TIMEOUT_MS: i32 = 15_000;
+        const WBEM_S_TIMEDOUT: HRESULT = HRESULT(0x0004_0004);
         for _ in 0..4096 {
             let mut row: [Option<IWbemClassObject>; 1] = [None];
             let mut n = 0u32;
-            rows.Next(WBEM_INFINITE, &mut row, &raw mut n)
-                .ok()
-                .map_err(&f)?;
+            let hr = rows.Next(WMI_ROW_TIMEOUT_MS, &mut row, &raw mut n);
+            hr.ok().map_err(&f)?;
+            if hr == WBEM_S_TIMEDOUT {
+                return Err(Failure::new(
+                    FailureKind::ServiceUnavailable,
+                    "checking the restore point: WMI timed out",
+                    true,
+                ));
+            }
             let Some(obj) = row[0].take().filter(|_| n == 1) else {
                 break;
             };

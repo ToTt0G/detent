@@ -160,7 +160,7 @@ fn windows_facts() -> SystemFacts {
         if got == size {
             // RawSMBIOSData: 4 bytes of version info, a u32 length, the table.
             let declared = u32::from_le_bytes([data[4], data[5], data[6], data[7]]) as usize;
-            let table = &data[8..(8 + declared).min(data.len())];
+            let table = &data[8..8usize.saturating_add(declared).min(data.len())];
             let (chassis, manufacturer) = parse_smbios(table);
             facts.chassis_types = chassis;
             facts.manufacturer = manufacturer;

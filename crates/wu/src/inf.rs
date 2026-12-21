@@ -217,7 +217,7 @@ impl Inf {
             let after = &rest[start + 1..];
             let Some(end) = after.find('%') else {
                 out.push_str(&rest[start..]);
-                return out;
+                return truncated(out);
             };
             let key = &after[..end];
             if key.is_empty() {
@@ -310,8 +310,30 @@ pub fn version_info(inf: &Inf) -> VersionInfo {
     }
 }
 
+/// Whether `stem` (a name up to its first `.`) is a DOS reserved device name
+/// Win32 opens instead of a file (`CON`, `PRN`, `AUX`, `NUL`, `COM0`–`COM9`,
+/// `LPT0`–`LPT9`, superscripts ¹²³, `CONIN$`, `CONOUT$`).
+fn is_dos_device(stem: &str) -> bool {
+    let s = stem.trim_end_matches([' ', '.']).to_lowercase();
+    if matches!(
+        s.as_str(),
+        "con" | "prn" | "aux" | "nul" | "conin$" | "conout$"
+    ) {
+        return true;
+    }
+    let Some(rest) = s.strip_prefix("com").or_else(|| s.strip_prefix("lpt")) else {
+        return false;
+    };
+    let mut chars = rest.chars();
+    matches!(
+        (chars.next(), chars.next()),
+        (Some('0'..='9' | '\u{00B9}' | '\u{00B2}' | '\u{00B3}'), None)
+    )
+}
+
 /// `a\b\..\c` style folder text → safe relative components, or `None` if it
-/// tries to leave the package (`..`, a drive, a root).
+/// tries to leave the package (`..`, a drive, a root, a DOS device name,
+/// wildcards or control characters).
 fn safe_components(s: &str) -> Option<Vec<String>> {
     let mut out = Vec::new();
     for part in s.split(['\\', '/']) {
@@ -319,7 +341,15 @@ fn safe_components(s: &str) -> Option<Vec<String>> {
         match part {
             "" | "." => {}
             ".." => return None,
-            p if p.contains(':') => return None,
+            p if p.len() > 255
+                || p.ends_with('.')
+                || p.chars().any(|c| {
+                    c.is_control() || matches!(c, ':' | '*' | '?' | '"' | '<' | '>' | '|')
+                })
+                || is_dos_device(p.split('.').next().unwrap_or(p)) =>
+            {
+                return None;
+            }
             p => out.push(p.to_owned()),
         }
     }
@@ -329,24 +359,28 @@ fn safe_components(s: &str) -> Option<Vec<String>> {
 /// The files `[SourceDisksFiles]` and `[SourceDisksFiles.amd64]` name, as
 /// package-relative paths (components), joined with their disk's folder
 /// from `[SourceDisksNames(.amd64)]` and the optional subdirectory. Entries
-/// that would leave the package are an error (`Err(name)`): a signed
-/// package never needs them.
+/// that would leave the package, or an INF naming more than
+/// [`MAX_SOURCE_FILES`] files, are an error (`Err(...)`): a signed package
+/// never needs them and failing closed ensures no file is silently omitted
+/// from the catalog hash check.
 pub fn source_files(inf: &Inf) -> Result<Vec<Vec<String>>, String> {
     // Disk id → folder, `.amd64` first; the first line for an id wins.
     let mut disks: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     for sec in ["SourceDisksNames.amd64", "SourceDisksNames"] {
         for l in inf.section(sec) {
             if let Some(k) = l.key.as_deref() {
-                disks.entry(k.trim().to_owned()).or_insert_with(|| {
-                    l.values
-                        .get(3)
-                        .map(|p| inf.substitute(p))
-                        .unwrap_or_default()
-                });
+                disks
+                    .entry(k.trim().to_ascii_lowercase())
+                    .or_insert_with(|| {
+                        l.values
+                            .get(3)
+                            .map(|p| inf.substitute(p))
+                            .unwrap_or_default()
+                    });
             }
         }
     }
-    let disk_path = |id: &str| disks.get(id).cloned();
+    let disk_path = |id: &str| disks.get(&id.to_ascii_lowercase()).cloned();
     let mut seen = std::collections::HashSet::new();
     let mut out: Vec<Vec<String>> = Vec::new();
     for sec in ["SourceDisksFiles", "SourceDisksFiles.amd64"] {
@@ -369,10 +403,12 @@ pub fn source_files(inf: &Inf) -> Result<Vec<Vec<String>>, String> {
             }
             path.extend(file);
             if seen.insert(path.join("\\").to_ascii_lowercase()) {
+                if out.len() >= MAX_SOURCE_FILES {
+                    return Err(format!(
+                        "too many source files (more than {MAX_SOURCE_FILES})"
+                    ));
+                }
                 out.push(path);
-            }
-            if out.len() >= MAX_SOURCE_FILES {
-                return Ok(out);
             }
         }
     }
@@ -396,6 +432,23 @@ pub struct PackageMembers {
     pub missing: Vec<String>,
 }
 
+/// Whether `m` is a Windows reparse point (junction, mount point, symlink,
+/// etc.). Always `false` off Windows, where `file_type().is_symlink()` covers
+/// links.
+fn is_reparse_point(m: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = m;
+        false
+    }
+}
+
 /// The files of an extracted package that must hash into its catalog:
 /// the INF itself and every file its `[SourceDisksFiles]` name that exists
 /// below the INF's folder. Fails if the INF names no catalog, the catalog
@@ -406,7 +459,11 @@ pub fn package_members(inf_path: &std::path::Path) -> Result<PackageMembers, Str
     // package's own.
     let meta =
         std::fs::symlink_metadata(inf_path).map_err(|e| format!("{}: {e}", inf_path.display()))?;
-    if !meta.is_file() || meta.len() > MAX_INF_BYTES as u64 {
+    if meta.file_type().is_symlink()
+        || is_reparse_point(&meta)
+        || !meta.is_file()
+        || meta.len() > MAX_INF_BYTES as u64
+    {
         return Err(format!("{} is not a usable INF file", inf_path.display()));
     }
     let bytes = std::fs::read(inf_path).map_err(|e| format!("{}: {e}", inf_path.display()))?;
@@ -423,7 +480,7 @@ pub fn package_members(inf_path: &std::path::Path) -> Result<PackageMembers, Str
         .ok_or_else(|| format!("the catalog {catalog_name} is not in the package"))?;
     let mut members = vec![inf_path.to_path_buf()];
     let mut missing = Vec::new();
-    for rel in source_files(&inf).map_err(|n| format!("{n:?} would leave the package"))? {
+    for rel in source_files(&inf).map_err(|n| format!("invalid source files entry: {n}"))? {
         match plain_file(dir, &rel)? {
             None => missing.push(rel.join("\\")),
             Some(path) => members.push(path),
@@ -443,11 +500,17 @@ fn plain_file(dir: &std::path::Path, rel: &[String]) -> Result<Option<std::path:
     let mut path = dir.to_path_buf();
     for (i, c) in rel.iter().enumerate() {
         path.push(c);
-        let Ok(m) = std::fs::symlink_metadata(&path) else {
-            return Ok(None);
+        let m = match std::fs::symlink_metadata(&path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(format!("{}: {e}", rel.join("\\"))),
         };
         let leaf = i + 1 == rel.len();
-        if m.file_type().is_symlink() || (leaf && !m.is_file()) || (!leaf && !m.is_dir()) {
+        if m.file_type().is_symlink()
+            || is_reparse_point(&m)
+            || (leaf && !m.is_file())
+            || (!leaf && !m.is_dir())
+        {
             return Err(format!("{} is not a regular file", rel.join("\\")));
         }
     }
@@ -556,6 +619,29 @@ DiskName = "SteelSeries ""Disk"""
         assert_eq!(source_files(&inf), Err("evil.sys".into()));
         let inf = Inf::parse("[SourceDisksFiles]\nC:\\evil.sys=1\n");
         assert!(source_files(&inf).is_err());
+        // DOS reserved device names and ADS are refused.
+        for bad in ["NUL=1", "CON.sys=1", "COM1=1", "a:stream=1", "bad.=1"] {
+            let inf = Inf::parse(&format!("[SourceDisksFiles]\n{bad}\n"));
+            assert!(source_files(&inf).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn source_files_fails_closed_above_cap() {
+        let mut text = String::from("[SourceDisksFiles]\n");
+        for i in 0..=MAX_SOURCE_FILES {
+            text.push_str(&format!("f{i}.sys=1\n"));
+        }
+        let inf = Inf::parse(&text);
+        let err = source_files(&inf).unwrap_err();
+        assert!(err.contains("too many source files"), "{err}");
+    }
+
+    #[test]
+    fn substitute_truncates_unmatched_percent() {
+        let inf = Inf::parse("");
+        let long = format!("%{}", "a".repeat(MAX_SUBSTITUTED + 500));
+        assert_eq!(inf.substitute(&long).len(), MAX_SUBSTITUTED);
     }
 
     #[test]

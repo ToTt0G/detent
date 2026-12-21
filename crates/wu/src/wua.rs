@@ -191,11 +191,13 @@ pub(crate) fn search(
             let _ = woken.recv_timeout(POLL);
             match aborted {
                 None if is_cancelled() => {
-                    job.RequestAbort().map_err(failure(what))?;
+                    // Best-effort abort: the job may have finished just before
+                    // this call; record aborted so we still return Cancelled.
+                    let _ = job.RequestAbort();
                     aborted = Some((std::time::Instant::now(), false));
                 }
                 None if started.elapsed() > SEARCH_DEADLINE => {
-                    job.RequestAbort().map_err(failure(what))?;
+                    let _ = job.RequestAbort();
                     aborted = Some((std::time::Instant::now(), true));
                 }
                 // WUA ignored the abort: give up on the job (the guard
@@ -616,11 +618,14 @@ fn download(
             let _ = job.CleanUp();
         }));
         let mut pending: Vec<usize> = (0..keys.len()).collect();
-        let mut aborted = false;
+        let mut aborted: Option<Instant> = None;
         loop {
             let _ = woken.recv_timeout(POLL);
             while let Ok(r) = rx.try_recv() {
-                if keys.contains(&r.key) && waiters.by_key.contains_key(&r.key) {
+                // Never attach a fresh waiter to a job already being aborted:
+                // queue it for the next job instead.
+                if aborted.is_none() && keys.contains(&r.key) && waiters.by_key.contains_key(&r.key)
+                {
                     waiters.add(r);
                 } else {
                     later.push(r);
@@ -663,10 +668,19 @@ fn download(
                 break;
             }
             // Abort only when nobody is waiting for anything left in the job;
-            // otherwise a dropped caller just stops being told.
-            if !aborted && waiters.all_gone(pending.iter().map(|&i| &keys[i])) {
-                job.RequestAbort().map_err(&f)?;
-                aborted = true;
+            // otherwise a dropped caller just stops being told. Give WUA at
+            // most ABORT_GRACE to stop so a stuck abort can never deadlock
+            // the download worker thread.
+            match aborted {
+                None if waiters.all_gone(pending.iter().map(|&i| &keys[i])) => {
+                    let _ = job.RequestAbort();
+                    aborted = Some(Instant::now());
+                }
+                Some(at) if at.elapsed() > ABORT_GRACE => {
+                    drop(guard);
+                    return Err(cancelled());
+                }
+                _ => {}
             }
         }
         guard.disarm();

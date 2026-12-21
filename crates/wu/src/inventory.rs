@@ -330,7 +330,7 @@ impl SignerCache {
 }
 
 /// `%windir%\INF`, from the system (not the environment, which a caller controls).
-fn windows_inf_dir() -> Option<String> {
+pub(crate) fn windows_inf_dir() -> Option<String> {
     let mut buf = [0u16; 512];
     // SAFETY: the buffer is live and its length is passed by the wrapper.
     let n = unsafe { GetSystemWindowsDirectoryW(Some(&mut buf)) };
@@ -348,8 +348,9 @@ fn verify_inf(path: &str) -> Option<u32> {
     // SAFETY: `wide` and `info` (cbSize set) outlive the call; no alternate platform.
     let ok = unsafe { SetupVerifyInfFileW(&wide, None, &raw mut info) };
     // On failure Windows may still fill SignerScore (e.g. UNSIGNED); trust it
-    // only when set, otherwise report "unknown" by returning None.
-    if ok.as_bool() || info.SignerScore != 0 {
+    // only for non-Microsoft scores when verification itself failed, so a
+    // failed verification can never report WHQL or Inbox.
+    if ok.as_bool() || info.SignerScore >= crate::parse::signer_score::AUTHENTICODE {
         Some(info.SignerScore)
     } else {
         None

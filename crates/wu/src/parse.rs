@@ -291,16 +291,12 @@ pub fn is_oem_inf(name: &str) -> bool {
 // HRESULTs
 // ---------------------------------------------------------------------------
 
-/// SetupAPI's own error codes (`0xE000_0xxx`, e.g. `ERROR_NO_SUCH_DEVINST`
-/// = `0xE000020B`) as the `HRESULT_FROM_SETUPAPI` form (`0x800F_0xxx`).
-///
-/// `windows::core::Error::from_win32` keeps a last-error value whose top bit
-/// is set unchanged, so a failed `SetupDi*`/`Di*` call reports the raw
-/// `0xE000_0xxx` value; every match on SetupAPI errors must see it through
-/// this. Other values are returned as they are.
+/// `SetupDi*` / `Di*` errors (`0xE000_0xxx`) as `HRESULT_FROM_SETUPAPI`
+/// (`0x800F_0xxx`). Non-SetupAPI codes (such as C++/CLR exceptions `0xE06D…`)
+/// are left untouched.
 #[must_use]
 pub const fn setupapi_hresult(hr: u32) -> u32 {
-    if hr & 0xE000_0000 == 0xE000_0000 {
+    if hr & 0xFFFF_0000 == 0xE000_0000 {
         (hr & 0xFFFF) | 0x800F_0000
     } else {
         hr
@@ -953,6 +949,9 @@ mod tests {
         assert_eq!(k(0xE000_0247), FailureKind::Install);
         assert_eq!(setupapi_hresult(0xE000_020B), 0x800F_020B);
         assert_eq!(setupapi_hresult(0x8007_0005), 0x8007_0005);
+        // Non-SetupAPI 0xE0xx codes (e.g. MSVC C++ exception) are not mangled.
+        assert_eq!(setupapi_hresult(0xE06D_7363), 0xE06D_7363);
+        assert_eq!(k(0xE06D_7363), FailureKind::Other);
         assert!(
             classify_hresult("x", 0xE000_0219)
                 .message

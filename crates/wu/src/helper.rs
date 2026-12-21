@@ -42,7 +42,7 @@
 //! [`FailureKind::Install`]: detent_core::source::FailureKind::Install
 //! [`FailureKind::ServiceUnavailable`]: detent_core::source::FailureKind::ServiceUnavailable
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use detent_core::{
     device::{Device, InstalledDriver, SignerClass},
@@ -235,5 +235,31 @@ pub fn driver_store_inf(published_inf: String) -> BoxFuture<'static, Result<Path
     {
         drop(published_inf);
         crate::needs_windows()
+    }
+}
+
+/// Who signed an executable (embedded Authenticode signature), read from the
+/// leaf certificate after Windows' `WinVerifyTrust` accepted the chain.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ExeSigner {
+    /// Leaf certificate Common Name (`CN`).
+    pub subject_cn: String,
+    /// Leaf certificate Organization (`O`).
+    pub subject_o: String,
+    /// Issuing CA Common Name (`CN`), if present in the chain.
+    pub issuer_cn: String,
+}
+
+/// Verifies the embedded Authenticode signature of `path` with Windows'
+/// `WinVerifyTrust` (`WINTRUST_ACTION_GENERIC_VERIFY_V2`, whole-chain
+/// revocation check, no UI) and returns the verified leaf signer. Blocking;
+/// needs no admin rights.
+pub fn verify_exe_signer(path: &Path) -> Result<ExeSigner, String> {
+    #[cfg(windows)]
+    return crate::package::verify_exe_signer(path);
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        Err("Authenticode verification needs Windows".into())
     }
 }
