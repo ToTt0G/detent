@@ -80,15 +80,22 @@ if ($nv) {
     $r = $o | ConvertFrom-Json
     Result 'verify: NVIDIA display driver in the store passes' ($r.ok -eq $true) "($o)"
     Result 'verify: NVIDIA signer is WHQL (from the certificate)' ($r.signer -eq 'whql') "($($r.signer))"
+    Write-Host "  NVIDIA: $($r.members) files checked, $(@($r.missing).Count) named by the INF but not in the package"
 } else { Result 'verify: NVIDIA package found in the store' $false }
-# A few small third-party packages (oem INFs), smallest first.
+# A few small third-party packages, smallest first: only packages whose INF
+# names a catalog that is in the folder (inbox INFs have none; they are
+# signed through the system catalogs instead).
 $small = Get-ChildItem $repo -Directory | ForEach-Object {
     $inf = Get-ChildItem $_.FullName -Filter *.inf -File | Select-Object -First 1
     if ($inf) {
-        $size = (Get-ChildItem $_.FullName -Recurse -File | Measure-Object Length -Sum).Sum
-        [pscustomobject]@{ Dir = $_.FullName; Inf = $inf.FullName; Size = $size }
+        $cat = Select-String -Path $inf.FullName -Pattern '^\s*CatalogFile(\.NTamd64)?\s*=\s*([^;\s]+)' -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($cat -and (Test-Path (Join-Path $_.FullName $cat.Matches[0].Groups[2].Value))) {
+            $size = (Get-ChildItem $_.FullName -Recurse -File | Measure-Object Length -Sum).Sum
+            [pscustomobject]@{ Dir = $_.FullName; Inf = $inf.FullName; Size = $size }
+        }
     }
-} | Where-Object { $_.Dir -notmatch '\\(nv_|c_|machine|usb\.|net)' } | Sort-Object Size | Select-Object -First 40
+} | Where-Object { $_.Dir -notmatch '\\nv_' } | Sort-Object Size | Select-Object -First 40
+Write-Host "  third-party store packages with a catalog: $(@($small).Count) (checking up to 8)"
 $checked = 0; $passed = 0; $tamperDir = $null
 foreach ($p in $small) {
     $o = .\pkg-check.exe verify $p.Inf

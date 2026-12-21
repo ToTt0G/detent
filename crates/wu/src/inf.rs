@@ -152,7 +152,11 @@ impl Inf {
     #[must_use]
     pub fn value(&self, section: &str, key: &str) -> Option<String> {
         self.section(section)
-            .find(|l| l.key.as_deref().is_some_and(|k| k.eq_ignore_ascii_case(key)))
+            .find(|l| {
+                l.key
+                    .as_deref()
+                    .is_some_and(|k| k.eq_ignore_ascii_case(key))
+            })
             .and_then(|l| l.values.first())
             .map(|v| self.substitute(v))
     }
@@ -161,7 +165,11 @@ impl Inf {
     #[must_use]
     pub fn values(&self, section: &str, key: &str) -> Option<Vec<String>> {
         self.section(section)
-            .find(|l| l.key.as_deref().is_some_and(|k| k.eq_ignore_ascii_case(key)))
+            .find(|l| {
+                l.key
+                    .as_deref()
+                    .is_some_and(|k| k.eq_ignore_ascii_case(key))
+            })
             .map(|l| l.values.iter().map(|v| self.substitute(v)).collect())
     }
 
@@ -208,7 +216,11 @@ impl Inf {
                     }
                 })
                 .flat_map(|(_, l)| l.iter())
-                .find(|l| l.key.as_deref().is_some_and(|k| k.eq_ignore_ascii_case(key)))
+                .find(|l| {
+                    l.key
+                        .as_deref()
+                        .is_some_and(|k| k.eq_ignore_ascii_case(key))
+                })
                 .and_then(|l| l.values.first().cloned())
         };
         find(true).or_else(|| find(false))
@@ -299,7 +311,12 @@ pub fn source_files(inf: &Inf) -> Result<Vec<Vec<String>>, String> {
             .find_map(|sec| {
                 inf.section(sec)
                     .find(|l| l.key.as_deref().is_some_and(|k| k.trim() == id))
-                    .map(|l| l.values.get(3).map(|p| inf.substitute(p)).unwrap_or_default())
+                    .map(|l| {
+                        l.values
+                            .get(3)
+                            .map(|p| inf.substitute(p))
+                            .unwrap_or_default()
+                    })
             })
     };
     let mut out: Vec<Vec<String>> = Vec::new();
@@ -309,7 +326,11 @@ pub fn source_files(inf: &Inf) -> Result<Vec<Vec<String>>, String> {
                 continue;
             };
             let disk = l.values.first().map_or("", |s| s.as_str()).trim();
-            let sub = l.values.get(1).map(|s| inf.substitute(s)).unwrap_or_default();
+            let sub = l
+                .values
+                .get(1)
+                .map(|s| inf.substitute(s))
+                .unwrap_or_default();
             let folder = disk_path(disk).unwrap_or_default();
             let mut path = safe_components(&folder).ok_or_else(|| name.clone())?;
             path.extend(safe_components(&sub).ok_or_else(|| name.clone())?);
@@ -319,8 +340,7 @@ pub fn source_files(inf: &Inf) -> Result<Vec<Vec<String>>, String> {
             }
             path.extend(file);
             if !out.iter().any(|p| {
-                p.len() == path.len()
-                    && p.iter().zip(&path).all(|(a, b)| a.eq_ignore_ascii_case(b))
+                p.len() == path.len() && p.iter().zip(&path).all(|(a, b)| a.eq_ignore_ascii_case(b))
             }) {
                 out.push(path);
             }
@@ -332,13 +352,29 @@ pub fn source_files(inf: &Inf) -> Result<Vec<Vec<String>>, String> {
     Ok(out)
 }
 
+/// The files of an extracted package that must hash into its catalog
+/// ([`package_members`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackageMembers {
+    /// The catalog the INF names.
+    pub catalog: std::path::PathBuf,
+    /// The INF and every file its `[SourceDisksFiles]` name that is in the
+    /// package.
+    pub members: Vec<std::path::PathBuf>,
+    /// Files the INF names that the package does not contain (relative,
+    /// `\`-separated). Vendors list files for other products or variants
+    /// in one INF (NVIDIA's display INF does); a missing file cannot be
+    /// installed, and if a section Windows installs needs one, Windows
+    /// fails the install. Reported, not fatal.
+    pub missing: Vec<String>,
+}
+
 /// The files of an extracted package that must hash into its catalog:
-/// the INF itself and every file its `[SourceDisksFiles]` name, below the
-/// INF's folder. Returns `(catalog, members)`. Fails if the INF names no
-/// catalog, a file is missing, or a name would leave the package.
-pub fn package_members(
-    inf_path: &std::path::Path,
-) -> Result<(std::path::PathBuf, Vec<std::path::PathBuf>), String> {
+/// the INF itself and every file its `[SourceDisksFiles]` name that exists
+/// below the INF's folder. Fails if the INF names no catalog, the catalog
+/// is missing, a named path is not a regular file, or a name would leave
+/// the package.
+pub fn package_members(inf_path: &std::path::Path) -> Result<PackageMembers, String> {
     let meta = std::fs::metadata(inf_path).map_err(|e| format!("{}: {e}", inf_path.display()))?;
     if !meta.is_file() || meta.len() > MAX_INF_BYTES as u64 {
         return Err(format!("{} is not a usable INF file", inf_path.display()));
@@ -348,26 +384,30 @@ pub fn package_members(
     let dir = inf_path
         .parent()
         .ok_or_else(|| "the INF has no folder".to_owned())?;
-    let catalog_name = version_info(&inf)
-        .catalog
-        .ok_or_else(|| "the INF names no catalog (.cat) file, so it cannot be verified".to_owned())?;
-    let catalog_rel =
-        safe_components(&catalog_name).ok_or_else(|| format!("unsafe catalog name {catalog_name:?}"))?;
+    let catalog_name = version_info(&inf).catalog.ok_or_else(|| {
+        "the INF names no catalog (.cat) file, so it cannot be verified".to_owned()
+    })?;
+    let catalog_rel = safe_components(&catalog_name)
+        .ok_or_else(|| format!("unsafe catalog name {catalog_name:?}"))?;
     let catalog = catalog_rel.iter().fold(dir.to_path_buf(), |p, c| p.join(c));
     if !catalog.is_file() {
         return Err(format!("the catalog {catalog_name} is not in the package"));
     }
     let mut members = vec![inf_path.to_path_buf()];
+    let mut missing = Vec::new();
     for rel in source_files(&inf).map_err(|n| format!("{n:?} would leave the package"))? {
         let path = rel.iter().fold(dir.to_path_buf(), |p, c| p.join(c));
-        let m = std::fs::symlink_metadata(&path)
-            .map_err(|_| format!("{} is named by the INF but missing", rel.join("\\")))?;
-        if !m.is_file() {
-            return Err(format!("{} is not a regular file", rel.join("\\")));
+        match std::fs::symlink_metadata(&path) {
+            Err(_) => missing.push(rel.join("\\")),
+            Ok(m) if m.is_file() => members.push(path),
+            Ok(_) => return Err(format!("{} is not a regular file", rel.join("\\"))),
         }
-        members.push(path);
     }
-    Ok((catalog, members))
+    Ok(PackageMembers {
+        catalog,
+        members,
+        missing,
+    })
 }
 
 /// The INF names (e.g. `oem77.inf`) in `DEVPKEY_Device_ExtendedConfigurationIds`
@@ -486,10 +526,7 @@ DiskName = "SteelSeries ""Disk"""
     #[test]
     fn continuation_lines_join() {
         let inf = Inf::parse("[Version]\nDriverVer = 01/02/2024,\\\n 3.4.5.6\n");
-        assert_eq!(
-            version_info(&inf).version.unwrap().to_string(),
-            "3.4.5.6"
-        );
+        assert_eq!(version_info(&inf).version.unwrap().to_string(), "3.4.5.6");
     }
 
     #[test]
@@ -514,15 +551,29 @@ DiskName = "SteelSeries ""Disk"""
         std::fs::write(dir.join("ssext64.cat"), b"cat").unwrap();
         std::fs::write(dir.join("x64").join("ssext.dll"), b"dll").unwrap();
         std::fs::write(dir.join("docs").join("readme.txt"), b"t").unwrap();
-        let missing = package_members(&dir.join("ext.inf")).unwrap_err();
-        assert!(missing.contains("quoted name.sys"), "{missing}");
+        let p = package_members(&dir.join("ext.inf")).unwrap();
+        assert_eq!(p.missing, vec!["quoted name.sys".to_owned()]);
+        assert_eq!(p.members.len(), 3);
         std::fs::write(dir.join("quoted name.sys"), b"s").unwrap();
-        let (cat, members) = package_members(&dir.join("ext.inf")).unwrap();
-        assert_eq!(cat, dir.join("ssext64.cat"));
-        assert_eq!(members.len(), 4);
-        assert_eq!(members[0], dir.join("ext.inf"));
+        let p = package_members(&dir.join("ext.inf")).unwrap();
+        assert!(p.missing.is_empty());
+        assert_eq!(p.catalog, dir.join("ssext64.cat"));
+        assert_eq!(p.members.len(), 4);
+        assert_eq!(p.members[0], dir.join("ext.inf"));
+        // A named directory is refused.
+        std::fs::remove_file(dir.join("quoted name.sys")).unwrap();
+        std::fs::create_dir(dir.join("quoted name.sys")).unwrap();
+        assert!(
+            package_members(&dir.join("ext.inf"))
+                .unwrap_err()
+                .contains("not a regular file")
+        );
         std::fs::write(dir.join("nocat.inf"), "[Version]\nClass=Net\n").unwrap();
-        assert!(package_members(&dir.join("nocat.inf")).unwrap_err().contains("no catalog"));
+        assert!(
+            package_members(&dir.join("nocat.inf"))
+                .unwrap_err()
+                .contains("no catalog")
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -81,13 +81,17 @@ fn main() {
                     println!("{}", json!({"ok": false, "stage": "members", "error": e}));
                     1
                 }
-                Ok((cat, members)) => {
-                    let n = members.len();
-                    match block_on(detent_wu::helper::verify_package_signature(cat.clone(), members)) {
+                Ok(p) => {
+                    let (cat, n, missing) = (p.catalog.clone(), p.members.len(), p.missing);
+                    match block_on(detent_wu::helper::verify_package_signature(
+                        cat.clone(),
+                        p.members,
+                    )) {
                         Ok(signer) => {
                             println!(
                                 "{}",
-                                json!({"ok": true, "catalog": cat, "members": n, "signer": signer})
+                                json!({"ok": true, "catalog": cat, "members": n,
+                                       "missing": missing, "signer": signer})
                             );
                             0
                         }
