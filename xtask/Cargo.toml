@@ -12,6 +12,9 @@ detent-update.workspace = true
 # The same resvg GPUI uses; no text/fonts/raster features: the icon is shapes only.
 resvg = { version = "0.49", default-features = false }
 minisign = "0.11"
+serde_json.workspace = true
+sha1 = "0.11"
+sha2 = "0.11"
 
 [lints]
 workspace = true
