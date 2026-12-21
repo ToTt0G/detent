@@ -1,0 +1,4 @@
+# Golden outputs and generated JSON schemas are compared byte for byte by
+# the CLI tests: keep LF on every checkout (Windows runners default to CRLF).
+crates/cli/tests/golden/** text eol=lf
+crates/cli/schema/** text eol=lf
