@@ -26,6 +26,12 @@
 //! decides whether it beats the installed one; this source only makes sure
 //! the version, date, provider and match rank it reports are accurate.
 //! Searches are cached for a day and details for a month ([`crate::cache`]).
+//!
+//! Now and then, under load, the catalog answers a search with its page
+//! frame and nothing else ([`parse::UNANSWERED`]). A scan asks once more
+//! after a short wait, then counts that search as no result (logged, not
+//! reported); only a catalog that answers none of a scan's searches is a
+//! failure the person sees.
 
 pub mod parse;
 pub mod products;
@@ -39,6 +45,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
+    time::Duration,
 };
 
 use detent_core::{
@@ -105,6 +112,9 @@ pub struct CatalogConfig {
     /// Requests per scan, all devices together; past it the scan stops with
     /// a soft failure.
     pub max_requests_per_scan: usize,
+    /// How long a scan waits before asking again for a search the catalog
+    /// left unanswered ([`parse::UNANSWERED`]).
+    pub unanswered_retry_after: Duration,
 }
 
 impl CatalogConfig {
@@ -118,6 +128,7 @@ impl CatalogConfig {
             max_searches_per_device: 3,
             max_details_per_device: 8,
             max_requests_per_scan: 800,
+            unanswered_retry_after: Duration::from_millis(1500),
         }
     }
 }
@@ -220,10 +231,14 @@ struct ScanState {
     /// Searches the catalog left unanswered twice (see
     /// [`parse::UNANSWERED`]); each was skipped.
     unanswered: AtomicUsize,
+    /// Searches the catalog answered (from the cache too).
+    answered: AtomicUsize,
+    /// Searches this scan would make at most (0: not known).
+    planned: usize,
 }
 
-/// Searches left unanswered (each after one retry) before the catalog counts
-/// as down for the rest of the scan.
+/// Searches left unanswered (each after one retry), with none answered,
+/// before the catalog counts as failing for the rest of the scan.
 const MAX_UNANSWERED: usize = 4;
 
 impl CatalogSource {
@@ -500,28 +515,40 @@ impl Inner {
         })
     }
 
-    /// A scan's search: an unanswered page is asked for once more, then
-    /// skipped (`None`). Only [`MAX_UNANSWERED`] of those stop the scan;
-    /// a page that is not the catalog's at all stops it at once.
+    /// A scan's search: an unanswered page is asked for once more after
+    /// [`CatalogConfig::unanswered_retry_after`], then skipped (`None`): no
+    /// result for this scan, logged but not reported. The catalog serves
+    /// that page now and then under load, so it is not a failure unless it
+    /// is all the catalog serves: [`MAX_UNANSWERED`] of them (or every
+    /// search the scan has) with none answered stop the scan with one
+    /// failure. A page that is not the catalog's at all stops it at once.
     fn scan_search(
         &self,
         query: &str,
         state: &ScanState,
     ) -> Result<Option<SearchPage>, SourceError> {
-        for _ in 0..2 {
+        for attempt in 0..2 {
+            if attempt > 0 {
+                std::thread::sleep(self.config.unanswered_retry_after);
+            }
             match self.search(query, Some(state)) {
-                Ok(page) => return Ok(Some(page)),
+                Ok(page) => {
+                    state.answered.fetch_add(1, Ordering::Relaxed);
+                    return Ok(Some(page));
+                }
                 Err(SourceError::Unexpected { message, .. })
                     if message.starts_with(parse::UNANSWERED) => {}
                 Err(e) => return Err(e),
             }
         }
         let n = state.unanswered.fetch_add(1, Ordering::Relaxed) + 1;
-        if n >= MAX_UNANSWERED {
+        tracing::info!("{SERVICE}: {} for {query}, twice; skipped", parse::UNANSWERED);
+        let all = n >= MAX_UNANSWERED || (state.planned > 0 && n >= state.planned);
+        if all && state.answered.load(Ordering::Relaxed) == 0 {
             return Err(SourceError::Unexpected {
                 service: SERVICE,
                 message: format!(
-                    "{} for {n} searches in this scan, the last for {query}",
+                    "{} for every search in this scan ({n}, the last for {query})",
                     parse::UNANSWERED
                 ),
             });
@@ -733,7 +760,13 @@ impl Source for CatalogSource {
             .cloned()
             .collect();
         let inner = self.inner.clone();
-        let state = Arc::new(ScanState::default());
+        let state = Arc::new(ScanState {
+            planned: items
+                .iter()
+                .map(|d| queries(d, inner.config.max_searches_per_device).len())
+                .sum(),
+            ..ScanState::default()
+        });
         blocking::stream(
             "detent-catalog",
             items,
@@ -842,6 +875,7 @@ mod tests {
         let mut cfg = CatalogConfig::new(Target::windows_x64(26100));
         cfg.cache = None;
         cfg.staging = staging;
+        cfg.unanswered_retry_after = Duration::ZERO;
         CatalogSource::with_net(cfg, Net::new(t.clone()))
     }
 
@@ -993,6 +1027,72 @@ mod tests {
     }
 
     #[test]
+    fn unanswered_searches_are_no_result_when_others_are_answered() {
+        let t = Arc::new(MapTransport::default());
+        // The id the Realtek details list.
+        let answered = r"HDAUDIO\FUNC_01&VEN_10EC&DEV_0900&SUBSYS_1458A0B4";
+        t.route(
+            "GET",
+            &search_url(answered),
+            200,
+            fixture("mucat/search-realtek-alc1220-gigabyte.html"),
+        );
+        route_details(
+            &t,
+            "mucat/search-realtek-alc1220-gigabyte.html",
+            "mucat/details-realtek.html",
+        );
+        let mut devices = vec![device(&[answered], &[], None)];
+        for i in 0..6 {
+            let id = format!(r"PCI\VEN_1234&DEV_000{i}");
+            t.route(
+                "GET",
+                &search_url(&id),
+                200,
+                fixture("mucat/search-unanswered-braces.html"),
+            );
+            let mut d = device(&[id.as_str()], &[], None);
+            d.instance_id = DeviceInstanceId::new(format!(r"{id}\{i}")).unwrap();
+            devices.push(d);
+        }
+        let mut cfg = CatalogConfig::new(Target::windows_x64(26100));
+        cfg.cache = None;
+        cfg.unanswered_retry_after = Duration::from_millis(30);
+        let src = CatalogSource::with_net(cfg, Net::new(t.clone()));
+        let started = std::time::Instant::now();
+        // The Realtek search is answered at once; the others only after
+        // their waits.
+        let found: Vec<_> = block_on(src.scan(&devices).collect());
+        // The Realtek driver, and no warning for the six skipped searches.
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].is_ok(), "{found:?}");
+        // Each was asked twice, after a wait.
+        let asked = t.requests();
+        assert_eq!(
+            asked.iter().filter(|r| r.url.contains("VEN_1234")).count(),
+            12
+        );
+        assert!(started.elapsed() >= Duration::from_millis(30 * 6 / 2));
+    }
+
+    #[test]
+    fn a_scan_whose_only_search_is_unanswered_reports_it() {
+        let t = Arc::new(MapTransport::default());
+        let id = r"PCI\VEN_1234&DEV_0001";
+        t.route(
+            "GET",
+            &search_url(id),
+            200,
+            fixture("mucat/search-unanswered-braces.html"),
+        );
+        let src = source(&t, None);
+        let found: Vec<_> = block_on(src.scan(&[device(&[id], &[], None)]).collect());
+        assert_eq!(found.len(), 1, "{found:?}");
+        let e = format!("{:?}", found[0].as_ref().unwrap_err());
+        assert!(e.contains("every search in this scan (1,"), "{e}");
+    }
+
+    #[test]
     fn many_unanswered_searches_stop_the_scan_with_one_honest_failure() {
         let t = Arc::new(MapTransport::default());
         let mut devices = Vec::new();
@@ -1013,7 +1113,7 @@ mod tests {
         assert_eq!(found.len(), 1, "{found:?}");
         let e = format!("{:?}", found[0].as_ref().unwrap_err());
         assert!(e.contains("without results"), "{e}");
-        assert!(e.contains("4 searches"), "{e}");
+        assert!(e.contains("every search in this scan (4,"), "{e}");
     }
 
     #[test]
