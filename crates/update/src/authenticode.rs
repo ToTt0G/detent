@@ -193,9 +193,14 @@ mod imp {
 
     fn thumbprint(cert: *const CERT_CONTEXT) -> String {
         // SAFETY: `cert` is valid (see `attr`); pbCertEncoded points to
-        // cbCertEncoded bytes of DER owned by the context.
+        // cbCertEncoded bytes of DER owned by the context. Guard against null
+        // or empty buffers before creating a slice (from_raw_parts forbids null
+        // even for length 0).
         let der = unsafe {
             let c = &*cert;
+            if c.pbCertEncoded.is_null() || c.cbCertEncoded == 0 {
+                return String::new();
+            }
             std::slice::from_raw_parts(c.pbCertEncoded, c.cbCertEncoded as usize)
         };
         hex(&Sha256::digest(der))

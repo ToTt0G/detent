@@ -144,6 +144,146 @@ where
     })))
 }
 
+/// Whether `s` is a plain local absolute Windows path (`X:\...`), with no
+/// `..` / `.` components, UNC (`\\server\share`), device (`\\.\`), verbatim
+/// (`\\?\`), extra colons (alternate data streams), or control characters.
+#[must_use]
+pub fn is_safe_windows_input_path(s: &str) -> bool {
+    let b = s.as_bytes();
+    let drive = b.len() >= 3
+        && b[0].is_ascii_alphabetic()
+        && b[1] == b':'
+        && (b[2] == b'\\' || b[2] == b'/');
+    if !drive || s.len() > 260 {
+        return false;
+    }
+    if s.chars().any(char::is_control) {
+        return false;
+    }
+    if s[2..].contains([':', '*', '?', '"', '<', '>', '|']) {
+        return false;
+    }
+    !s.split(['\\', '/']).any(|part| part == ".." || part == ".")
+}
+
+/// Turns a Windows verbatim drive path `\\?\C:\foo` into `C:\foo`, leaving
+/// `\\?\UNC\...` and all other paths untouched. Velopack's `Update.exe` and
+/// Explorer's `IShellDispatch2::ShellExecute` reject `\\?\` paths.
+#[cfg(any(windows, test))]
+#[must_use]
+pub(crate) fn strip_verbatim_drive(p: &Path) -> PathBuf {
+    let s = p.to_string_lossy();
+    if let Some(rest) = s.strip_prefix(r"\\?\") {
+        let b = rest.as_bytes();
+        if b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\' {
+            return PathBuf::from(rest);
+        }
+    }
+    p.to_path_buf()
+}
+
+/// Whether `path` is strictly inside `base` (case-insensitive per component).
+#[cfg(any(windows, test))]
+#[must_use]
+pub(crate) fn is_under_dir(path: &Path, base: &Path) -> bool {
+    let mut pc = path.components();
+    for bc in base.components() {
+        let Some(c) = pc.next() else {
+            return false;
+        };
+        if !c.as_os_str().eq_ignore_ascii_case(bc.as_os_str()) {
+            return false;
+        }
+    }
+    pc.next().is_some()
+}
+
+fn validate_input_path(path: &Path) -> Result<(), UpdateError> {
+    #[cfg(windows)]
+    {
+        use std::path::{Component, Prefix};
+        let s = path.to_string_lossy();
+        let ok = is_safe_windows_input_path(&s)
+            && path.components().all(|c| match c {
+                Component::Prefix(px) => matches!(px.kind(), Prefix::Disk(_)),
+                Component::RootDir | Component::Normal(_) => true,
+                Component::CurDir | Component::ParentDir => false,
+            });
+        if !ok {
+            return Err(UpdateError::Apply(format!(
+                "refusing non-local or unsafe input path: {}",
+                path.display()
+            )));
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        use std::path::Component;
+        if path.to_string_lossy().contains('\0')
+            || path.components().any(|c| matches!(c, Component::ParentDir))
+        {
+            return Err(UpdateError::Apply(format!(
+                "refusing unsafe input path: {}",
+                path.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Opens a caller-supplied input file safely: rejects non-local paths,
+/// symlinks/reparse points, and (on Windows) non-disk handles such as named
+/// pipes (opening with `SECURITY_IDENTIFICATION` QoS so impersonation is
+/// impossible even in a race).
+fn open_input_file(src: &Path) -> Result<std::fs::File, UpdateError> {
+    validate_input_path(src)?;
+    let meta = std::fs::symlink_metadata(src).map_err(|e| UpdateError::io(src, e))?;
+    if !meta.is_file() {
+        return Err(UpdateError::Apply(format!(
+            "input path is not a regular file: {}",
+            src.display()
+        )));
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::{
+            fs::{MetadataExt, OpenOptionsExt},
+            io::AsRawHandle,
+        };
+        use windows::Win32::{
+            Foundation::HANDLE,
+            Storage::FileSystem::{FILE_ATTRIBUTE_REPARSE_POINT, FILE_TYPE_DISK, GetFileType},
+        };
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
+            return Err(UpdateError::Apply(format!(
+                "refusing reparse point as input: {}",
+                src.display()
+            )));
+        }
+        // SECURITY_IDENTIFICATION (0x0001_0000): Rust ORs SECURITY_SQOS_PRESENT,
+        // blocking ImpersonateNamedPipeClient even if a file raced to a pipe.
+        const SECURITY_IDENTIFICATION: u32 = 0x0001_0000;
+        let f = std::fs::OpenOptions::new()
+            .read(true)
+            .security_qos_flags(SECURITY_IDENTIFICATION)
+            .open(src)
+            .map_err(|e| UpdateError::io(src, e))?;
+        // SAFETY: `f` is a live file handle owned by `f`.
+        let kind = unsafe { GetFileType(HANDLE(f.as_raw_handle())) };
+        if kind != FILE_TYPE_DISK {
+            return Err(UpdateError::Apply(format!(
+                "input path is not a disk file: {}",
+                src.display()
+            )));
+        }
+        Ok(f)
+    }
+    #[cfg(not(windows))]
+    {
+        std::fs::File::open(src).map_err(|e| UpdateError::io(src, e))
+    }
+}
+
 fn read_capped(path: &Path, limit: u64) -> Result<Vec<u8>, UpdateError> {
     use std::io::Read;
     let f = std::fs::File::open(path).map_err(|e| UpdateError::io(path, e))?;
@@ -172,6 +312,29 @@ pub fn verify_bundle(
     policy: &PublisherPolicy,
     scratch: &Path,
 ) -> Result<Release, UpdateError> {
+    verify_bundle_since(
+        package,
+        feed_path,
+        signature_path,
+        current,
+        policy,
+        scratch,
+        0,
+    )
+    .map(|(r, _)| r)
+}
+
+/// Like [`verify_bundle`], enforcing that the signed feed timestamp is at
+/// least `min_timestamp` and returning `(release, feed_timestamp)`.
+pub(crate) fn verify_bundle_since(
+    package: &Path,
+    feed_path: &Path,
+    signature_path: &Path,
+    current: &semver::Version,
+    policy: &PublisherPolicy,
+    scratch: &Path,
+    min_timestamp: u64,
+) -> Result<(Release, u64), UpdateError> {
     let keys = crate::trust::feed_keys().map_err(UpdateError::BadSignature)?;
     verify_bundle_with_keys(
         package,
@@ -181,9 +344,11 @@ pub fn verify_bundle(
         policy,
         scratch,
         &keys,
+        min_timestamp,
     )
 }
 
+#[allow(clippy::too_many_arguments, reason = "explicit verification inputs")]
 pub(crate) fn verify_bundle_with_keys(
     package: &Path,
     feed_path: &Path,
@@ -192,17 +357,18 @@ pub(crate) fn verify_bundle_with_keys(
     policy: &PublisherPolicy,
     scratch: &Path,
     keys: &[minisign_verify::PublicKey],
-) -> Result<Release, UpdateError> {
+    min_timestamp: u64,
+) -> Result<(Release, u64), UpdateError> {
     let feed_bytes = read_capped(feed_path, MAX_FEED_BYTES)?;
     let sig = read_capped(signature_path, MAX_SIGNATURE_BYTES)?;
     let sig = String::from_utf8(sig).map_err(|e| UpdateError::BadSignature(e.to_string()))?;
-    feed::verify_feed(&feed_bytes, &sig, keys, CHANNEL, 0)?;
+    let facts = feed::verify_feed(&feed_bytes, &sig, keys, CHANNEL, min_timestamp)?;
     let releases = feed::releases(&feed_bytes, PACKAGE_ID)?;
     let release = feed::newest_after(&releases, current)
         .ok_or_else(|| UpdateError::BadFeed("no newer release in the signed feed".into()))?;
     package::check_hash(package, &release)?;
     package::verify_executables(package, scratch, &mut |p, name| policy.check(p, name))?;
-    Ok(release)
+    Ok((release, facts.timestamp))
 }
 
 /// The version of the running binary (all Detent binaries share it).
@@ -211,15 +377,24 @@ pub fn current_version() -> semver::Version {
         .unwrap_or_else(|_| semver::Version::new(0, 0, 0))
 }
 
-/// Copies `src` into `dir` under `name`, refusing files above `limit`.
+/// Copies `src` into `dir` under `name` using `create_new`, refusing unsafe
+/// sources and files above `limit`.
 fn copy_capped(src: &Path, dir: &Path, name: &str, limit: u64) -> Result<PathBuf, UpdateError> {
     use std::io::Read;
     let dst = dir.join(name);
-    let f = std::fs::File::open(src).map_err(|e| UpdateError::io(src, e))?;
-    let mut out = std::fs::File::create(&dst).map_err(|e| UpdateError::io(&dst, e))?;
-    let n =
-        std::io::copy(&mut f.take(limit + 1), &mut out).map_err(|e| UpdateError::io(&dst, e))?;
+    let f = open_input_file(src)?;
+    let mut out = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&dst)
+        .map_err(|e| UpdateError::io(&dst, e))?;
+    let n = std::io::copy(&mut f.take(limit + 1), &mut out).map_err(|e| {
+        let _ = std::fs::remove_file(&dst);
+        UpdateError::io(&dst, e)
+    })?;
     if n > limit {
+        drop(out);
+        let _ = std::fs::remove_file(&dst);
         return Err(UpdateError::TooLarge {
             what: "file",
             limit,
@@ -236,6 +411,15 @@ pub fn stage_and_verify(
     staging: &Path,
     policy: &PublisherPolicy,
 ) -> Result<(PathBuf, Release), UpdateError> {
+    stage_and_verify_since(req, staging, policy, 0).map(|(p, r, _)| (p, r))
+}
+
+pub(crate) fn stage_and_verify_since(
+    req: &ApplyRequest,
+    staging: &Path,
+    policy: &PublisherPolicy,
+    min_timestamp: u64,
+) -> Result<(PathBuf, Release, u64), UpdateError> {
     std::fs::create_dir_all(staging).map_err(|e| UpdateError::io(staging, e))?;
     let feed = copy_capped(&req.feed, staging, "releases.json", MAX_FEED_BYTES)?;
     let sig = copy_capped(
@@ -246,9 +430,18 @@ pub fn stage_and_verify(
     )?;
     let pkg = copy_capped(&req.package, staging, "package.nupkg", MAX_PACKAGE_BYTES)?;
     let scratch = staging.join("pe");
-    let result = verify_bundle(&pkg, &feed, &sig, &current_version(), policy, &scratch);
+    let result = verify_bundle_since(
+        &pkg,
+        &feed,
+        &sig,
+        &current_version(),
+        policy,
+        &scratch,
+        min_timestamp,
+    );
     let _ = std::fs::remove_dir_all(&scratch);
-    Ok((pkg, result?))
+    let (release, feed_ts) = result?;
+    Ok((pkg, release, feed_ts))
 }
 
 /// The helper's entry point. Call it first thing in `detent-helper`'s
@@ -316,17 +509,50 @@ mod imp {
 
 #[cfg(windows)]
 mod imp {
-    use std::{os::windows::ffi::OsStrExt, process::Command};
+    use std::{
+        io::Write as _,
+        os::windows::{
+            ffi::OsStrExt,
+            fs::MetadataExt,
+            io::{AsRawHandle, FromRawHandle, OwnedHandle},
+        },
+        process::Command,
+        sync::atomic::{AtomicU64, Ordering},
+    };
 
     use windows::{
         Win32::{
-            Foundation::{CloseHandle, ERROR_CANCELLED, HWND, WAIT_OBJECT_0},
+            Foundation::{
+                CloseHandle, ERROR_ALREADY_EXISTS, ERROR_CANCELLED, HANDLE, HLOCAL, HWND,
+                LocalFree, WAIT_OBJECT_0,
+            },
+            Security::{
+                ACL,
+                Authorization::{
+                    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+                    GetSecurityInfo, SDDL_REVISION_1, SE_FILE_OBJECT, SetSecurityInfo,
+                },
+                DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl, GetSecurityDescriptorOwner,
+                GetTokenInformation, OWNER_SECURITY_INFORMATION,
+                PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
+                SECURITY_ATTRIBUTES, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation,
+            },
+            Storage::FileSystem::{
+                BY_HANDLE_FILE_INFORMATION, CreateDirectoryW, CreateFileW,
+                FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
+                FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+                GetFileInformationByHandle, OPEN_EXISTING,
+            },
             System::{
                 Com::{
                     CLSCTX_LOCAL_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance,
-                    CoInitializeEx, CoTaskMemFree, IDispatch, IServiceProvider,
+                    CoInitializeEx, CoTaskMemFree, CoUninitialize, IDispatch, IServiceProvider,
                 },
-                Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject},
+                LibraryLoader::{LOAD_LIBRARY_SEARCH_SYSTEM32, SetDefaultDllDirectories},
+                Threading::{
+                    GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_SYNCHRONIZE,
+                    WaitForSingleObject,
+                },
                 Variant::VARIANT,
             },
             UI::{
@@ -340,10 +566,23 @@ mod imp {
                 WindowsAndMessaging::SW_SHOWNORMAL,
             },
         },
-        core::{BSTR, Interface, PCWSTR},
+        core::{BOOL, BSTR, HSTRING, Interface, PCWSTR, PWSTR},
     };
 
     use super::*;
+
+    const FEED_TIMESTAMP_FILE: &str = "feed-timestamp.txt";
+    /// Admins & SYSTEM full; Users read-only (so the app can read `last-error.txt`).
+    const STAGING_BASE_SDDL: &str =
+        "O:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)";
+    const TRUSTED_OWNERS: [&str; 3] = [
+        "S-1-5-18",                                                       // SYSTEM
+        "S-1-5-32-544",                                                   // Administrators
+        "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464", // TrustedInstaller
+    ];
+    const READ_CONTROL: u32 = 0x0002_0000;
+    const WRITE_DAC: u32 = 0x0004_0000;
+    const WRITE_OWNER: u32 = 0x0008_0000;
 
     fn wide(s: &OsStr) -> Vec<u16> {
         s.encode_wide().chain([0]).collect()
@@ -352,6 +591,218 @@ mod imp {
     #[allow(clippy::needless_pass_by_value, reason = "used as map_err(win)")]
     fn win(e: windows::core::Error) -> UpdateError {
         UpdateError::Apply(e.to_string())
+    }
+
+    fn restrict_dll_search() -> Result<(), UpdateError> {
+        // SAFETY: plain Win32 call with a constant flag.
+        unsafe { SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32) }.map_err(win)
+    }
+
+    fn require_elevated() -> Result<(), UpdateError> {
+        let mut token = HANDLE::default();
+        // SAFETY: GetCurrentProcess pseudo-handle is always valid; `token` is
+        // closed before returning; `elev` is correctly sized.
+        let elevated = unsafe {
+            OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw mut token).map_err(win)?;
+            let mut elev = TOKEN_ELEVATION::default();
+            let mut len = 0u32;
+            let r = GetTokenInformation(
+                token,
+                TokenElevation,
+                Some((&raw mut elev).cast()),
+                crate::authenticode::cb::<TOKEN_ELEVATION>(),
+                &raw mut len,
+            );
+            let _ = CloseHandle(token);
+            r.map_err(win)?;
+            elev.TokenIsElevated != 0
+        };
+        if !elevated {
+            return Err(UpdateError::Apply(
+                "update apply must run elevated as administrator".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    struct OwnedSd(PSECURITY_DESCRIPTOR);
+
+    impl OwnedSd {
+        fn from_sddl(sddl: &str) -> Result<Self, UpdateError> {
+            let mut sd = PSECURITY_DESCRIPTOR::default();
+            // SAFETY: HSTRING is NUL-terminated and outlives the call; `sd` is
+            // LocalAlloc'd and freed in Drop.
+            unsafe {
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    &HSTRING::from(sddl),
+                    SDDL_REVISION_1,
+                    &raw mut sd,
+                    None,
+                )
+                .map_err(win)?;
+            }
+            Ok(Self(sd))
+        }
+    }
+
+    impl Drop for OwnedSd {
+        fn drop(&mut self) {
+            // SAFETY: allocated by ConvertStringSecurityDescriptorToSecurityDescriptorW.
+            unsafe {
+                LocalFree(Some(HLOCAL(self.0.0)));
+            }
+        }
+    }
+
+    fn open_dir_no_reparse(dir: &Path, access: u32) -> Result<OwnedHandle, UpdateError> {
+        let name = HSTRING::from(dir.as_os_str());
+        // SAFETY: `name` is NUL-terminated; FILE_FLAG_OPEN_REPARSE_POINT stops
+        // CreateFileW from traversing a junction/symlink on the leaf.
+        let h = unsafe {
+            CreateFileW(
+                &name,
+                access,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                None,
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                None,
+            )
+        }
+        .map_err(win)?;
+        // SAFETY: CreateFileW returned a fresh valid handle we now own.
+        let owned = unsafe { OwnedHandle::from_raw_handle(h.0) };
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        // SAFETY: `owned` is a live handle; `info` is writable.
+        unsafe { GetFileInformationByHandle(HANDLE(owned.as_raw_handle()), &raw mut info) }
+            .map_err(win)?;
+        if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
+            return Err(UpdateError::Apply(format!(
+                "refusing reparse point directory: {}",
+                dir.display()
+            )));
+        }
+        if info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0 == 0 {
+            return Err(UpdateError::Apply(format!(
+                "expected directory: {}",
+                dir.display()
+            )));
+        }
+        Ok(owned)
+    }
+
+    fn owner_sid_of_handle(handle: HANDLE) -> Result<String, UpdateError> {
+        let mut owner = PSID::default();
+        let mut sd = PSECURITY_DESCRIPTOR::default();
+        // SAFETY: `handle` has READ_CONTROL; `owner` points into `sd`, freed below.
+        let r = unsafe {
+            GetSecurityInfo(
+                handle,
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION,
+                Some(&raw mut owner),
+                None,
+                None,
+                None,
+                Some(&raw mut sd),
+            )
+        };
+        if r.0 != 0 {
+            return Err(UpdateError::Apply(format!(
+                "GetSecurityInfo failed: error {}",
+                r.0
+            )));
+        }
+        let res = if owner.is_invalid() {
+            Err(UpdateError::Apply("directory has no owner SID".into()))
+        } else {
+            let mut text = PWSTR::null();
+            // SAFETY: `owner` is a valid SID in `sd`; `text` is LocalAlloc'd.
+            let conv = unsafe { ConvertSidToStringSidW(owner, &raw mut text) };
+            conv.map_err(win).and_then(|()| {
+                // SAFETY: `text` is NUL-terminated from ConvertSidToStringSidW.
+                let s = unsafe { text.to_string() }.map_err(|e| UpdateError::Apply(e.to_string()));
+                // SAFETY: allocated by ConvertSidToStringSidW.
+                let _ = unsafe { LocalFree(Some(HLOCAL(text.0.cast()))) };
+                s
+            })
+        };
+        // SAFETY: allocated by GetSecurityInfo.
+        let _ = unsafe { LocalFree(Some(HLOCAL(sd.0))) };
+        res
+    }
+
+    fn check_trusted_dir(dir: &Path) -> Result<(), UpdateError> {
+        let h = open_dir_no_reparse(dir, READ_CONTROL)?;
+        let owner = owner_sid_of_handle(HANDLE(h.as_raw_handle()))?;
+        if !TRUSTED_OWNERS.contains(&owner.as_str()) {
+            return Err(UpdateError::Apply(format!(
+                "refusing directory {} owned by untrusted SID {owner}",
+                dir.display()
+            )));
+        }
+        Ok(())
+    }
+
+    /// Creates `base` atomically with a protected admin-only DACL, or verifies
+    /// an existing directory via its handle and re-applies the DACL.
+    fn ensure_staging_base(base: &Path) -> Result<(), UpdateError> {
+        let sd = OwnedSd::from_sddl(STAGING_BASE_SDDL)?;
+        let sa = SECURITY_ATTRIBUTES {
+            nLength: crate::authenticode::cb::<SECURITY_ATTRIBUTES>(),
+            lpSecurityDescriptor: sd.0.0,
+            bInheritHandle: false.into(),
+        };
+        let name = HSTRING::from(base.as_os_str());
+        // SAFETY: `name` is NUL-terminated and `sa` + `sd` outlive the call.
+        match unsafe { CreateDirectoryW(&name, Some(&raw const sa)) } {
+            Ok(()) => return Ok(()),
+            Err(e) if e.code() == ERROR_ALREADY_EXISTS.to_hresult() => {}
+            Err(e) => return Err(win(e)),
+        }
+        let h = open_dir_no_reparse(base, READ_CONTROL | WRITE_DAC | WRITE_OWNER)?;
+        let raw = HANDLE(h.as_raw_handle());
+        let owner_now = owner_sid_of_handle(raw)?;
+        if !TRUSTED_OWNERS.contains(&owner_now.as_str()) {
+            return Err(UpdateError::Apply(format!(
+                "staging folder {} has untrusted owner {owner_now}",
+                base.display()
+            )));
+        }
+        let mut owner = PSID::default();
+        let mut dacl: *mut ACL = std::ptr::null_mut();
+        let (mut defaulted, mut present) = (BOOL(0), BOOL(0));
+        // SAFETY: `owner` and `dacl` point into `sd`, which outlives SetSecurityInfo.
+        unsafe {
+            GetSecurityDescriptorOwner(sd.0, &raw mut owner, &raw mut defaulted).map_err(win)?;
+            GetSecurityDescriptorDacl(sd.0, &raw mut present, &raw mut dacl, &raw mut defaulted)
+                .map_err(win)?;
+            let r = SetSecurityInfo(
+                raw,
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION
+                    | DACL_SECURITY_INFORMATION
+                    | PROTECTED_DACL_SECURITY_INFORMATION,
+                Some(owner),
+                None,
+                Some(dacl.cast_const()),
+                None,
+            );
+            if r.0 != 0 {
+                return Err(UpdateError::Apply(format!(
+                    "SetSecurityInfo failed on {}: error {}",
+                    base.display(),
+                    r.0
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    fn is_regular_non_reparse_file(p: &Path) -> bool {
+        std::fs::symlink_metadata(p).is_ok_and(|m| {
+            m.is_file() && (m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0)
+        })
     }
 
     /// `%ProgramFiles%` from the shell (not the environment, which the
@@ -370,7 +821,8 @@ mod imp {
     }
 
     /// The Velopack install root (`<root>\current\<this exe>`), required to
-    /// be inside Program Files, with `Update.exe` next to `current`.
+    /// be strictly inside Program Files, owned by a trusted principal, with
+    /// a regular `Update.exe` next to `current`. Returns a non-verbatim path.
     fn install_root() -> Result<PathBuf, UpdateError> {
         let exe = std::env::current_exe().map_err(|e| UpdateError::io("current_exe", e))?;
         let current = exe
@@ -383,26 +835,120 @@ mod imp {
             .file_name()
             .is_some_and(|n| n.eq_ignore_ascii_case("current"));
         let pf = program_files()?;
-        let pf = pf.canonicalize().unwrap_or(pf);
-        let root_c = root.canonicalize().map_err(|e| UpdateError::io(root, e))?;
-        if !is_current || !root_c.starts_with(&pf) || !root_c.join("Update.exe").is_file() {
+        let pf = strip_verbatim_drive(&pf.canonicalize().unwrap_or(pf));
+        let root_c =
+            strip_verbatim_drive(&root.canonicalize().map_err(|e| UpdateError::io(root, e))?);
+        let current_c = strip_verbatim_drive(
+            &current
+                .canonicalize()
+                .map_err(|e| UpdateError::io(current, e))?,
+        );
+        if !is_current
+            || !is_under_dir(&root_c, &pf)
+            || !is_regular_non_reparse_file(&root_c.join("Update.exe"))
+        {
             return Err(UpdateError::NotInstalled(root.display().to_string()));
         }
-        Ok(root.to_path_buf())
+        check_trusted_dir(&root_c)?;
+        check_trusted_dir(&current_c)?;
+        Ok(root_c)
+    }
+
+    /// Validates that the running exe is `<root>\update-staging\<id>\detent-helper.exe`
+    /// under Program Files with trusted owners. Returns `(root, dir)` as clean
+    /// non-verbatim paths.
+    fn staged_root(dir: &Path) -> Result<(PathBuf, PathBuf), UpdateError> {
+        let me = std::env::current_exe().map_err(|e| UpdateError::io("current_exe", e))?;
+        let me_dir = me.parent().map(Path::to_path_buf).unwrap_or_default();
+        let dir_canon = dir.canonicalize().map_err(|e| UpdateError::io(dir, e))?;
+        let me_canon = me_dir
+            .canonicalize()
+            .map_err(|e| UpdateError::io(&me_dir, e))?;
+        if !me_canon
+            .as_os_str()
+            .eq_ignore_ascii_case(dir_canon.as_os_str())
+        {
+            return Err(UpdateError::Apply(
+                "staged helper is not in its staging folder".into(),
+            ));
+        }
+        let dir_clean = strip_verbatim_drive(&dir_canon);
+        let base = dir_clean.parent().ok_or(UpdateError::Unsupported)?;
+        let root = base.parent().ok_or(UpdateError::Unsupported)?.to_path_buf();
+        let pf = program_files()?;
+        let pf = strip_verbatim_drive(&pf.canonicalize().unwrap_or(pf));
+        if !base
+            .file_name()
+            .is_some_and(|n| n.eq_ignore_ascii_case(STAGING_DIR))
+            || !is_under_dir(&root, &pf)
+            || !is_regular_non_reparse_file(&root.join("Update.exe"))
+        {
+            return Err(UpdateError::NotInstalled(root.display().to_string()));
+        }
+        check_trusted_dir(&root)?;
+        check_trusted_dir(base)?;
+        check_trusted_dir(&dir_clean)?;
+        Ok((root, dir_clean))
+    }
+
+    fn write_atomic_text(dir: &Path, name: &str, text: &str) -> std::io::Result<()> {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = dir.join(format!(".{name}.{}.{seq}.tmp", std::process::id()));
+        let dst = dir.join(name);
+        // Never overwrite a reparse point at `dst`.
+        if let Ok(m) = std::fs::symlink_metadata(&dst)
+            && m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "refusing to overwrite reparse point",
+            ));
+        }
+        let write = || -> std::io::Result<()> {
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp)?;
+            f.write_all(text.as_bytes())?;
+            f.sync_all()?;
+            drop(f);
+            std::fs::rename(&tmp, &dst)
+        };
+        let r = write();
+        if r.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        r
+    }
+
+    fn read_min_timestamp(base: &Path) -> u64 {
+        let p = base.join(FEED_TIMESTAMP_FILE);
+        if !is_regular_non_reparse_file(&p) {
+            return 0;
+        }
+        read_capped(&p, 64)
+            .ok()
+            .and_then(|b| String::from_utf8(b).ok())
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(0)
+    }
+
+    fn write_min_timestamp(base: &Path, ts: u64) {
+        let _ = write_atomic_text(base, FEED_TIMESTAMP_FILE, &format!("{ts}\n"));
     }
 
     pub(super) fn record_failure(e: &UpdateError) {
-        if let Ok(root) = install_root().or_else(|_| {
-            // From the staged copy: <root>\update-staging\<id>\detent-helper.exe
-            std::env::current_exe()
-                .ok()
-                .and_then(|p| p.ancestors().nth(3).map(Path::to_path_buf))
-                .ok_or(UpdateError::Unsupported)
-        }) {
-            let _ = std::fs::write(
-                root.join(STAGING_DIR).join("last-error.txt"),
-                format!("{e}\r\n"),
-            );
+        let root = install_root().or_else(|_| {
+            let me = std::env::current_exe().map_err(|err| UpdateError::io("current_exe", err))?;
+            let dir = me.parent().ok_or(UpdateError::Unsupported)?;
+            staged_root(dir).map(|(r, _)| r)
+        });
+        if let Ok(root) = root {
+            let base = root.join(STAGING_DIR);
+            if check_trusted_dir(&base).is_ok() {
+                let _ = write_atomic_text(&base, "last-error.txt", &format!("{e}\r\n"));
+            }
         }
     }
 
@@ -474,30 +1020,67 @@ mod imp {
     }
 
     pub(super) fn run_elevated(req: &ApplyRequest) -> Result<(), UpdateError> {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        restrict_dll_search()?;
+        require_elevated()?;
         let root = install_root()?;
         let policy = PublisherPolicy::for_this_build();
         let base = root.join(STAGING_DIR);
-        // Old attempts: remove what we can (a running staged copy stays).
+        ensure_staging_base(&base)?;
+        // Old attempts: remove regular subdirs we can (a running staged copy stays).
         if let Ok(rd) = std::fs::read_dir(&base) {
             for e in rd.flatten() {
-                if e.path().is_dir() {
+                if let Ok(m) = std::fs::symlink_metadata(e.path())
+                    && m.is_dir()
+                    && (m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0)
+                {
                     let _ = std::fs::remove_dir_all(e.path());
                 }
             }
         }
         let _ = std::fs::remove_file(base.join("last-error.txt"));
+        let min_ts = read_min_timestamp(&base);
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.subsec_nanos());
         let id = format!(
-            "{}-{}",
+            "{}-{}-{nanos}-{seq}",
             std::process::id(),
             crate::schedule::unix(std::time::SystemTime::now())
         );
         let staging = base.join(id);
-        let (_pkg, release) = stage_and_verify(req, &staging, &policy)?;
-        policy.check(&root.join("Update.exe"), "Update.exe")?;
+        // Exclusive creation so a pre-existing directory can never be reused.
+        std::fs::create_dir(&staging).map_err(|e| UpdateError::io(&staging, e))?;
+        let verified = stage_and_verify_since(req, &staging, &policy, min_ts);
+        let (_pkg, release, feed_ts) = match verified {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = std::fs::remove_dir_all(&staging);
+                return Err(e);
+            }
+        };
+        if let Err(e) = policy.check(&root.join("Update.exe"), "Update.exe") {
+            let _ = std::fs::remove_dir_all(&staging);
+            return Err(e);
+        }
+        if feed_ts > min_ts {
+            write_min_timestamp(&base, feed_ts);
+        }
         // Re-run from the staging folder (admin-only), not from current\.
         let me = std::env::current_exe().map_err(|e| UpdateError::io("current_exe", e))?;
         let staged_exe = staging.join("detent-helper.exe");
-        std::fs::copy(&me, &staged_exe).map_err(|e| UpdateError::io(&staged_exe, e))?;
+        {
+            let mut src = std::fs::File::open(&me).map_err(|e| UpdateError::io(&me, e))?;
+            let mut dst = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&staged_exe)
+                .map_err(|e| UpdateError::io(&staged_exe, e))?;
+            std::io::copy(&mut src, &mut dst).map_err(|e| UpdateError::io(&staged_exe, e))?;
+            dst.sync_all()
+                .map_err(|e| UpdateError::io(&staged_exe, e))?;
+        }
         let mut cmd = Command::new(&staged_exe);
         cmd.arg(STAGED_FLAG)
             .arg(&staging)
@@ -532,36 +1115,53 @@ mod imp {
     }
 
     pub(super) fn run_staged(dir: &Path, wait_pid: u32, restart: bool) -> Result<(), UpdateError> {
-        // Must be <root>\update-staging\<id>\detent-helper.exe, and that
-        // root must be a real install.
-        let me = std::env::current_exe().map_err(|e| UpdateError::io("current_exe", e))?;
-        let me_dir = me.parent().map(Path::to_path_buf).unwrap_or_default();
-        let dir_c = dir.canonicalize().map_err(|e| UpdateError::io(dir, e))?;
-        if me_dir.canonicalize().ok().as_deref() != Some(dir_c.as_path()) {
-            return Err(UpdateError::Apply(
-                "staged helper is not in its staging folder".into(),
-            ));
+        restrict_dll_search()?;
+        require_elevated()?;
+        // Must be <root>\update-staging\<id>\detent-helper.exe inside Program
+        // Files with trusted owners.
+        let (root, dir_clean) = staged_root(dir)?;
+        let base = root.join(STAGING_DIR);
+        ensure_staging_base(&base)?;
+
+        // Re-verify Update.exe and the staged bundle here so `--apply-update-staged`
+        // can never be abused directly as a confused deputy to run an unverified
+        // Update.exe or package.
+        let policy = PublisherPolicy::for_this_build();
+        let update_exe = root.join("Update.exe");
+        policy.check(&update_exe, "Update.exe")?;
+        let pkg = dir_clean.join("package.nupkg");
+        let feed = dir_clean.join("releases.json");
+        let sig = dir_clean.join("releases.json.minisig");
+        let min_ts = read_min_timestamp(&base);
+        let scratch = dir_clean.join("pe-recheck");
+        let _ = std::fs::remove_dir_all(&scratch);
+        let rechecked = verify_bundle_since(
+            &pkg,
+            &feed,
+            &sig,
+            &current_version(),
+            &policy,
+            &scratch,
+            min_ts,
+        );
+        let _ = std::fs::remove_dir_all(&scratch);
+        let (_release, feed_ts) = rechecked?;
+        if feed_ts > min_ts {
+            write_min_timestamp(&base, feed_ts);
         }
-        let base = dir_c.parent().ok_or(UpdateError::Unsupported)?;
-        let root = base.parent().ok_or(UpdateError::Unsupported)?.to_path_buf();
-        let pf = program_files()?;
-        let pf = pf.canonicalize().unwrap_or(pf);
-        if !base.file_name().is_some_and(|n| n == STAGING_DIR) || !root.starts_with(&pf) {
-            return Err(UpdateError::NotInstalled(root.display().to_string()));
-        }
+
         wait_for_exit(wait_pid);
-        let pkg = dir_c.join("package.nupkg");
-        let status = Command::new(root.join("Update.exe"))
+        let status = Command::new(&update_exe)
             .arg("apply")
             .arg("--package")
             .arg(&pkg)
             .arg("--root")
             .arg(&root)
             .arg("--packageDir")
-            .arg(&dir_c)
+            .arg(&dir_clean)
             .arg("--norestart")
             .status()
-            .map_err(|e| UpdateError::io(root.join("Update.exe"), e))?;
+            .map_err(|e| UpdateError::io(&update_exe, e))?;
         let _ = std::fs::remove_file(&pkg);
         if !status.success() {
             return Err(UpdateError::Apply(format!(
@@ -582,11 +1182,13 @@ mod imp {
     /// Raymond Chen, "How can I launch an unelevated process from my
     /// elevated process and vice versa?" (The Old New Thing, 2013).
     pub(crate) fn start_unelevated(exe: &Path) -> Result<(), UpdateError> {
+        // SAFETY: CoInitializeEx is balanced with CoUninitialize below only
+        // when it succeeds.
+        let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
         // SAFETY: plain COM calls on this thread; every interface is a
-        // ref-counted windows-rs smart pointer released on drop; all
-        // VARIANT/BSTR arguments live across the calls that use them.
-        unsafe {
-            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        // ref-counted windows-rs smart pointer released before CoUninitialize;
+        // all VARIANT/BSTR arguments live across the calls that use them.
+        let res = unsafe {
             let windows: IShellWindows =
                 CoCreateInstance(&ShellWindows, None, CLSCTX_LOCAL_SERVER).map_err(win)?;
             let loc = VARIANT::from(0i32); // CSIDL_DESKTOP
@@ -615,7 +1217,13 @@ mod imp {
                     &VARIANT::from(SW_SHOWNORMAL.0),
                 )
                 .map_err(win)
+        };
+        if com.is_ok() {
+            // SAFETY: matches the successful CoInitializeEx above, after every
+            // COM interface created in the block has been dropped.
+            unsafe { CoUninitialize() };
         }
+        res
     }
 
     #[cfg(test)]
@@ -676,5 +1284,72 @@ mod tests {
                 restart: false
             })
         );
+    }
+
+    #[test]
+    fn input_paths_reject_unc_pipes_and_traversal() {
+        for ok in [
+            r"C:\Users\me\AppData\Local\Detent\updates\1.0.0\p.nupkg",
+            "D:/updates/releases.win.json",
+        ] {
+            assert!(is_safe_windows_input_path(ok), "{ok}");
+        }
+        for bad in [
+            r"\\attacker\share\p.nupkg",
+            r"\\.\pipe\evil",
+            r"\\?\C:\Users\me\p.nupkg",
+            r"C:\Users\me\..\evil.nupkg",
+            r"C:\Users\me\.\p.nupkg",
+            r"C:\Users\me\p.nupkg:ads",
+            "C:\\Users\\me\\p\0.nupkg",
+            "relative\\p.nupkg",
+            "C:relative.nupkg",
+            "",
+        ] {
+            assert!(!is_safe_windows_input_path(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn verbatim_stripping_and_containment() {
+        assert_eq!(
+            strip_verbatim_drive(Path::new(r"\\?\C:\Program Files\Detent")),
+            PathBuf::from(r"C:\Program Files\Detent")
+        );
+        assert_eq!(
+            strip_verbatim_drive(Path::new(r"\\?\UNC\server\share\x")),
+            PathBuf::from(r"\\?\UNC\server\share\x")
+        );
+        assert!(is_under_dir(
+            Path::new("/Program Files/Detent"),
+            Path::new("/program files")
+        ));
+        assert!(!is_under_dir(
+            Path::new("/Program Files"),
+            Path::new("/Program Files")
+        ));
+        assert!(!is_under_dir(
+            Path::new("/Program Files Evil/Detent"),
+            Path::new("/Program Files")
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copy_capped_rejects_symlinks_and_existing_dest() {
+        let dir = std::env::temp_dir().join(format!("detent-apply-sec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let real = dir.join("real.txt");
+        let link = dir.join("link.txt");
+        std::fs::write(&real, b"hello").unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let dst_dir = dir.join("dst");
+        std::fs::create_dir_all(&dst_dir).unwrap();
+        assert!(copy_capped(&link, &dst_dir, "out.txt", 1024).is_err());
+        assert!(copy_capped(&real, &dst_dir, "out.txt", 1024).is_ok());
+        // create_new refuses to overwrite an existing file in staging.
+        assert!(copy_capped(&real, &dst_dir, "out.txt", 1024).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

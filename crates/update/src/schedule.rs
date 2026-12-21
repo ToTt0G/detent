@@ -22,24 +22,52 @@ pub struct State {
     pub newest_feed: u64,
 }
 
+/// Maximum bytes read from `update-state.json`.
+const MAX_STATE_BYTES: u64 = 64 * 1024;
+
 impl State {
     /// Loads the state; a missing or unreadable file is a fresh state.
     pub fn load(path: &Path) -> State {
-        std::fs::read(path)
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default()
+        use std::io::Read as _;
+        let Ok(f) = std::fs::File::open(path) else {
+            return State::default();
+        };
+        let mut buf = Vec::new();
+        if f.take(MAX_STATE_BYTES + 1).read_to_end(&mut buf).is_err()
+            || buf.len() as u64 > MAX_STATE_BYTES
+        {
+            return State::default();
+        }
+        serde_json::from_slice(&buf).unwrap_or_default()
     }
 
     /// Saves the state (best effort is fine for the caller: worst case we
     /// check again sooner, or accept a feed as old as the last one seen).
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
+        use std::io::Write as _;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, serde_json::to_vec(self).unwrap_or_default())?;
-        std::fs::rename(tmp, path)
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = path.with_file_name(format!("update-state.{}.{seq}.tmp", std::process::id()));
+        let bytes = serde_json::to_vec(self).unwrap_or_default();
+        let write = || -> std::io::Result<()> {
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp)?;
+            f.write_all(&bytes)?;
+            f.sync_all()?;
+            drop(f);
+            std::fs::rename(&tmp, path)
+        };
+        let r = write();
+        if r.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        r
     }
 
     /// Is a background check due? `enabled` is the user's setting

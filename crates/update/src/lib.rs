@@ -348,6 +348,7 @@ impl Updater {
 
         // Same checks the helper repeats elevated, so a bad package is
         // caught before the UAC prompt.
+        let min_ts = State::load(&self.cfg.state_path()).newest_feed;
         let scratch = dir.join("pe");
         let verified = apply::verify_bundle_with_keys(
             &package,
@@ -357,6 +358,7 @@ impl Updater {
             &self.policy,
             &scratch,
             &self.keys,
+            min_ts,
         );
         let _ = std::fs::remove_dir_all(&scratch);
         if let Err(e) = verified {

@@ -30,6 +30,54 @@ const PE_EXTENSIONS: &[&str] = &[
     "exe", "dll", "sys", "ocx", "cpl", "scr", "node", "efi", "com", "mui", "drv",
 ];
 
+/// Script, installer, and loader-redirection extensions that cannot carry an
+/// Authenticode PE signature and must never ship inside a Detent `.nupkg`.
+const FORBIDDEN_EXTENSIONS: &[&str] = &[
+    "bat", "cmd", "ps1", "psm1", "psd1", "vbs", "vbe", "js", "jse", "wsf", "wsh", "hta", "msi",
+    "msp", "msu", "lnk", "pif", "reg", "inf", "local",
+];
+
+const RESERVED_NAMES: &[&str] = &[
+    "con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8",
+    "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
+];
+
+fn valid_zip_entry_name(name: &str) -> bool {
+    if name.is_empty() || name.starts_with('/') || name.ends_with('/') {
+        return false;
+    }
+    for part in name.split('/') {
+        if part.is_empty() || part == "." || part == ".." || part.len() > 255 {
+            return false;
+        }
+        if part.ends_with(['.', ' ']) || part.starts_with(' ') {
+            return false;
+        }
+        if part
+            .chars()
+            .any(|c| c.is_control() || matches!(c, ':' | '*' | '?' | '"' | '<' | '>' | '|'))
+        {
+            return false;
+        }
+        let stem = part.split('.').next().unwrap_or(part).to_ascii_lowercase();
+        if RESERVED_NAMES.contains(&stem.as_str()) {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_forbidden_name(name: &str) -> bool {
+    Path::new(name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| {
+            FORBIDDEN_EXTENSIONS
+                .iter()
+                .any(|f| e.eq_ignore_ascii_case(f))
+        })
+}
+
 /// SHA-256 (lowercase hex) and size of a file.
 pub fn sha256_file(path: &Path) -> Result<(String, u64), UpdateError> {
     let f = File::open(path).map_err(|e| UpdateError::io(path, e))?;
@@ -84,13 +132,14 @@ fn is_pe_name(name: &str) -> bool {
 /// Extracts every executable in the package at `pkg` into `scratch` (which
 /// should be empty and private) and calls `verify(path, name_in_package)` on
 /// each. Fails on the first file that `verify` rejects, if a required file is
-/// missing, or if the zip is malformed or too large. Returns how many files
-/// were verified.
+/// missing, or if the zip is malformed, contains unsafe/duplicate/script
+/// entries, or is too large. Returns how many files were verified.
 pub fn verify_executables(
     pkg: &Path,
     scratch: &Path,
     verify: &mut dyn FnMut(&Path, &str) -> Result<(), UpdateError>,
 ) -> Result<usize, UpdateError> {
+    use std::collections::HashSet;
     let bad = |e: &dyn std::fmt::Display| UpdateError::BadPackage(e.to_string());
     let f = File::open(pkg).map_err(|e| UpdateError::io(pkg, e))?;
     let mut zip = zip::ZipArchive::new(BufReader::new(f)).map_err(|e| bad(&e))?;
@@ -98,17 +147,36 @@ pub fn verify_executables(
         return Err(bad(&format!("{} entries", zip.len())));
     }
     std::fs::create_dir_all(scratch).map_err(|e| UpdateError::io(scratch, e))?;
-    let mut total = 0u64;
+    let mut declared_total = 0u64;
+    let mut actual_total = 0u64;
     let mut verified = 0usize;
     let mut seen_required = vec![false; REQUIRED_FILES.len()];
+    let mut seen_names: HashSet<String> = HashSet::new();
     for i in 0..zip.len() {
         let mut entry = zip.by_index(i).map_err(|e| bad(&e))?;
-        if entry.is_dir() {
-            continue;
+        if entry.is_symlink() {
+            return Err(bad(&"archive contains a symbolic link"));
         }
         let name = entry.name().map_err(|e| bad(&e))?.replace('\\', "/");
-        total = total.saturating_add(entry.size());
-        if total > MAX_UNCOMPRESSED {
+        if entry.is_dir() {
+            let trimmed = name.trim_end_matches('/');
+            if !trimmed.is_empty() && !valid_zip_entry_name(trimmed) {
+                return Err(bad(&format!("unsafe directory name {name:?}")));
+            }
+            continue;
+        }
+        if !valid_zip_entry_name(&name) {
+            return Err(bad(&format!("unsafe file name {name:?}")));
+        }
+        if !seen_names.insert(name.to_ascii_lowercase()) {
+            return Err(bad(&format!("duplicate entry {name:?}")));
+        }
+        if is_forbidden_name(&name) {
+            return Err(bad(&format!("unexpected script or loader file {name:?}")));
+        }
+        let declared_size = entry.size();
+        declared_total = declared_total.saturating_add(declared_size);
+        if declared_total > MAX_UNCOMPRESSED {
             return Err(bad(&"uncompressed size too large"));
         }
         // Read the first bytes to catch executables with innocent names.
@@ -116,8 +184,15 @@ pub fn verify_executables(
         let got = read_up_to(&mut entry, &mut head).map_err(|e| bad(&e))?;
         let is_pe = is_pe_name(&name) || (got == 2 && head == *b"MZ");
         if !is_pe {
+            actual_total = actual_total.saturating_add(got as u64);
+            if actual_total > MAX_UNCOMPRESSED {
+                return Err(bad(&"uncompressed size too large"));
+            }
             continue;
         }
+        let expected_rest = declared_size
+            .checked_sub(got as u64)
+            .ok_or_else(|| bad(&format!("{name}: decompressed data exceeds declared size")))?;
         // Our own file name: nothing from the zip reaches the path.
         let ext = if is_pe_name(&name) {
             Path::new(&name)
@@ -128,12 +203,33 @@ pub fn verify_executables(
             "bin"
         };
         let out_path: PathBuf = scratch.join(format!("pe-{i}.{}", ext.to_ascii_lowercase()));
-        let mut out = File::create(&out_path).map_err(|e| UpdateError::io(&out_path, e))?;
+        let mut out = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&out_path)
+            .map_err(|e| UpdateError::io(&out_path, e))?;
         out.write_all(&head[..got])
             .map_err(|e| UpdateError::io(&out_path, e))?;
-        let limit = entry.size();
-        std::io::copy(&mut (&mut entry).take(limit), &mut out)
+        let budget = MAX_UNCOMPRESSED.saturating_sub(actual_total.saturating_add(got as u64));
+        let cap = expected_rest.min(budget);
+        let copied = std::io::copy(&mut (&mut entry).take(cap.saturating_add(1)), &mut out)
             .map_err(|e| UpdateError::io(&out_path, e))?;
+        actual_total = actual_total
+            .saturating_add(got as u64)
+            .saturating_add(copied);
+        if actual_total > MAX_UNCOMPRESSED {
+            return Err(bad(&"uncompressed size too large"));
+        }
+        if copied != expected_rest {
+            return Err(bad(&format!(
+                "{name}: decompressed size does not match header"
+            )));
+        }
+        // Confirm EOF so the zip reader always finishes CRC-32 verification.
+        let mut extra = [0u8; 1];
+        if entry.read(&mut extra).map_err(|e| bad(&e))? != 0 {
+            return Err(bad(&format!("{name}: trailing decompressed bytes")));
+        }
         out.sync_all().map_err(|e| UpdateError::io(&out_path, e))?;
         drop(out);
         verify(&out_path, &name)?;
@@ -243,6 +339,53 @@ pub(crate) mod tests {
         let r = verify_executables(&pkg, &d.join("x"), &mut |_, _| Ok(()));
         assert!(matches!(r, Err(UpdateError::BadPackage(_))));
         assert!(verify_executables(&d.join("nope"), &d.join("x"), &mut |_, _| Ok(())).is_err());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn rejects_traversal_duplicates_and_scripts() {
+        for bad_name in [
+            "../evil.txt",
+            "lib/app/../../evil.txt",
+            "/abs.txt",
+            "lib/app/evil.ps1",
+            "lib/app/evil.bat",
+            "lib/app/detent-helper.exe.local",
+            "lib/app/con.txt",
+        ] {
+            let d = tmp("bad-entry");
+            let pkg = d.join("p.nupkg");
+            let mut z = zip::ZipWriter::new(File::create(&pkg).unwrap());
+            let o = SimpleFileOptions::default();
+            for req in REQUIRED_FILES {
+                z.start_file(*req, o).unwrap();
+                z.write_all(b"MZ fake").unwrap();
+            }
+            z.start_file(bad_name, o).unwrap();
+            z.write_all(b"hello").unwrap();
+            z.finish().unwrap();
+            let r = verify_executables(&pkg, &d.join("x"), &mut |_, _| Ok(()));
+            assert!(
+                matches!(r, Err(UpdateError::BadPackage(_))),
+                "{bad_name}: {r:?}"
+            );
+            let _ = std::fs::remove_dir_all(&d);
+        }
+
+        // Case-insensitive duplicate entry must be rejected.
+        let d = tmp("dup-entry");
+        let pkg = d.join("p.nupkg");
+        let mut z = zip::ZipWriter::new(File::create(&pkg).unwrap());
+        let o = SimpleFileOptions::default();
+        for req in REQUIRED_FILES {
+            z.start_file(*req, o).unwrap();
+            z.write_all(b"MZ fake").unwrap();
+        }
+        z.start_file("LIB/APP/DETENT-HELPER.EXE", o).unwrap();
+        z.write_all(b"MZ dup").unwrap();
+        z.finish().unwrap();
+        let r = verify_executables(&pkg, &d.join("x"), &mut |_, _| Ok(()));
+        assert!(matches!(r, Err(UpdateError::BadPackage(_))), "{r:?}");
         let _ = std::fs::remove_dir_all(&d);
     }
 }

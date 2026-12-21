@@ -44,11 +44,24 @@ pub fn parse_trusted_comment(comment: &str, channel: &str) -> Result<SignedFacts
     let rest = comment
         .strip_prefix(TRUSTED_COMMENT_PREFIX)
         .ok_or_else(bad)?;
+    if !rest.is_empty() && !rest.starts_with(|c: char| c.is_ascii_whitespace()) {
+        return Err(bad());
+    }
     let (mut ch, mut ts) = (None, None);
     for tok in rest.split_ascii_whitespace() {
         match tok.split_once('=') {
-            Some(("channel", v)) => ch = Some(v.to_owned()),
-            Some(("timestamp", v)) => ts = v.parse::<u64>().ok(),
+            Some(("channel", v)) => {
+                if ch.is_some() || v.is_empty() {
+                    return Err(bad());
+                }
+                ch = Some(v.to_owned());
+            }
+            Some(("timestamp", v)) => {
+                if ts.is_some() {
+                    return Err(bad());
+                }
+                ts = Some(v.parse::<u64>().map_err(|_| bad())?);
+            }
             _ => {} // unknown fields are allowed for forward compatibility
         }
     }
@@ -271,6 +284,16 @@ mod tests {
         assert!(parse_trusted_comment("detent-feed v1 channel=win", "win").is_err());
         assert!(
             parse_trusted_comment("detent-feed v1 channel=win timestamp=1 extra=2", "win").is_ok()
+        );
+        // Must have a whitespace boundary after the prefix, and no duplicate keys.
+        assert!(parse_trusted_comment("detent-feed v1x channel=win timestamp=1", "win").is_err());
+        assert!(
+            parse_trusted_comment("detent-feed v1 channel=win channel=win timestamp=1", "win")
+                .is_err()
+        );
+        assert!(
+            parse_trusted_comment("detent-feed v1 channel=win timestamp=1 timestamp=2", "win")
+                .is_err()
         );
     }
 }

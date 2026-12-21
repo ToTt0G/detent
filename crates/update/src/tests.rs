@@ -157,9 +157,28 @@ fn check_download_and_stage() {
         &u.policy,
         &staging.join("pe"),
         &keys,
+        0,
     )
-    .unwrap();
+    .unwrap()
+    .0;
     assert_eq!(r.version.to_string(), "1.1.0");
+    // A newer timestamp watermark refuses the older feed.
+    assert!(matches!(
+        apply::verify_bundle_with_keys(
+            &req.package,
+            &req.feed,
+            &req.signature,
+            &semver::Version::new(1, 0, 0),
+            &u.policy,
+            &staging.join("pe-old"),
+            &keys,
+            101,
+        ),
+        Err(UpdateError::StaleFeed {
+            seen: 101,
+            got: 100
+        })
+    ));
 }
 
 #[test]
