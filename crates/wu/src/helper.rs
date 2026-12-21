@@ -31,8 +31,11 @@
 //! ```
 //!
 //! [`rollback_driver`] only does `DiRollbackDriver`; when Windows kept no
-//! previous driver it fails with [`FailureKind::Install`] and the helper's
-//! snapshot fallback takes over. Running a WUA install while this process
+//! previous driver it fails with [`FailureKind::Install`] ("it may have no
+//! previous driver"). There is no snapshot fallback: the helper does not
+//! offer such a device for undo. `DiRollbackDriver` goes back to whatever
+//! was bound before the *last* driver change, so the caller must check
+//! that the bound driver is still the one its journal recorded. Running a WUA install while this process
 //! also has a WUA download job open may be refused by Windows as busy
 //! ([`FailureKind::ServiceUnavailable`], retryable).
 //!

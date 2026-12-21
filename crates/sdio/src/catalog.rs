@@ -42,7 +42,12 @@ pub fn os_attr(cat: &[u8]) -> Option<Vec<u8>> {
                 .iter()
                 .map(|&c| u16::from_le_bytes(c))
                 .take_while(|&u| u != 0)
+                // Only the first WSPRINTF_MAX characters count: don't
+                // collect megabytes per hit (a file of repeated "OSAtt"
+                // would be quadratic).
+                .take(WSPRINTF_MAX + 1)
                 .collect();
+            // Compare like with like: the (capped) UTF-16 lengths.
             if best.is_none() || best_len < wide.len() {
                 let ansi: Vec<u8> = char::decode_utf16(wide.iter().copied())
                     .map(|c| {
@@ -52,7 +57,7 @@ pub fn os_attr(cat: &[u8]) -> Option<Vec<u8>> {
                     })
                     .take(WSPRINTF_MAX)
                     .collect();
-                best_len = ansi.len();
+                best_len = wide.len();
                 best = Some(ansi);
             }
         }
@@ -64,6 +69,17 @@ pub fn os_attr(cat: &[u8]) -> Option<Vec<u8>> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn many_unterminated_attributes_are_fast() {
+        // 500 KB of "OSAtt" with no terminator anywhere: 50,000 hits, each
+        // read to at most WSPRINTF_MAX characters (not to the end).
+        let cat: Vec<u8> = b"O\0S\0A\0t\0t\0".repeat(50_000);
+        let t = std::time::Instant::now();
+        let v = os_attr(&cat).unwrap();
+        assert!(v.len() <= WSPRINTF_MAX);
+        assert!(t.elapsed() < std::time::Duration::from_secs(10));
+    }
 
     fn wide(s: &str) -> Vec<u8> {
         s.encode_utf16().flat_map(u16::to_le_bytes).collect()
