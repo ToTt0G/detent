@@ -64,8 +64,8 @@ function Accept-All($probe, [string]$button, [string]$tag) {
     Result "${tag}: test helper started" ($hp -ne 0) "pid=$hp"
     if ($hp -eq 0) { $probe.Kill(); return ,$dumps }
     while (-not $probe.HasExited -and $n -lt 6) {
-        $d = .\uia_dump.exe --wait 20 --pid $hp
-        if ("$($d[0])" -notmatch '^WINDOW') { break }
+        $d = @(.\uia_dump.exe --wait 20 --pid $hp)
+        if ($d.Count -eq 0 -or "$($d[0])" -notmatch '^WINDOW') { break }
         $dumps += $d
         if ($n -eq 0 -and $tag -eq 'install') {
             $id = .\pipe_probe.exe identity
@@ -102,9 +102,13 @@ $out = Get-Content "$Dir\out\probe-undo-entry.txt" -Raw
 Write-Host $out
 $windows = @($d | Where-Object { $_ -match '^WINDOW' })
 Result 'undo: exactly one confirmation window' ($windows.Count -eq 1) "$($windows.Count)"
-$m = [regex]::Match("$out", 'OK undo-entry \d+: [1-9]\d* device')
+$m = [regex]::Match("$out", 'OK undo-entry #?\d+: [1-9]\d* device')
 Result 'undo: all devices rolled back in one request' $m.Success $m.Value
-Result 'undo: no device failed' ($m.Success -and "$out" -notmatch 'Failed') ''
+# The fake PC's fingerprint reader had no driver before (a pack driver was
+# its first), so it is reported as not undoable, with the way to remove it.
+$failedLines = @("$out" -split "`n" | Where-Object { $_ -match 'Failed' })
+$unexpected = @($failedLines | Where-Object { $_ -notmatch 'had no driver before' })
+Result 'undo: no device failed (one that had no driver is explained instead)' ($m.Success -and $unexpected.Count -eq 0) "$($unexpected -join ' | ')"
 Get-Process detent-helper -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "$Dir*" } | Stop-Process -Force
 Copy-Item "$env:TEMP\detent-helper-fake\helper.log" out\fake-helper.log -ErrorAction SilentlyContinue
 

@@ -667,6 +667,76 @@ fn a_whole_batch_is_undone_after_one_confirmation() {
     assert_eq!(e.script.shown().len(), 2);
 }
 
+#[test]
+fn a_device_that_had_no_driver_is_not_offered_for_undo() {
+    let e = env(&[true, true], Facts::default());
+    let offers: Vec<_> = offers().into_iter().take(3).collect();
+    let p = plan(&offers, &Selection::All, &SkipSet::default());
+    let c = client(&e, ClientKind::Cli);
+    let (fut, handle) = c.run(p);
+    let _ = collect(handle, fut);
+    let entry = e.helper.svc.journal.read(|j| j.entries[0].id);
+    let undoable = e.helper.svc.journal.read(|j| j.undo_targets(entry).len());
+    assert!(undoable >= 2);
+    // The first installed item's device had no driver before.
+    let driverless = e
+        .helper
+        .svc
+        .journal
+        .update(|j| {
+            let EntryKind::Batch(b) = &mut j.entries[0].kind else {
+                unreachable!()
+            };
+            let item = b
+                .items
+                .iter_mut()
+                .find(|i| matches!(i.outcome, ItemOutcome::Installed { .. }))
+                .unwrap();
+            item.before = None;
+            item.device.clone()
+        })
+        .unwrap();
+
+    let results = c.rollback_entry(entry).unwrap();
+    assert_eq!(results.len(), undoable);
+    let (no_prev, rolled): (Vec<_>, Vec<_>) = results
+        .iter()
+        .partition(|r| r.device_instance_id == driverless);
+    assert!(matches!(
+        &no_prev[0].result,
+        detent_ipc::RollbackResult::Failed { message } if message.contains("had no driver before")
+    ));
+    assert!(
+        rolled
+            .iter()
+            .all(|r| matches!(r.result, detent_ipc::RollbackResult::RolledBack(_)))
+    );
+    // The window listed only what can be undone.
+    let shown = e.script.shown();
+    assert_eq!(shown[1].lines.len(), undoable - 1);
+
+    // Asking again: only the driverless device is left; no window, a
+    // plain explanation (for the entry and for the device alone).
+    let one = c.rollback(driverless.clone()).unwrap_err();
+    assert!(
+        matches!(
+            &one,
+            ClientError::Helper(detent_ipc::IpcError {
+                code: ErrorCode::Policy,
+                ..
+            })
+        ),
+        "{one:?}"
+    );
+    let again = c.rollback_entry(entry).unwrap_err();
+    assert!(
+        matches!(&again, ClientError::Helper(detent_ipc::IpcError { code: ErrorCode::Policy, message })
+            if message.contains("Device Manager")),
+        "{again:?}"
+    );
+    assert_eq!(e.script.shown().len(), 2);
+}
+
 // ------------------------------------------------- pack folders and backups
 
 #[test]

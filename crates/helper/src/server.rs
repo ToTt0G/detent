@@ -685,6 +685,12 @@ impl Helper {
             ));
         };
         let step = self.plan_undo(target)?;
+        if !step.has_previous() {
+            return Err(err(
+                ErrorCode::Policy,
+                no_previous_text(step.target.device_name.as_str()),
+            ));
+        }
         self.confirm(&Confirmation {
             action: Action::Rollback,
             lines: vec![step.line()],
@@ -728,10 +734,31 @@ impl Helper {
                 format!("Detent's history has nothing left to undo in entry {entry}."),
             ));
         }
-        let steps = targets
+        let planned = targets
             .into_iter()
             .map(|t| self.plan_undo(t))
             .collect::<Result<Vec<_>, _>>()?;
+        // A function driver installed on a device that had none: Windows'
+        // Roll Back has nothing to go back to, so it is not offered (and
+        // not shown in the window as if it could be undone).
+        let (steps, no_previous): (Vec<_>, Vec<_>) =
+            planned.into_iter().partition(UndoStep::has_previous);
+        let not_undone = no_previous.into_iter().map(|step| DeviceRollback {
+            result: RollbackResult::Failed {
+                message: no_previous_text(step.target.device_name.as_str()),
+            },
+            device_instance_id: step.target.device,
+        });
+        if steps.is_empty() {
+            let names: Vec<_> = not_undone
+                .filter_map(|d| match d.result {
+                    RollbackResult::Failed { message } => Some(message),
+                    RollbackResult::RolledBack(_) => None,
+                })
+                .collect();
+            return Err(err(ErrorCode::Policy, names.join(" ")));
+        }
+        let not_undone: Vec<_> = not_undone.collect();
         self.confirm(&Confirmation {
             action: Action::Rollback,
             lines: steps.iter().map(UndoStep::line).collect(),
@@ -753,6 +780,7 @@ impl Helper {
                     result,
                 }
             })
+            .chain(not_undone)
             .collect();
         Ok(Response::RollbackEntry { results })
     }
@@ -920,7 +948,22 @@ struct UndoStep {
     undo: Undo,
 }
 
+/// Why a device that had no driver before cannot be undone by Detent.
+fn no_previous_text(device: &str) -> String {
+    format!(
+        "{device} had no driver before Detent installed one, so there is no earlier \
+         driver to go back to. To remove it, use Device Manager: Uninstall device, \
+         with \"Attempt to remove the driver for this device\" ticked."
+    )
+}
+
 impl UndoStep {
+    /// Windows can take this device back to something: an extension can be
+    /// removed, a function driver rolled back to the one it replaced.
+    fn has_previous(&self) -> bool {
+        matches!(self.undo, Undo::RemoveExtension(_)) || self.target.restores.is_some()
+    }
+
     /// The confirmation window's row.
     fn line(&self) -> Line {
         let from = match &self.undo {
