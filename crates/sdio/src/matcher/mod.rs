@@ -118,10 +118,12 @@ impl Target {
     /// says so (unknown: not a notebook, so notebook-only drivers are never
     /// offered), and the notebook marker of `manufacturer`.
     #[must_use]
-    pub fn for_system(build: Option<u32>, laptop: Option<bool>, manufacturer: Option<&str>) -> Self {
-        let build = build
-            .and_then(|b| i32::try_from(b).ok())
-            .unwrap_or(26100);
+    pub fn for_system(
+        build: Option<u32>,
+        laptop: Option<bool>,
+        manufacturer: Option<&str>,
+    ) -> Self {
+        let build = build.and_then(|b| i32::try_from(b).ok()).unwrap_or(26100);
         Self {
             laptop: laptop.unwrap_or(false),
             marker: notebook_marker(manufacturer),
