@@ -21,7 +21,7 @@ use windows::{
                 TDCBF_CANCEL_BUTTON, TDF_ALLOW_DIALOG_CANCELLATION, TDF_SIZE_TO_CONTENT,
                 TDN_CREATED, TaskDialogIndirect,
             },
-            WindowsAndMessaging::{IDCANCEL, SetForegroundWindow},
+            WindowsAndMessaging::{IDCANCEL, SW_SHOW, SetForegroundWindow, ShowWindow},
         },
     },
     core::{HRESULT, HSTRING, PCWSTR},
@@ -43,8 +43,16 @@ unsafe extern "system" fn on_notify(
     _data: isize,
 ) -> HRESULT {
     if msg == TDN_CREATED.0.cast_unsigned() {
+        // Shown whatever started this process: with `STARTF_USESHOWWINDOW`
+        // Windows replaces the argument of a process's first `ShowWindow`
+        // with the starter's (perhaps `SW_HIDE`), and an unseen confirmation
+        // waits forever. The first call uses that up; the second one counts.
         // SAFETY: `hwnd` is the dialog TaskDialog just created.
-        let _ = unsafe { SetForegroundWindow(hwnd) };
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_SHOW);
+            let _ = ShowWindow(hwnd, SW_SHOW);
+            let _ = SetForegroundWindow(hwnd);
+        }
     }
     HRESULT(0)
 }

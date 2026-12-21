@@ -48,7 +48,9 @@ function Stop-TestHelper {
 function Start-Helper([string[]]$HelperArgs, [switch]$Wait) {
     $env:__COMPAT_LAYER = 'RunAsInvoker'   # ignore requireAdministrator: test mode only
     # Windows PowerShell 5.1 rejects an empty -ArgumentList.
-    $sp = @{ FilePath = "$Dir\detent-helper.exe"; PassThru = $true; Wait = [bool]$Wait }
+    # Started hidden, the worst case: Windows passes that on to a process's
+    # first window, and 0.2.0's confirmation was never seen because of it.
+    $sp = @{ FilePath = "$Dir\detent-helper.exe"; PassThru = $true; Wait = [bool]$Wait; WindowStyle = 'Hidden' }
     if ($HelperArgs.Count -gt 0) { $sp.ArgumentList = $HelperArgs }
     try { Start-Process @sp } finally { Remove-Item env:__COMPAT_LAYER -ErrorAction SilentlyContinue }
 }
@@ -94,6 +96,8 @@ function Save-Shot($w, [string]$file) {
 Add-Type -Namespace Detent -Name Win -MemberDefinition @'
 [DllImport("user32.dll")] public static extern System.IntPtr SendMessageW(System.IntPtr h, uint m, System.IntPtr w, System.IntPtr l);
 [DllImport("user32.dll")] public static extern bool SetForegroundWindow(System.IntPtr h);
+[DllImport("user32.dll")] public static extern bool IsWindowVisible(System.IntPtr h);
+[DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern System.IntPtr FindWindowW(string c, string t);
 '@
 
 function Focused-Name {
@@ -168,6 +172,9 @@ Remove-Item $else -Recurse -Force -ErrorAction SilentlyContinue   # may be held 
 $probe = Start-Probe 'install' "$Dir\probe-decline.txt"
 $w = Find-Dialog 60
 Result 'confirmation window appears' ($null -ne $w)
+# UI Automation may list a hidden window, so ask Windows itself.
+$h = if ($w) { [IntPtr]$w.Current.NativeWindowHandle } else { [Detent.Win]::FindWindowW('#32770', 'Detent') }
+Result 'confirmation window is visible though the helper was started hidden' ($h -ne [IntPtr]::Zero -and [Detent.Win]::IsWindowVisible($h)) "hwnd $h"
 if ($w) {
     $text = Dialog-Text $w
     Result 'window lists the drivers and who asked' ($text -match 'Install \d+ drivers\?' -and $text -match 'command line') $text

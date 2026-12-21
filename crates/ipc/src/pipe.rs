@@ -150,7 +150,7 @@ mod win {
                 Shell::{
                     SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW,
                 },
-                WindowsAndMessaging::{AllowSetForegroundWindow, SW_HIDE},
+                WindowsAndMessaging::{AllowSetForegroundWindow, SW_SHOWNORMAL},
             },
         },
         core::{PCWSTR, PWSTR},
@@ -348,7 +348,12 @@ mod win {
         s.encode_wide().chain(std::iter::once(0)).collect()
     }
 
-    /// Starts `exe` elevated (`runas`: the UAC prompt) with `args`, hidden.
+    /// Starts `exe` elevated (`runas`: the UAC prompt) with `args`.
+    ///
+    /// Never with `SW_HIDE`: Windows applies the show state a process was
+    /// started with to its first window, and the helper's first window is
+    /// the confirmation. (The helper has no console, so nothing flashes up.)
+    ///
     /// Returns once the user has answered the prompt; an `io::Error` with
     /// [`super::ERROR_CANCELLED`] means they declined.
     pub fn launch_elevated(exe: &Path, args: &str) -> io::Result<HelperProcess> {
@@ -361,7 +366,7 @@ mod win {
             lpVerb: PCWSTR(verb.as_ptr()),
             lpFile: PCWSTR(file.as_ptr()),
             lpParameters: PCWSTR(params.as_ptr()),
-            nShow: SW_HIDE.0,
+            nShow: SW_SHOWNORMAL.0,
             ..Default::default()
         };
         // SAFETY: `info` is fully initialized with cbSize set; the strings it
