@@ -211,26 +211,12 @@ pub(crate) fn create_restore_point(description: &str) -> Result<RestorePointStat
             reason: format!("System Restore returned an invalid sequence number {sequence}"),
         });
     };
-    if let Some(Some(before)) = newest_before
-        && seq <= before
-    {
-        return Ok(reused(seq));
-    }
-    Ok(match restore_point_description_wmi(seq) {
-        Ok(Some(found)) if found == desc => RestorePointStatus::Created { sequence: seq },
-        Ok(Some(_)) => reused(seq),
-        Ok(None) => RestorePointStatus::Skipped {
-            reason: format!("Windows reported restore point {seq}, but it does not exist"),
-        },
-        // WMI unavailable: System Restore itself reported success.
-        Err(_) => RestorePointStatus::Created { sequence: seq },
-    })
-}
-
-fn reused(seq: u32) -> RestorePointStatus {
-    RestorePointStatus::Skipped {
-        reason: format!("Windows reused restore point {seq}: it makes at most one every 24 hours"),
-    }
+    Ok(crate::parse::judge_restore_point(
+        seq,
+        newest_before,
+        restore_point_description_wmi(seq).ok(),
+        &desc,
+    ))
 }
 
 /// The description of restore point `seq` from WMI (`root\default:SystemRestore`).

@@ -18,6 +18,7 @@ use detent_core::{
         SignerClass, UntrustedText,
     },
     ids::{ClassGuid, DeviceInstanceId, HardwareId, UpdateId},
+    journal::RestorePointStatus,
     source::{Failure, FailureKind},
     version::{DriverDate, DriverVersion},
 };
@@ -705,6 +706,41 @@ pub fn restore_point_description(s: &str) -> String {
     s.chars().filter(|c| !c.is_control()).take(64).collect()
 }
 
+/// What a successful `SRSetRestorePointW` that returned `seq` means.
+/// `newest_before`: the highest restore-point sequence number before BEGIN
+/// (`None`: WMI failed; `Some(None)`: there was none). `found`: point
+/// `seq`'s description afterwards (`None`: WMI failed; `Some(None)`: no
+/// such point). "Created" only when the point is known to be new: Windows
+/// hands back a point made in the last 24 hours (maybe by an earlier
+/// Detent run, with the same description) and still reports success.
+pub fn judge_restore_point(
+    seq: u32,
+    newest_before: Option<Option<u32>>,
+    found: Option<Option<String>>,
+    desc: &str,
+) -> RestorePointStatus {
+    let reused = || RestorePointStatus::Skipped {
+        reason: format!("Windows reused restore point {seq}: it makes at most one every 24 hours"),
+    };
+    let new = newest_before.map(|before| before.is_none_or(|b| seq > b));
+    if new == Some(false) {
+        return reused();
+    }
+    match found {
+        Some(None) => RestorePointStatus::Skipped {
+            reason: format!("Windows reported restore point {seq}, but it does not exist"),
+        },
+        Some(Some(d)) if d != desc => reused(),
+        // Ours, or WMI failed afterwards: new only if we know it is.
+        _ if new == Some(true) => RestorePointStatus::Created { sequence: seq },
+        _ => RestorePointStatus::Skipped {
+            reason: format!(
+                "Windows reported restore point {seq}, but Detent could not check that it is new"
+            ),
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
@@ -978,5 +1014,54 @@ mod tests {
             SignerClass::Unknown,
             "plain code signing is not a driver signature"
         );
+    }
+
+    #[test]
+    fn a_restore_point_is_created_only_when_known_to_be_new() {
+        let ours = || Some(Some("Detent".to_owned()));
+        let created =
+            |s: RestorePointStatus| matches!(s, RestorePointStatus::Created { sequence: 9 });
+        let skipped = |s: RestorePointStatus, why: &str| matches!(&s, RestorePointStatus::Skipped { reason } if reason.contains(why));
+        assert!(created(judge_restore_point(
+            9,
+            Some(Some(8)),
+            ours(),
+            "Detent"
+        )));
+        assert!(created(judge_restore_point(
+            9,
+            Some(None),
+            ours(),
+            "Detent"
+        )));
+        // WMI failed afterwards, but the number is new.
+        assert!(created(judge_restore_point(
+            9,
+            Some(Some(8)),
+            None,
+            "Detent"
+        )));
+        assert!(skipped(
+            judge_restore_point(9, Some(Some(9)), ours(), "Detent"),
+            "reused"
+        ));
+        assert!(skipped(
+            judge_restore_point(9, Some(Some(8)), Some(Some("Other".into())), "Detent"),
+            "reused"
+        ));
+        assert!(skipped(
+            judge_restore_point(9, Some(Some(8)), Some(None), "Detent"),
+            "does not exist"
+        ));
+        // WMI failed before BEGIN: even our own description may be a point
+        // from an earlier run today.
+        assert!(skipped(
+            judge_restore_point(9, None, ours(), "Detent"),
+            "could not check"
+        ));
+        assert!(skipped(
+            judge_restore_point(9, None, None, "Detent"),
+            "could not check"
+        ));
     }
 }
