@@ -1345,11 +1345,15 @@ dependencies = [
 name = "detent-helper"
 version = "0.1.0"
 dependencies = [
+ "detent-catalog",
  "detent-core",
  "detent-ipc",
+ "detent-sdio",
  "detent-winres",
  "detent-wu",
  "futures",
+ "serde",
+ "serde_json",
  "thiserror",
  "windows 0.101.0",
 ]
