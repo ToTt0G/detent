@@ -2,7 +2,9 @@
 //! whether it is a notebook (SMBIOS chassis type) and the system
 //! manufacturer (SMBIOS system information). `detent-sdio` turns them into
 //! its matcher `Target` (`Target::for_system`), so notebook-only pack
-//! folders (`*_nb\`) are used on notebooks of the matching vendor.
+//! folders (`*_nb\`) are used on notebooks of the matching vendor. The
+//! model, SKU and baseboard go to a paired depot, which picks OEM
+//! catalogs (Dell, HP, Lenovo) by them.
 //!
 //! SMBIOS comes from `GetSystemFirmwareTable('RSMB')` (no admin rights);
 //! the build from `HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion`
@@ -21,6 +23,31 @@ pub struct SystemFacts {
     pub chassis_types: Vec<u8>,
     /// SMBIOS system manufacturer (vendor text, untrusted; for matching only).
     pub manufacturer: Option<String>,
+    /// SMBIOS system product name (the model).
+    pub model: Option<String>,
+    /// SMBIOS system SKU number.
+    pub sku: Option<String>,
+    /// SMBIOS baseboard manufacturer.
+    pub baseboard_manufacturer: Option<String>,
+    /// SMBIOS baseboard product.
+    pub baseboard_product: Option<String>,
+}
+
+/// What [`parse_smbios`] reads. Every string is vendor text (untrusted).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Smbios {
+    /// Chassis types (type 3).
+    pub chassis_types: Vec<u8>,
+    /// System manufacturer (type 1, offset 4).
+    pub manufacturer: Option<String>,
+    /// System product name (type 1, offset 5).
+    pub model: Option<String>,
+    /// System SKU number (type 1, offset 0x19; SMBIOS 2.4 and later).
+    pub sku: Option<String>,
+    /// Baseboard manufacturer (type 2, offset 4).
+    pub baseboard_manufacturer: Option<String>,
+    /// Baseboard product (type 2, offset 5).
+    pub baseboard_product: Option<String>,
 }
 
 impl SystemFacts {
@@ -41,11 +68,12 @@ impl SystemFacts {
 }
 
 /// Parses a raw SMBIOS table (the structures, after the `RawSMBIOSData`
-/// header): chassis types from type 3 and the manufacturer from type 1.
+/// header): chassis types from type 3, system identity from type 1 and the
+/// baseboard from type 2 (the first of each).
 #[must_use]
-pub fn parse_smbios(table: &[u8]) -> (Vec<u8>, Option<String>) {
-    let mut chassis = Vec::new();
-    let mut manufacturer = None;
+pub fn parse_smbios(table: &[u8]) -> Smbios {
+    let mut out = Smbios::default();
+    let (mut seen1, mut seen2) = (false, false);
     let mut at = 0usize;
     // At most 4096 structures: real tables have well under 200.
     for _ in 0..4096 {
@@ -75,11 +103,21 @@ pub fn parse_smbios(table: &[u8]) -> (Vec<u8>, Option<String>) {
             (!t.is_empty()).then_some(t)
         };
         match kind {
-            1 if manufacturer.is_none() => manufacturer = string(formatted.get(4)),
+            1 if !seen1 => {
+                seen1 = true;
+                out.manufacturer = string(formatted.get(4));
+                out.model = string(formatted.get(5));
+                out.sku = string(formatted.get(0x19));
+            }
+            2 if !seen2 => {
+                seen2 = true;
+                out.baseboard_manufacturer = string(formatted.get(4));
+                out.baseboard_product = string(formatted.get(5));
+            }
             // Bit 7 of the type byte is the chassis lock flag.
             3 => {
                 if let Some(&t) = formatted.get(5) {
-                    chassis.push(t & 0x7F);
+                    out.chassis_types.push(t & 0x7F);
                 }
             }
             127 => break,
@@ -87,7 +125,7 @@ pub fn parse_smbios(table: &[u8]) -> (Vec<u8>, Option<String>) {
         }
         at = end + 2;
     }
-    (chassis, manufacturer)
+    out
 }
 
 /// Reads [`SystemFacts`] (Windows; elsewhere "needs Windows").
@@ -161,9 +199,13 @@ fn windows_facts() -> SystemFacts {
             // RawSMBIOSData: 4 bytes of version info, a u32 length, the table.
             let declared = u32::from_le_bytes([data[4], data[5], data[6], data[7]]) as usize;
             let table = &data[8..8usize.saturating_add(declared).min(data.len())];
-            let (chassis, manufacturer) = parse_smbios(table);
-            facts.chassis_types = chassis;
-            facts.manufacturer = manufacturer;
+            let s = parse_smbios(table);
+            facts.chassis_types = s.chassis_types;
+            facts.manufacturer = s.manufacturer;
+            facts.model = s.model;
+            facts.sku = s.sku;
+            facts.baseboard_manufacturer = s.baseboard_manufacturer;
+            facts.baseboard_product = s.baseboard_product;
         }
     }
     facts
@@ -192,18 +234,29 @@ mod tests {
     #[test]
     fn reads_chassis_and_manufacturer() {
         let mut t = structure(0, &[1, 2, 0, 0], &["BIOS vendor", "1.0"]);
-        // Type 1: Manufacturer is string 1 (offset 4 from the start).
-        t.extend(structure(1, &[1, 2, 3, 4], &["Dell Inc.", "XPS 13"]));
+        // Type 1: Manufacturer is string 1 (offset 4 from the start),
+        // product string 2 (offset 5), SKU string 3 (offset 0x19).
+        let mut sys = vec![0u8; 0x1b - 4];
+        sys[0] = 1;
+        sys[1] = 2;
+        sys[0x19 - 4] = 3;
+        t.extend(structure(1, &sys, &["Dell Inc.", "XPS 13 9340", "0C83"]));
+        t.extend(structure(2, &[1, 2], &["Dell Inc.", "0XRJ3Y"]));
         // Type 3: offset 5 is the chassis type; 0x89 = lock bit + 9 (Laptop).
         t.extend(structure(3, &[1, 0x89], &["Dell Inc."]));
         t.extend(structure(127, &[], &[]));
-        let (c, m) = parse_smbios(&t);
-        assert_eq!(c, vec![9]);
-        assert_eq!(m.as_deref(), Some("Dell Inc."));
+        let s = parse_smbios(&t);
+        assert_eq!(s.chassis_types, vec![9]);
+        assert_eq!(s.manufacturer.as_deref(), Some("Dell Inc."));
+        assert_eq!(s.model.as_deref(), Some("XPS 13 9340"));
+        assert_eq!(s.sku.as_deref(), Some("0C83"));
+        assert_eq!(s.baseboard_manufacturer.as_deref(), Some("Dell Inc."));
+        assert_eq!(s.baseboard_product.as_deref(), Some("0XRJ3Y"));
         let f = SystemFacts {
             build: Some(26100),
-            chassis_types: c,
-            manufacturer: m,
+            chassis_types: s.chassis_types,
+            manufacturer: s.manufacturer,
+            ..SystemFacts::default()
         };
         assert_eq!(f.laptop(), Some(true));
     }
@@ -211,7 +264,7 @@ mod tests {
     #[test]
     fn desktop_and_unknown() {
         let t = structure(3, &[1, 3], &[]);
-        let (c, _) = parse_smbios(&t);
+        let c = parse_smbios(&t).chassis_types;
         assert_eq!(c, vec![3]);
         let f = SystemFacts {
             chassis_types: c,
@@ -227,6 +280,11 @@ mod tests {
         for n in 0..t.len() {
             let _ = parse_smbios(&t[..n]);
         }
-        assert_eq!(parse_smbios(&[1, 200, 0, 0]).1, None);
+        assert_eq!(parse_smbios(&[1, 200, 0, 0]).manufacturer, None);
+        // An SMBIOS 2.0 system structure has no SKU field.
+        let old = structure(1, &[1, 2, 3, 4], &["Acer", "Aspire"]);
+        let s = parse_smbios(&old);
+        assert_eq!(s.model.as_deref(), Some("Aspire"));
+        assert_eq!(s.sku, None);
     }
 }
