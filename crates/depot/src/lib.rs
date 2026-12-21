@@ -6,6 +6,11 @@
 
 pub mod bundle;
 pub mod config;
+pub mod depot;
+pub mod plan;
+pub mod shelf;
 pub mod source;
 pub mod sources;
 pub mod store;
+#[cfg(test)]
+mod testing;
