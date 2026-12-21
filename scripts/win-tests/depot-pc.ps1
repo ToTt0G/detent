@@ -21,8 +21,27 @@
 #   Start-Process powershell -ArgumentList '-NoExit','-ExecutionPolicy','Bypass','-File','.\depot-pc.ps1'
 #
 # Prints PASS/FAIL per check; screenshots and outputs go to .\out.
+#
+# With -Link 'detent://pair?url=https://<server>&code=...' (a fresh code
+# from `detent-depot pair` on your server) it pairs with that real depot
+# instead of the mock, skips the declined pairing (a used code is gone),
+# also lists the updates (`detent --json updates`, read-only) and, since
+# the real depot may have nothing new for this PC, records rather than
+# requires a notification. It unpairs at the end, which removes the device
+# on the depot.
+
+param([string]$Link = '')
 
 $ErrorActionPreference = 'Stop'
+# Started from PowerShell 7, Windows PowerShell inherits 7's module path and
+# then fails to load its own modules (Get-FileHash, ScheduledTasks, ...).
+if ($PSVersionTable.PSVersion.Major -lt 6) {
+    $env:PSModulePath = @(
+        "$([Environment]::GetFolderPath('MyDocuments'))\WindowsPowerShell\Modules",
+        "$env:ProgramFiles\WindowsPowerShell\Modules",
+        "$env:SystemRoot\system32\WindowsPowerShell\v1.0\Modules"
+    ) -join ';'
+}
 # Keep this file ASCII-only: Windows PowerShell 5.1 reads BOM-less files as cp1252.
 [Console]::OutputEncoding = [Text.Encoding]::UTF8
 Set-Location $PSScriptRoot
@@ -72,6 +91,13 @@ function Run-Detent([string]$argline, [string]$name, [int]$seconds = 60) {
     $out = (Get-Content "out\$name.out.txt" -Raw -ErrorAction SilentlyContinue)
     $err = (Get-Content "out\$name.err.txt" -Raw -ErrorAction SilentlyContinue)
     @{ code = $p.ExitCode; out = "$out"; err = "$err" }
+}
+
+function Sha256([string]$path) {
+    $h = [Security.Cryptography.SHA256]::Create()
+    $f = [IO.File]::OpenRead($path)
+    try { -join ($h.ComputeHash($f) | ForEach-Object { $_.ToString('x2') }) }
+    finally { $f.Dispose(); $h.Dispose() }
 }
 
 function Json($text) { try { $text | ConvertFrom-Json } catch { $null } }
@@ -203,7 +229,7 @@ if (Test-Path .\SHA256SUMS) {
     $bad = @(Get-Content .\SHA256SUMS | Where-Object { $_ } | ForEach-Object {
         $sum, $file = $_ -split '\s+', 2
         $file = $file.TrimStart('*')
-        if ((Get-FileHash "$Dir\$file" -Algorithm SHA256).Hash.ToLower() -ne $sum.ToLower()) { $file }
+        if ((Sha256 "$Dir\$file") -ne $sum.ToLower()) { $file }
     })
     Check 'binaries match SHA256SUMS' ($bad.Count -eq 0) ($bad -join ', ')
 }
@@ -221,36 +247,58 @@ $env:DETENT_SETTINGS = $settings
 App-Shots 'unpaired'
 
 # --- 2. pairing, declined in the helper's window ----------------------------------
-$m = Start-Mock 'mock-1'
-Check 'mock depot prints a pairing link' ($null -ne $m.link) "$($m.link)"
-$r = Run-Answering "--fake --test-helper depot pair $($m.link)" 'pair-decline' 'Cancel'
-Check 'decline: one helper window, exit 4' ($r.windows -eq 1 -and $r.code -eq 4) "windows=$($r.windows) exit=$($r.code)"
-$s = if (Test-Path $settings) { Json (Get-Content $settings -Raw) } else { $null }
-Check 'decline: nothing saved' (-not $s -or -not $s.depot)
-Stop-Ours 'mock-depot'
+$real = $Link -ne ''
+if ($real) {
+    $hostPattern = [regex]::Escape(([Uri][Uri]::UnescapeDataString(($Link -split 'url=', 2)[1].Split('&')[0])).Host)
+    $pairLink = $Link
+} else {
+    $m = Start-Mock 'mock-1'
+    Check 'mock depot prints a pairing link' ($null -ne $m.link) "$($m.link)"
+    $r = Run-Answering "--fake --test-helper depot pair $($m.link)" 'pair-decline' 'Cancel'
+    Check 'decline: one helper window, exit 4' ($r.windows -eq 1 -and $r.code -eq 4) "windows=$($r.windows) exit=$($r.code)"
+    $s = if (Test-Path $settings) { Json (Get-Content $settings -Raw) } else { $null }
+    Check 'decline: nothing saved' (-not $s -or -not $s.depot)
+    Stop-Ours 'mock-depot'
+    $m = Start-Mock 'mock-2'
+    $hostPattern = '127\.0\.0\.1:8740'
+    $pairLink = $m.link
+}
 
 # --- 3. pairing, allowed ------------------------------------------------------------
-$m = Start-Mock 'mock-2'
-$r = Run-Answering "--fake --test-helper --json depot pair $($m.link)" 'pair-allow' 'Allow'
+$r = Run-Answering "--fake --test-helper --json depot pair `"$pairLink`"" 'pair-allow' 'Allow'
 $doc = Json $r.out
 Check 'allow: exit 0, paired' ($r.code -eq 0 -and $doc.data.paired) "exit=$($r.code)"
-Check 'helper window asks to allow the server' ($r.dialog -match 'driver server' -and $r.dialog -match '127\.0\.0\.1:8740' -and $r.dialog -match 'command line') $r.dialog
+Check 'helper window asks to allow the server' ($r.dialog -match 'driver server' -and $r.dialog -match $hostPattern -and $r.dialog -match 'command line') $r.dialog
 $s = Json (Get-Content $settings -Raw)
 Check 'settings: depot saved, catalog/NVIDIA/packs off' ($s.depot.token -and -not $s.sources.catalog -and $s.sources.nvidia -eq 'off' -and -not $s.sources.driver_packs)
 
 $r = Run-Detent '--fake --json depot status' 'status'
 $doc = Json $r.out
-Check 'status: reachable, notifications on' ($r.code -eq 0 -and $doc.data.reachable -and $doc.data.notify) "exit=$($r.code) $($r.err)"
+Check 'status: reachable, notifications on' ($r.code -eq 0 -and $doc.data.reachable -and $doc.data.notify) "exit=$($r.code) version=$($doc.data.version) $($r.err)"
+
+if ($real) {
+    # Read-only: Windows Update and the depot are asked, nothing installs.
+    $r = Run-Detent '--json updates' 'updates' 900
+    $doc = Json $r.out
+    $fromDepot = @($doc.data.updates | Where-Object { $_.source -eq 'depot' })
+    $depotWarn = @($doc.data.warnings | Where-Object { "$($_.source)$($_.message)" -match 'depot|driver server' })
+    Check 'updates: exit 0, no driver server warning' ($r.code -eq 0 -and $depotWarn.Count -eq 0) "exit=$($r.code) updates=$(@($doc.data.updates).Count) from_depot=$($fromDepot.Count) $($depotWarn | ConvertTo-Json -Compress) $($r.err)"
+    foreach ($u in $fromDepot) { Write-Host "      depot: $($u.device_name): $($u.installed_version) -> $($u.version) ($($u.title))" }
+}
 
 # --- 4. notify: one real toast --------------------------------------------------------
-$r = Run-Detent '--json notify' 'notify-1' 120
+$r = Run-Detent '--json notify' 'notify-1' 300
 $doc = Json $r.out
-Check 'notify: a message, shown as a toast' ($r.code -eq 0 -and $doc.data.message -and $doc.data.shown) "exit=$($r.code) msg='$($doc.data.message)' $($r.err)"
+if ($real) {
+    Check 'notify: checked the real depot' ($r.code -eq 0 -and $doc.data.checked) "exit=$($r.code) msg='$($doc.data.message)' shown=$($doc.data.shown) $($r.err)"
+} else {
+    Check 'notify: a message, shown as a toast' ($r.code -eq 0 -and $doc.data.message -and $doc.data.shown) "exit=$($r.code) msg='$($doc.data.message)' $($r.err)"
+}
 Start-Sleep -Milliseconds 1500
 $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
 Shot-Rect $b.X $b.Y $b.Width $b.Height 'toast-screen.png'
 Shot-Rect ($b.Right - 480) ($b.Bottom - 320) 480 320 'toast.png'
-$r = Run-Detent '--json notify' 'notify-2' 120
+$r = Run-Detent '--json notify' 'notify-2' 300
 $doc = Json $r.out
 Check 'notify again: nothing new' ($r.code -eq 0 -and $doc.data.checked -and -not $doc.data.message) "exit=$($r.code) $($r.err)"
 Check 'notify state file next to the settings' (Test-Path "$Dir\out\notify.json")
