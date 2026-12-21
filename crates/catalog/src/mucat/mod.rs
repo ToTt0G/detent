@@ -166,14 +166,33 @@ pub fn queryable(id: &HardwareId) -> bool {
     s.contains("DEV_") || s.contains("PID_") || s.starts_with("INTELAUDIO\\")
 }
 
+/// `id` without its `&REV_xx` part, for PCI and HD Audio ids.
+///
+/// The catalog finds nothing for these with a revision
+/// (`PCI\VEN_8086&DEV_2723&SUBSYS_00848086&REV_1A`, and the same for HD
+/// Audio codecs), while the id without it finds the updates that list it,
+/// with or without a revision: its search matches the start of an id. USB
+/// ids with a revision are found.
+fn without_revision(id: &HardwareId) -> HardwareId {
+    let s = id.as_str();
+    let bus = s.split('\\').next().unwrap_or("");
+    if !matches!(bus, "PCI" | "HDAUDIO" | "INTELAUDIO") {
+        return id.clone();
+    }
+    let kept: Vec<&str> = s.split('&').filter(|p| !p.starts_with("REV_")).collect();
+    HardwareId::new(kept.join("&")).unwrap_or_else(|_| id.clone())
+}
+
 /// The ids to search for `d`, most specific first: its hardware ids, then
-/// its compatible ids, the queryable ones only, at most `max`.
+/// its compatible ids, the queryable ones only, PCI and HD Audio ids without
+/// their revision ([`without_revision`]), at most `max`.
 #[must_use]
 pub fn queries(d: &Device, max: usize) -> Vec<HardwareId> {
     let mut out: Vec<HardwareId> = Vec::new();
     for id in d.hardware_ids.iter().chain(&d.compatible_ids) {
-        if queryable(id) && !out.contains(id) {
-            out.push(id.clone());
+        let id = without_revision(id);
+        if queryable(&id) && !out.contains(&id) {
+            out.push(id);
         }
         if out.len() >= max {
             break;
@@ -859,14 +878,32 @@ mod tests {
             None,
         );
         let q: Vec<String> = queries(&d, 9).into_iter().map(String::from).collect();
+        // Revisions dropped: the catalog finds nothing with them.
         assert_eq!(
             q,
             [
-                r"PCI\VEN_10DE&DEV_1C03&SUBSYS_85AE1043&REV_A1",
                 r"PCI\VEN_10DE&DEV_1C03&SUBSYS_85AE1043",
-                r"PCI\VEN_10DE&DEV_1C03&REV_A1",
                 r"PCI\VEN_10DE&DEV_1C03"
             ]
+        );
+        let codec = device(
+            &[r"HDAUDIO\FUNC_01&VEN_10EC&DEV_0897&SUBSYS_10431603&REV_1000"],
+            &[r"HDAUDIO\FUNC_01&VEN_10EC&DEV_0897&REV_1000"],
+            None,
+        );
+        let q: Vec<String> = queries(&codec, 9).into_iter().map(String::from).collect();
+        assert_eq!(
+            q,
+            [
+                r"HDAUDIO\FUNC_01&VEN_10EC&DEV_0897&SUBSYS_10431603",
+                r"HDAUDIO\FUNC_01&VEN_10EC&DEV_0897"
+            ]
+        );
+        // USB ids keep theirs.
+        let usb = device(&[r"USB\VID_8087&PID_0029&REV_0001"], &[], None);
+        assert_eq!(
+            queries(&usb, 9)[0].as_str(),
+            r"USB\VID_8087&PID_0029&REV_0001"
         );
         assert!(!queryable(&HardwareId::new(r"ACPI\PNP0A08").unwrap()));
         assert!(!queryable(&HardwareId::new(r"USB\ROOT_HUB30").unwrap()));
