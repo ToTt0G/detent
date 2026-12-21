@@ -126,6 +126,30 @@ pub(crate) fn enumerate() -> Result<Vec<RawDevice>, Failure> {
     Ok(out)
 }
 
+/// Raw `DEVPKEY_Device_ExtendedConfigurationIds` of every present device
+/// that has the property (diagnostics).
+pub(crate) fn extension_config_ids() -> Result<Vec<(String, Vec<String>)>, Failure> {
+    let set = DevInfoSet::present()?;
+    let mut out = Vec::new();
+    for index in 0.. {
+        let mut data = devinfo_data();
+        // SAFETY: valid set, `data.cbSize` initialized.
+        match unsafe { SetupDiEnumDeviceInfo(set.0, index, &raw mut data) } {
+            Ok(()) => {}
+            Err(e) if e.code() == ERROR_NO_MORE_ITEMS.to_hresult() => break,
+            Err(e) => return Err(failure("listing devices")(e)),
+        }
+        if let (Some(id), Some(PropValue::StringList(l))) = (
+            instance_id(&set, &data),
+            property(&set, &data, &DEVPKEY_Device_ExtendedConfigurationIds),
+        ) && !l.is_empty()
+        {
+            out.push((id, l));
+        }
+    }
+    Ok(out)
+}
+
 /// Reads one device by instance id, present or not. `None` if unknown.
 pub(crate) fn read_one(id: &DeviceInstanceId) -> Result<Option<RawDevice>, Failure> {
     let set = DevInfoSet::empty()?;

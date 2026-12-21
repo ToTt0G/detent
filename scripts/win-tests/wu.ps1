@@ -51,6 +51,9 @@ if ($gpu) {
     $winver = (Get-CimInstance Win32_VideoController | Where-Object { $_.PNPDeviceID -eq $gpu.instance_id }).DriverVersion
     Check 'gpu: version equals WMI DriverVersion' ($winver -and ([version]$winver -eq [version]$d.version)) "(WMI $winver)"
 }
+# The read-back must use the real GPU (PCI\VEN_10DE...), not a virtual
+# ROOT\DISPLAY adapter that happens to be listed first.
+Check 'readback uses the NVIDIA GPU' ($gpu -and $inv.readback.device -eq $gpu.instance_id) "$($inv.readback.device)"
 Check 'readback equals inventory' ($inv.readback.matches_inventory -eq $true) "$($inv.readback.device)"
 $oem = $inv.inventory.items | Where-Object { $_.installed.inf_name -like 'oem*' }
 $unknown = $oem | Where-Object { $_.installed.signer -eq 'unknown' }

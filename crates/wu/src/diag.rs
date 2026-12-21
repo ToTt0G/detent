@@ -24,3 +24,15 @@ pub fn raw_driver_updates() -> BoxFuture<'static, Result<Vec<WuDriverUpdate>, Fa
     #[cfg(not(windows))]
     crate::needs_windows()
 }
+
+/// `(instance id, ExtendedConfigurationIds entries)` per device.
+pub type ExtensionIds = Vec<(String, Vec<String>)>;
+
+/// `DEVPKEY_Device_ExtendedConfigurationIds` of every present device that
+/// has any, as Windows reports them.
+pub fn raw_extension_config_ids() -> BoxFuture<'static, Result<ExtensionIds, Failure>> {
+    #[cfg(windows)]
+    return crate::on_mta_thread("extensions", crate::inventory::extension_config_ids);
+    #[cfg(not(windows))]
+    crate::needs_windows()
+}

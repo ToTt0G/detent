@@ -332,6 +332,44 @@ pub fn source_files(inf: &Inf) -> Result<Vec<Vec<String>>, String> {
     Ok(out)
 }
 
+/// The files of an extracted package that must hash into its catalog:
+/// the INF itself and every file its `[SourceDisksFiles]` name, below the
+/// INF's folder. Returns `(catalog, members)`. Fails if the INF names no
+/// catalog, a file is missing, or a name would leave the package.
+pub fn package_members(
+    inf_path: &std::path::Path,
+) -> Result<(std::path::PathBuf, Vec<std::path::PathBuf>), String> {
+    let meta = std::fs::metadata(inf_path).map_err(|e| format!("{}: {e}", inf_path.display()))?;
+    if !meta.is_file() || meta.len() > MAX_INF_BYTES as u64 {
+        return Err(format!("{} is not a usable INF file", inf_path.display()));
+    }
+    let bytes = std::fs::read(inf_path).map_err(|e| format!("{}: {e}", inf_path.display()))?;
+    let inf = Inf::parse(&decode(&bytes));
+    let dir = inf_path
+        .parent()
+        .ok_or_else(|| "the INF has no folder".to_owned())?;
+    let catalog_name = version_info(&inf)
+        .catalog
+        .ok_or_else(|| "the INF names no catalog (.cat) file, so it cannot be verified".to_owned())?;
+    let catalog_rel =
+        safe_components(&catalog_name).ok_or_else(|| format!("unsafe catalog name {catalog_name:?}"))?;
+    let catalog = catalog_rel.iter().fold(dir.to_path_buf(), |p, c| p.join(c));
+    if !catalog.is_file() {
+        return Err(format!("the catalog {catalog_name} is not in the package"));
+    }
+    let mut members = vec![inf_path.to_path_buf()];
+    for rel in source_files(&inf).map_err(|n| format!("{n:?} would leave the package"))? {
+        let path = rel.iter().fold(dir.to_path_buf(), |p, c| p.join(c));
+        let m = std::fs::symlink_metadata(&path)
+            .map_err(|_| format!("{} is named by the INF but missing", rel.join("\\")))?;
+        if !m.is_file() {
+            return Err(format!("{} is not a regular file", rel.join("\\")));
+        }
+        members.push(path);
+    }
+    Ok((catalog, members))
+}
+
 /// The INF names (e.g. `oem77.inf`) in `DEVPKEY_Device_ExtendedConfigurationIds`
 /// entries, lower case, without duplicates. Entries look like
 /// `oem77.inf:<hash>:<section>:<version>:<hardware id>`; only a leading plain
@@ -464,5 +502,27 @@ DiskName = "SteelSeries ""Disk"""
             r"usb.inf:abc".into(),
         ];
         assert_eq!(extension_infs(&ids), vec!["oem77.inf", "usb.inf"]);
+    }
+
+    #[test]
+    fn package_members_lists_inf_and_files() {
+        let dir = std::env::temp_dir().join(format!("detent-wu-inf-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("x64")).unwrap();
+        std::fs::create_dir_all(dir.join("docs")).unwrap();
+        std::fs::write(dir.join("ext.inf"), EXT).unwrap();
+        std::fs::write(dir.join("ssext64.cat"), b"cat").unwrap();
+        std::fs::write(dir.join("x64").join("ssext.dll"), b"dll").unwrap();
+        std::fs::write(dir.join("docs").join("readme.txt"), b"t").unwrap();
+        let missing = package_members(&dir.join("ext.inf")).unwrap_err();
+        assert!(missing.contains("quoted name.sys"), "{missing}");
+        std::fs::write(dir.join("quoted name.sys"), b"s").unwrap();
+        let (cat, members) = package_members(&dir.join("ext.inf")).unwrap();
+        assert_eq!(cat, dir.join("ssext64.cat"));
+        assert_eq!(members.len(), 4);
+        assert_eq!(members[0], dir.join("ext.inf"));
+        std::fs::write(dir.join("nocat.inf"), "[Version]\nClass=Net\n").unwrap();
+        assert!(package_members(&dir.join("nocat.inf")).unwrap_err().contains("no catalog"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

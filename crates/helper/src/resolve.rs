@@ -116,15 +116,15 @@ pub fn matches(item: &InstallItem, c: &Candidate) -> bool {
         (
             InstallItem::InstallWindowsUpdate { update_id },
             CandidateSource::WindowsUpdate { update_id: u, .. },
+        )
+        | (
+            InstallItem::InstallCatalogDriver { update_id },
+            CandidateSource::Catalog { update_id: u, .. },
         ) => u == update_id,
         (
             InstallItem::InstallPackDriver { manifest_id },
             CandidateSource::Pack { manifest_id: m, .. },
         ) => m == manifest_id,
-        (
-            InstallItem::InstallCatalogDriver { update_id },
-            CandidateSource::Catalog { update_id: u, .. },
-        ) => u == update_id,
         (
             InstallItem::InstallNvidiaDriver {
                 download_id,

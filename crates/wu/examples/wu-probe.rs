@@ -97,11 +97,16 @@ mod probe {
 
         // Read-back of one bound driver (the display adapter if there is one),
         // the same call the helper makes after an install.
-        if let Some(d) = devices
-            .iter()
-            .filter(|d| d.installed.is_some())
-            .find(|d| d.category() == Category::Display)
-            .or_else(|| devices.iter().find(|d| d.installed.is_some()))
+        // Read back a real GPU: NVIDIA first, then any PCI display adapter
+        // (not ROOT\DISPLAY virtual adapters), then any device with a driver.
+        let with_driver = || devices.iter().filter(|d| d.installed.is_some());
+        let pci_display =
+            |d: &&detent_core::Device| d.category() == Category::Display && d.instance_id.as_str().starts_with("PCI\\");
+        if let Some(d) = with_driver()
+            .filter(pci_display)
+            .find(|d| d.instance_id.as_str().starts_with("PCI\\VEN_10DE&"))
+            .or_else(|| with_driver().find(pci_display))
+            .or_else(|| with_driver().next())
         {
             let back = block_on(helper::read_bound_driver(d.instance_id.clone()));
             let same = back
