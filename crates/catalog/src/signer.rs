@@ -9,8 +9,8 @@
 //!   Verification": attestation-signed (not tested).
 //!
 //! This is a byte scan for the DER-encoded OIDs, not a signature check. It
-//! keeps the candidate honest (a package claimed as WHQL that carries only
-//! an attestation signature fails `verify`); the helper's `WinVerifyTrust`
+//! classifies a Microsoft-signed catalog honestly as `Whql` or `Attestation`
+//! (and rejects catalogs with neither EKU); the helper's `WinVerifyTrust`
 //! on the catalog is what proves anything.
 
 use detent_core::SignerClass;

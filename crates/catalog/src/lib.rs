@@ -40,6 +40,7 @@
 #![cfg_attr(test, allow(clippy::unwrap_used))]
 
 pub mod blocking;
+mod cab_extract;
 pub mod cache;
 pub mod dedupe;
 pub mod error;

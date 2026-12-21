@@ -10,14 +10,14 @@
 //! are capped before and while writing.
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, HashSet},
     fs,
     io::{self, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
 };
 
-use sevenz_rust2::{ArchiveReader, EntryDecision, Password};
+use sevenz_rust2::{Archive, BlockDecoder, Password};
 
 use crate::error::SourceError;
 
@@ -74,7 +74,13 @@ struct Writer<'a> {
 }
 
 impl Writer<'_> {
-    fn write(&mut self, name: &str, r: &mut dyn Read) -> Result<(), SourceError> {
+    fn write_exact(
+        &mut self,
+        name: &str,
+        r: &mut dyn Read,
+        expected: u64,
+        actual_decoded: &mut u64,
+    ) -> Result<(), SourceError> {
         let rel = safe_relative(name).ok_or_else(|| {
             SourceError::Verification(format!("unsafe file name {name:?} in archive"))
         })?;
@@ -94,6 +100,7 @@ impl Writer<'_> {
             .open(&path)
             .map_err(|e| SourceError::io(&path, e))?;
         let mut buf = vec![0u8; 256 * 1024];
+        let mut written: u64 = 0;
         loop {
             if self.cancel.load(Ordering::Relaxed) {
                 return Err(SourceError::Cancelled);
@@ -103,9 +110,16 @@ impl Writer<'_> {
                 message: e.to_string(),
             })?;
             if n == 0 {
-                return Ok(());
+                break;
             }
-            self.bytes += n as u64;
+            written = written.saturating_add(n as u64);
+            *actual_decoded = actual_decoded.saturating_add(n as u64);
+            self.bytes = self.bytes.saturating_add(n as u64);
+            if written > expected || *actual_decoded > MAX_DECODED_BYTES {
+                return Err(SourceError::Verification(format!(
+                    "{name}: more data than the archive declares"
+                )));
+            }
             if self.bytes > MAX_EXTRACT_BYTES {
                 return Err(SourceError::TooLarge {
                     what: "extracted driver",
@@ -116,12 +130,18 @@ impl Writer<'_> {
                 .map_err(|e| SourceError::io(&path, e))?;
             (self.progress)(self.bytes, self.total.max(self.bytes));
         }
+        if written != expected {
+            return Err(SourceError::Verification(format!(
+                "{name}: truncated in archive"
+            )));
+        }
+        Ok(())
     }
 }
 
 /// Runs `f` into a fresh `dest` (replacing an older one); removes `dest`
 /// again if `f` fails.
-fn into_fresh_dir(
+pub(crate) fn into_fresh_dir(
     dest: &Path,
     f: impl FnOnce(&Path) -> Result<(), SourceError>,
 ) -> Result<(), SourceError> {
@@ -144,43 +164,7 @@ pub fn extract_cab(
     progress: &dyn Fn(u64, u64),
     cancel: &AtomicBool,
 ) -> Result<usize, SourceError> {
-    let bad = |e: &dyn std::fmt::Display| SourceError::Archive {
-        path: cab.to_owned(),
-        message: e.to_string(),
-    };
-    let file = fs::File::open(cab).map_err(|e| SourceError::io(cab, e))?;
-    let mut cabinet = cab::Cabinet::new(io::BufReader::new(file)).map_err(|e| bad(&e))?;
-    let mut names = Vec::new();
-    let mut total = 0u64;
-    for folder in cabinet.folder_entries() {
-        for entry in folder.file_entries() {
-            names.push(entry.name().to_owned());
-            total += u64::from(entry.uncompressed_size());
-        }
-    }
-    if names.len() > MAX_EXTRACT_FILES || total > MAX_EXTRACT_BYTES {
-        return Err(bad(&"cabinet is implausibly large"));
-    }
-    if names.is_empty() {
-        return Err(bad(&"cabinet is empty"));
-    }
-    let count = names.len();
-    into_fresh_dir(dest, |dest| {
-        let mut w = Writer {
-            dest,
-            files: 0,
-            bytes: 0,
-            total,
-            progress,
-            cancel,
-        };
-        for name in &names {
-            let mut r = cabinet.read_file(name).map_err(|e| bad(&e))?;
-            w.write(name, &mut r)?;
-        }
-        Ok(())
-    })?;
-    Ok(count)
+    crate::cab_extract::extract_cab(cab, dest, progress, cancel)
 }
 
 /// A reader over `inner` that starts at `base` (the 7z archive inside an EXE).
@@ -207,7 +191,12 @@ impl<R: Read> Read for OffsetReader<R> {
 impl<R: Seek> Seek for OffsetReader<R> {
     fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
         let abs = match pos {
-            SeekFrom::Start(n) => self.inner.seek(SeekFrom::Start(self.base + n))?,
+            SeekFrom::Start(n) => {
+                let target = self.base.checked_add(n).ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "archive seek overflow")
+                })?;
+                self.inner.seek(SeekFrom::Start(target))?
+            }
             other => self.inner.seek(other)?,
         };
         abs.checked_sub(self.base)
@@ -269,7 +258,7 @@ fn find_7z_in(head: &[u8], file_len: u64) -> Option<u64> {
     None
 }
 
-fn norm(s: &str) -> String {
+pub(crate) fn norm(s: &str) -> String {
     s.replace('\\', "/").to_ascii_lowercase()
 }
 
@@ -294,84 +283,73 @@ pub fn extract_sfx_folder(
     let base = find_7z(&mut file, len)
         .map_err(|e| SourceError::io(exe, e))?
         .ok_or_else(|| bad(&"no 7-Zip archive inside (not a self-extracting installer)"))?;
-    let reader = OffsetReader::new(file, base).map_err(|e| SourceError::io(exe, e))?;
-    let mut archive =
-        ArchiveReader::new_with_memory_limit(reader, Password::empty(), DECODER_MEMORY_LIMIT_KB)
-            .map_err(|e| bad(&e))?;
+    let mut reader = OffsetReader::new(file, base).map_err(|e| SourceError::io(exe, e))?;
+    let password = Password::empty();
+    let archive = Archive::read_with_memory_limit(&mut reader, &password, DECODER_MEMORY_LIMIT_KB)
+        .map_err(|e| bad(&e))?;
     let prefix = format!("{}/", norm(folder).trim_end_matches('/'));
 
-    // Which entries we want, which blocks hold them, how much they are.
-    let (wanted, blocks, total) = {
-        let a = archive.archive();
-        let mut wanted = BTreeSet::new();
-        let mut blocks = BTreeSet::new();
-        let mut total = 0u64;
-        for (i, e) in a.files.iter().enumerate() {
-            if e.is_directory() || !norm(e.name()).starts_with(&prefix) {
-                continue;
-            }
-            if safe_relative(e.name()).is_none() {
-                return Err(SourceError::Verification(format!(
-                    "unsafe file name {:?} in archive",
-                    e.name()
-                )));
-            }
-            wanted.insert(e.name().to_owned());
-            total = total.saturating_add(e.size());
-            if let Some(&Some(b)) = a.stream_map.file_block_index.get(i) {
-                blocks.insert(b);
-            }
+    // Identify wanted entries by exact archive index (not by entry name, so a
+    // duplicate name in an unrelated solid block can never trick us into
+    // decoding that block).
+    let mut wanted = BTreeSet::new();
+    let mut seen_names = HashSet::new();
+    let mut blocks = BTreeSet::new();
+    let mut total = 0u64;
+    for (i, e) in archive.files.iter().enumerate() {
+        if e.is_directory() || !norm(e.name()).starts_with(&prefix) {
+            continue;
         }
-        (wanted, blocks, total)
-    };
+        if archive.is_file_encrypted(i) {
+            return Err(bad(&"encrypted entries are not supported"));
+        }
+        if safe_relative(e.name()).is_none() {
+            return Err(SourceError::Verification(format!(
+                "unsafe file name {:?} in archive",
+                e.name()
+            )));
+        }
+        if !seen_names.insert(norm(e.name())) {
+            return Err(SourceError::Verification(format!(
+                "duplicate file name {:?} in archive",
+                e.name()
+            )));
+        }
+        wanted.insert(i);
+        total = total.saturating_add(e.size());
+        if let Some(&Some(b)) = archive.stream_map.file_block_index.get(i) {
+            blocks.insert(b);
+        }
+    }
     if wanted.is_empty() {
         return Err(bad(&format!("the installer has no {folder} folder")));
     }
     if wanted.len() > MAX_EXTRACT_FILES || total > MAX_EXTRACT_BYTES {
         return Err(bad(&"driver folder is implausibly large"));
     }
-    // Everything in a block we decode is decompressed, wanted or not: cap
-    // it too, so a small archive can't declare a huge entry in front of the
-    // driver files and keep the helper decoding for hours.
-    let decoded = {
-        let a = archive.archive();
-        a.files
+
+    // Everything in a block up to the last wanted entry in that block must be
+    // decompressed: cap that before decoding any block.
+    let mut decoded: u64 = 0;
+    for &b in &blocks {
+        let last = wanted
             .iter()
-            .enumerate()
-            .filter(|(i, _)| {
-                a.stream_map
-                    .file_block_index
-                    .get(*i)
-                    .copied()
-                    .flatten()
-                    .is_some_and(|b| blocks.contains(&b))
-            })
-            .fold(0u64, |n, (_, e)| n.saturating_add(e.size()))
-    };
+            .copied()
+            .filter(|&i| archive.stream_map.file_block_index.get(i) == Some(&Some(b)))
+            .max();
+        let first = archive.stream_map.block_first_file_index.get(b).copied();
+        if let (Some(first), Some(last)) = (first, last) {
+            for e in archive.files.get(first..=last).unwrap_or_default() {
+                decoded = decoded.saturating_add(e.size());
+            }
+        }
+    }
     if decoded > MAX_DECODED_BYTES {
         return Err(bad(
             &"the driver folder's archive blocks are implausibly large",
         ));
     }
-    // Whether an entry's block holds something we want, by entry name. The
-    // callback is not called once per archive entry in order (a skipped
-    // block's other entries, and empty entries, are visited differently),
-    // so a running counter would describe the wrong entry.
-    let needed_by_name: std::collections::HashMap<String, bool> = {
-        let a = archive.archive();
-        let mut m = std::collections::HashMap::new();
-        for (i, e) in a.files.iter().enumerate() {
-            let needed = a
-                .stream_map
-                .file_block_index
-                .get(i)
-                .copied()
-                .flatten()
-                .is_some_and(|b| blocks.contains(&b));
-            *m.entry(e.name().to_owned()).or_insert(false) |= needed;
-        }
-        m
-    };
+
     let count = wanted.len();
     into_fresh_dir(dest, |dest| {
         let mut w = Writer {
@@ -382,50 +360,72 @@ pub fn extract_sfx_folder(
             progress,
             cancel,
         };
-        let mut failure = None;
-        let mut left = count;
-        let r = archive.for_each_entries_with_decision(|entry, reader| {
-            if left == 0 {
-                return Ok(EntryDecision::Stop);
+        let mut actual_decoded: u64 = 0;
+        // Streamless (0-byte) wanted entries have no block.
+        for &i in &wanted {
+            let e = &archive.files[i];
+            if !e.has_stream() {
+                w.write_exact(e.name(), &mut io::empty(), 0, &mut actual_decoded)?;
             }
-            if cancel.load(Ordering::Relaxed) {
-                failure = Some(SourceError::Cancelled);
-                return Ok(EntryDecision::Stop);
-            }
-            if entry.is_directory() || !wanted.contains(entry.name()) {
-                // Blocks holding nothing we want are skipped, not decoded.
-                if !needed_by_name.get(entry.name()).copied().unwrap_or(false) {
-                    return Ok(EntryDecision::SkipBlock);
-                }
-                // Decoded only to reach the files after it: read it here, so
-                // cancelling works in the middle of a large one.
-                let mut buf = [0u8; 64 * 1024];
-                loop {
+        }
+        for b in blocks {
+            let first = archive.stream_map.block_first_file_index[b];
+            let last = wanted
+                .iter()
+                .copied()
+                .filter(|&i| archive.stream_map.file_block_index.get(i) == Some(&Some(b)))
+                .max()
+                .unwrap_or(first);
+            let mut failure: Option<SourceError> = None;
+            let mut index = first;
+            BlockDecoder::new(1, b, &archive, &password, &mut reader)
+                .for_each_entries(&mut |entry, entry_reader| {
+                    let i = index;
+                    index += 1;
                     if cancel.load(Ordering::Relaxed) {
                         failure = Some(SourceError::Cancelled);
-                        return Ok(EntryDecision::Stop);
+                        return Ok(false);
                     }
-                    if reader.read(&mut buf)? == 0 {
-                        return Ok(EntryDecision::Continue);
+                    if !wanted.contains(&i) && entry.has_stream() && i < last {
+                        let mut buf = [0u8; 64 * 1024];
+                        loop {
+                            if cancel.load(Ordering::Relaxed) {
+                                failure = Some(SourceError::Cancelled);
+                                return Ok(false);
+                            }
+                            let n = entry_reader.read(&mut buf)?;
+                            if n == 0 {
+                                break;
+                            }
+                            actual_decoded = actual_decoded.saturating_add(n as u64);
+                            if actual_decoded > MAX_DECODED_BYTES {
+                                failure = Some(bad(
+                                    &"the driver folder's archive blocks are implausibly large",
+                                ));
+                                return Ok(false);
+                            }
+                        }
                     }
-                }
+                    if wanted.contains(&i)
+                        && entry.has_stream()
+                        && let Err(e) = w.write_exact(
+                            entry.name(),
+                            entry_reader,
+                            entry.size(),
+                            &mut actual_decoded,
+                        )
+                    {
+                        failure = Some(e);
+                        return Ok(false);
+                    }
+                    Ok(i < last)
+                })
+                .map_err(|e| failure.take().unwrap_or_else(|| bad(&e)))?;
+            if let Some(f) = failure {
+                return Err(f);
             }
-            match w.write(entry.name(), reader) {
-                Ok(()) => {
-                    left -= 1;
-                    Ok(EntryDecision::Continue)
-                }
-                Err(e) => {
-                    failure = Some(e);
-                    Ok(EntryDecision::Stop)
-                }
-            }
-        });
-        if let Some(f) = failure {
-            return Err(f);
         }
-        r.map_err(|e| bad(&e))?;
-        if left != 0 {
+        if w.files != count {
             return Err(bad(
                 &"the installer ended before all driver files were read",
             ));
@@ -610,6 +610,166 @@ pub(crate) mod tests {
         w.finish().unwrap();
         assert!(extract_cab(&evil, &dir.join("o2"), &|_, _| {}, &AtomicBool::new(false)).is_err());
         assert!(!dir.join("evil.inf").exists());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn cab_mszip_multi_block_round_trip() {
+        let n_files = 50usize;
+        let dir = temp_dir("cab-multi-block");
+        let cab = dir.join("big.cab");
+        let mut b = cab::CabinetBuilder::new();
+        {
+            let f = b.add_folder(cab::CompressionType::MsZip);
+            for i in 0..n_files {
+                f.add_file(format!("files\\f{i:04}.bin"));
+            }
+        }
+        let payload: Vec<u8> = (0..32 * 1024usize)
+            .map(|k| u8::try_from(((k / 16) ^ (k % 251)) & 0xFF).unwrap())
+            .collect();
+        let mut w = b.build(fs::File::create(&cab).unwrap()).unwrap();
+        let mut idx = 0u16;
+        while let Some(mut fw) = w.next_file().unwrap() {
+            let mut data = payload.clone();
+            let [lo, hi] = idx.to_le_bytes();
+            data[0] = lo;
+            data[1] = hi;
+            fw.write_all(&data).unwrap();
+            idx += 1;
+        }
+        w.finish().unwrap();
+        let dest = dir.join("out");
+        let count = extract_cab(&cab, &dest, &|_, _| {}, &AtomicBool::new(false)).unwrap();
+        assert_eq!(count, n_files);
+        // Verify first and last file contents across multi-block MSZIP dictionary carryover.
+        let first = fs::read(dest.join("files/f0000.bin")).unwrap();
+        let last = fs::read(dest.join(format!("files/f{:04}.bin", n_files - 1))).unwrap();
+        let [last_lo, last_hi] = u16::try_from(n_files - 1).unwrap().to_le_bytes();
+        assert_eq!(first.len(), 32 * 1024);
+        assert_eq!(first[0], 0);
+        assert_eq!(first[2..], payload[2..]);
+        assert_eq!(last.len(), 32 * 1024);
+        assert_eq!(last[0], last_lo);
+        assert_eq!(last[1], last_hi);
+        assert_eq!(last[2..], payload[2..]);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn cab_lzx_and_malformed_offsets() {
+        let dir = temp_dir("cab-lzx");
+        // Valid 2-file LZX cabinet (from the MS-CAB test vector).
+        let lzx: &[u8] = b"\x4d\x53\x43\x46\x00\x00\x00\x00\x97\x00\x00\x00\x00\x00\x00\
+            \x00\x2c\x00\x00\x00\x00\x00\x00\x00\x03\x01\x01\x00\x02\x00\
+            \x00\x00\x2d\x05\x00\x00\x5b\x00\x00\x00\x01\x00\x03\x13\x0f\
+            \x00\x00\x00\x00\x00\x00\x00\x00\x00\x21\x53\x0d\xb2\x20\x00\
+            \x68\x69\x2e\x74\x78\x74\x00\x10\x00\x00\x00\x0f\x00\x00\x00\
+            \x00\x00\x21\x53\x0b\xb2\x20\x00\x62\x79\x65\x2e\x74\x78\x74\
+            \x00\x5c\xef\x2a\xc7\x34\x00\x1f\x00\x5b\x80\x80\x8d\x00\x30\
+            \xf0\x01\x10\x00\x00\x00\x01\x00\x00\x00\x01\x00\x00\x00\x48\
+            \x65\x6c\x6c\x6f\x2c\x20\x77\x6f\x72\x6c\x64\x21\x0d\x0a\x53\
+            \x65\x65\x20\x79\x6f\x75\x20\x6c\x61\x74\x65\x72\x21\x0d\x0a\
+            \x00";
+        let lzx_path = dir.join("lzx.cab");
+        fs::write(&lzx_path, lzx).unwrap();
+        let out = dir.join("lzx-out");
+        assert_eq!(
+            extract_cab(&lzx_path, &out, &|_, _| {}, &AtomicBool::new(false)).unwrap(),
+            2
+        );
+        assert_eq!(fs::read(out.join("hi.txt")).unwrap(), b"Hello, world!\r\n");
+        assert_eq!(
+            fs::read(out.join("bye.txt")).unwrap(),
+            b"See you later!\r\n"
+        );
+
+        // Crafted CAB where uncompressed_offset exceeds the folder's decoded
+        // data must return Err (cab-0.6 panicked with index out of bounds).
+        let mut oob = lzx.to_vec();
+        // Second CFFILE's uncompressed_offset sits at byte 71..75.
+        oob[71..75].copy_from_slice(&0x0010_0000u32.to_le_bytes());
+        let oob_path = dir.join("oob.cab");
+        fs::write(&oob_path, &oob).unwrap();
+        assert!(
+            extract_cab(
+                &oob_path,
+                &dir.join("oob-out"),
+                &|_, _| {},
+                &AtomicBool::new(false)
+            )
+            .is_err()
+        );
+
+        // Overlapping file ranges inside a folder are rejected.
+        let mut ov = lzx.to_vec();
+        ov[71..75].copy_from_slice(&0u32.to_le_bytes());
+        let ov_path = dir.join("overlap.cab");
+        fs::write(&ov_path, &ov).unwrap();
+        assert!(
+            extract_cab(
+                &ov_path,
+                &dir.join("ov-out"),
+                &|_, _| {},
+                &AtomicBool::new(false)
+            )
+            .is_err()
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn sfx_handles_empty_files_and_ignores_unneeded_blocks_with_duplicate_names() {
+        use sevenz_rust2::{ArchiveEntry, ArchiveWriter, SourceReader};
+        let dir = temp_dir("sfx-blocks");
+        let archive = dir.join("a.7z");
+        let mut w = ArchiveWriter::create(&archive).unwrap();
+        // Block 0: unneeded file named "junk.bin" (not in Display.Driver).
+        w.push_archive_entry(ArchiveEntry::new_file("junk.bin"), Some(&b"block0"[..]))
+            .unwrap();
+        // Block 1 (solid): empty file in Display.Driver + duplicate "junk.bin" + real INF.
+        w.push_archive_entries(
+            vec![
+                ArchiveEntry::new_file("junk.bin"),
+                ArchiveEntry::new_file("Display.Driver/empty.txt"),
+                ArchiveEntry::new_file("Display.Driver/nv_dispi.inf"),
+            ],
+            vec![
+                SourceReader::new(&b"b1"[..]),
+                SourceReader::new(&b""[..]),
+                SourceReader::new(&b"[Version]\r\n"[..]),
+            ],
+        )
+        .unwrap();
+        w.finish().unwrap();
+        let mut exe = b"MZ\x90\0stub".to_vec();
+        exe.extend(fs::read(&archive).unwrap());
+        let exe_path = dir.join("inst.exe");
+        fs::write(&exe_path, exe).unwrap();
+
+        let dest = dir.join("out");
+        let n = extract_sfx_folder(
+            &exe_path,
+            "Display.Driver",
+            &dest,
+            &|_, _| {},
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert_eq!(n, 2);
+        assert_eq!(
+            fs::read(dest.join("Display.Driver/empty.txt")).unwrap(),
+            b""
+        );
+        assert_eq!(
+            fs::read(dest.join("Display.Driver/nv_dispi.inf")).unwrap(),
+            b"[Version]\r\n"
+        );
+        assert!(!dest.join("junk.bin").exists());
+
+        // OffsetReader::seek rejects u64 overflow instead of panicking.
+        let mut r = OffsetReader::new(io::Cursor::new(vec![0u8; 16]), 8).unwrap();
+        assert!(r.seek(SeekFrom::Start(u64::MAX)).is_err());
         let _ = fs::remove_dir_all(dir);
     }
 }

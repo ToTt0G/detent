@@ -113,15 +113,19 @@ checks (no `..`, absolute paths, device names or alternate data streams).
   catalog's (ignoring case);
 - the INF must name a catalog (`.cat`) for x64 that is in the package and
   whose `OSAttr` covers this Windows version;
-- the `.cat`'s certificate must carry the WHQL usage (Windows Hardware Driver
-  Verification), not only the attestation one.
+- the `.cat`'s certificate must carry a Microsoft driver usage (WHQL or
+  attestation); `verify` classifies the catalog honestly (`Whql` or
+  `Attestation`) and rejects catalogs carrying neither.
 These checks reuse the driver-pack source's INF parser and verifier
 (`detent_sdio::verify`). Then the helper runs `WinVerifyTrust` on the `.cat`
 and checks that the INF's files hash into it: that is what proves the
 signature.
 
-**Signer:** claimed as WHQL (like Windows Update's own drivers); `verify`
-fails if the catalog file says attestation only.
+**Signer:** claimed as WHQL during scan (the catalog's web pages do not
+distinguish WHQL from attestation); `verify` classifies the `.cat` honestly
+(matching core policy, where WHQL and attestation tie against an installed
+driver), and the helper derives the final signer class from the verified
+certificate EKUs.
 
 **Etiquette:** a plain `Detent/<version> (+https://github.com/detent-app/detent)`
 user agent, no cookies, nothing about the PC but the hardware id being
@@ -156,13 +160,15 @@ For NVIDIA display adapters (`PCI\VEN_10DE`, setup class Display).
   (policy then can only replace a generic driver). Windows → display is
   exact.
 - **Package:** NVIDIA's installer EXE from `us.download.nvidia.com` (the only
-  allowed host). **Detent never runs it.** It is a 7-Zip self-extracting
-  archive; Detent finds the archive inside (signature + header CRC), and
-  extracts only the `Display.Driver` folder. The helper installs that
-  folder's INF (`nv_dispi.inf` for GeForce desktops) through the same path
-  as every other driver, so it is journaled and can be rolled back. NVIDIA's
-  other components (HD Audio driver, PhysX, the NVIDIA app) are **not**
-  installed or updated; the DCH driver's control panel comes from the
+  allowed host). **Detent never runs it.** Before opening the embedded 7-Zip
+  archive, Detent checks the EXE's Authenticode signature with
+  `WinVerifyTrust` and requires the leaf signer to be `NVIDIA Corporation`
+  (both CN and O). It then finds the 7-Zip archive inside (signature + header
+  CRC), and extracts only the `Display.Driver` folder. The helper installs
+  that folder's INF (`nv_dispi.inf` for GeForce desktops) through the same
+  path as every other driver, so it is journaled and can be rolled back.
+  NVIDIA's other components (HD Audio driver, PhysX, the NVIDIA app) are
+  **not** installed or updated; the DCH driver's control panel comes from the
   Microsoft Store as usual.
 - **Re-resolution:** a candidate carries only `CandidateSource::Nvidia {
   download_id, studio, hardware_id }`. At download time the source asks NVIDIA

@@ -14,8 +14,10 @@
 //! - the INF names a catalog for this architecture, the catalog is in the
 //!   package, and its `OSAttr` covers this OS.
 //!
-//! Finally the catalog's signer certificate must name at least the claimed
-//! kind of Microsoft signature ([`signer`](crate::signer)).
+//! Finally the catalog's signer certificate must carry a Microsoft driver
+//! signature compatible with what the source claimed ([`signer`](crate::signer)):
+//! WHQL and attestation-signed tie here just as in `detent_core::policy::rank`,
+//! while `VerifiedDriver::signer` records the actual EKU class honestly.
 //!
 //! Signature *validity* is not checked here: [`VerifiedDriver`] carries the
 //! INF and catalog paths the elevated helper hands to `WinVerifyTrust`
@@ -101,9 +103,21 @@ pub struct VerifiedDriver {
     pub signer: SignerClass,
 }
 
-/// INF bytes as text: ASCII as is, other bytes as Latin-1.
+/// INF bytes as Windows-1252 text (matching `detent_sdio::verify`).
 fn text(b: &[u8]) -> String {
-    b.iter().map(|&c| char::from(c)).collect()
+    detent_sdio::verify::decode_cp1252(b)
+}
+
+#[cfg(windows)]
+fn is_reparse_point(meta: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+    meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+}
+
+#[cfg(not(windows))]
+fn is_reparse_point(_meta: &fs::Metadata) -> bool {
+    false
 }
 
 /// Days since 1970-01-01 (proleptic Gregorian).
@@ -132,17 +146,19 @@ fn find_infs(dir: &Path) -> Result<Vec<String>, SourceError> {
         entries.sort_by_key(fs::DirEntry::file_name);
         for e in entries {
             let name = e.file_name().to_string_lossy().into_owned();
-            let ft = e
-                .file_type()
-                .map_err(|err| SourceError::io(e.path(), err))?;
+            let meta =
+                fs::symlink_metadata(e.path()).map_err(|err| SourceError::io(e.path(), err))?;
+            if meta.file_type().is_symlink() || is_reparse_point(&meta) {
+                continue;
+            }
             let r = if rel.is_empty() {
                 name.clone()
             } else {
                 format!("{rel}\\{name}")
             };
-            if ft.is_dir() && depth < 8 {
+            if meta.is_dir() && depth < 8 {
                 stack.push((e.path(), r, depth + 1));
-            } else if ft.is_file() && name.to_ascii_lowercase().ends_with(".inf") {
+            } else if meta.is_file() && name.to_ascii_lowercase().ends_with(".inf") {
                 out.push(r);
                 if out.len() > 500 {
                     return Err(SourceError::Verification(
@@ -222,6 +238,17 @@ fn check_date(rule: DateRule, real: Option<DriverDate>) -> Result<(), String> {
             }
         }
         (DateRule::Before { .. }, None) => Err("DriverVer has no date".into()),
+    }
+}
+
+/// Trust rank matching Windows and `detent_core::policy::rank`: WHQL and
+/// attestation-signed tie (the catalog does not distinguish them on its web
+/// pages, and SetupAPI scores both as WHQL on the installed side), while both
+/// outrank third-party Authenticode, unsigned, and unknown catalogs.
+fn windows_trust(s: SignerClass) -> u8 {
+    match s {
+        SignerClass::Attestation => SignerClass::Whql.trust(),
+        s => s.trust(),
     }
 }
 
@@ -310,7 +337,7 @@ pub fn verify_dir(
             }
         };
         let signer = catalog_signer(&read_capped(&package.catalog, MAX_CATALOG_SIZE)?);
-        if signer.trust() < expect.signer.trust() {
+        if windows_trust(signer) < windows_trust(expect.signer) {
             problems.push(format!(
                 "{}: the catalog carries a {signer:?} signature, but the source claimed {:?}",
                 package.catalog.display(),
@@ -427,10 +454,27 @@ pub(crate) mod tests {
         e.provider = None;
         assert!(verify_dir(&dir, &e, &t).is_ok());
         let _ = fs::remove_dir_all(dir);
-        // Attestation-only catalog claimed as WHQL.
+        // Attestation-only catalog when the source claimed WHQL: accepted
+        // (matching core policy's Windows trust tier) and classified honestly
+        // as Attestation rather than WHQL.
         let dir = package(false);
+        let v = verify_dir(&dir, &expect(), &t).unwrap();
+        assert_eq!(v.signer, SignerClass::Attestation);
+        let _ = fs::remove_dir_all(dir);
+        // Catalog with neither WHQL nor Attestation EKU is still refused.
+        let dir = package(false);
+        let mut unknown_cat = vec![0x30, 0x82, 0x01, 0x00];
+        for ch in "OSAttr".encode_utf16() {
+            unknown_cat.extend_from_slice(&ch.to_le_bytes());
+        }
+        unknown_cat.extend_from_slice(&[0, 0, 0, 0, 0, 0]);
+        for ch in "2:10.0".encode_utf16() {
+            unknown_cat.extend_from_slice(&ch.to_le_bytes());
+        }
+        unknown_cat.extend_from_slice(&[0, 0]);
+        fs::write(dir.join("x64/x.cat"), unknown_cat).unwrap();
         let err = verify_dir(&dir, &expect(), &t).unwrap_err().to_string();
-        assert!(err.contains("Attestation"), "{err}");
+        assert!(err.contains("Unknown"), "{err}");
         let _ = fs::remove_dir_all(dir);
     }
 

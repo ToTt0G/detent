@@ -13,6 +13,8 @@ detent-core.workspace = true
 # INF parser, OS/arch matching and package verification are shared with the
 # driver-pack source, so all sources check an extracted driver the same way.
 detent-sdio.workspace = true
+# Authenticode verification (`WinVerifyTrust`) for downloaded installer EXEs.
+detent-wu.workspace = true
 futures.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -25,12 +27,14 @@ ureq = { version = "3.4", default-features = false, features = ["rustls-no-provi
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 sha2 = "0.11"
 base64 = "0.22"
-# Cabinet (.cab) reading: MSZIP and LZX, which Microsoft's driver cabs use.
-cab = "0.6"
+# Cabinet (.cab) sequential decompression: MSZIP (deflate) and LZX.
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+lzxd = "0.2.5"
 # NVIDIA's installer is a 7-Zip self-extracting EXE: we extract, never run it.
 sevenz-rust2 = { version = "0.29", default-features = false }
 
 [dev-dependencies]
+cab = "0.6"
 sevenz-rust2 = { version = "0.29", default-features = false, features = ["compress"] }
 
 [[example]]

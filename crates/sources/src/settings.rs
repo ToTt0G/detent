@@ -15,14 +15,18 @@
 //! which devices to hide), never what is safe to install.
 
 use std::{
-    io,
+    io::{self, Read, Write},
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
 };
 
 use serde::{Deserialize, Serialize};
 
 /// The format version this build writes.
 pub const VERSION: u32 = 1;
+
+/// Largest settings file we read (real ones are a few hundred bytes).
+const MAX_SETTINGS_BYTES: u64 = 1024 * 1024;
 
 /// Every setting.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -185,9 +189,21 @@ impl Settings {
             path: path.to_owned(),
             message,
         };
-        match std::fs::read_to_string(path) {
-            Ok(s) => match Self::from_json(&s) {
-                Ok(me) => (me, None),
+        let mut bytes = Vec::new();
+        let read = std::fs::File::open(path)
+            .and_then(|f| f.take(MAX_SETTINGS_BYTES + 1).read_to_end(&mut bytes));
+        match read {
+            Ok(_) if bytes.len() as u64 > MAX_SETTINGS_BYTES => (
+                Self::default(),
+                Some(problem(format!(
+                    "settings file exceeds {MAX_SETTINGS_BYTES} bytes"
+                ))),
+            ),
+            Ok(_) => match std::str::from_utf8(&bytes) {
+                Ok(s) => match Self::from_json(s) {
+                    Ok(me) => (me, None),
+                    Err(e) => (Self::default(), Some(problem(e.to_string()))),
+                },
                 Err(e) => (Self::default(), Some(problem(e.to_string()))),
             },
             Err(e) if e.kind() == io::ErrorKind::NotFound => (Self::default(), None),
@@ -220,8 +236,31 @@ impl Settings {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, self.to_json())?;
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let dir = path.parent().unwrap_or_else(|| Path::new("."));
+        let stem = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("settings.json");
+        let (tmp, mut file) = loop {
+            let n = SEQ.fetch_add(1, Ordering::Relaxed);
+            let candidate = dir.join(format!(".{stem}.{}.{n}.tmp", std::process::id()));
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&candidate)
+            {
+                Ok(f) => break (candidate, f),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        };
+        if let Err(e) = file.write_all(self.to_json().as_bytes()) {
+            drop(file);
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+        drop(file);
         std::fs::rename(&tmp, path).inspect_err(|_| {
             let _ = std::fs::remove_file(&tmp);
         })
@@ -284,11 +323,17 @@ mod tests {
         std::fs::write(&bad, "{ not json").unwrap();
         let (s, problem) = Settings::load(&bad);
         let (m, none) = Settings::load(&dir.join("missing.json"));
+        let huge = dir.join("huge.json");
+        let huge_len = usize::try_from(MAX_SETTINGS_BYTES + 16).unwrap();
+        std::fs::write(&huge, vec![b' '; huge_len]).unwrap();
+        let (h, h_problem) = Settings::load(&huge);
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(s, Settings::default());
         assert!(problem.is_some());
         assert_eq!(m, Settings::default());
         assert!(none.is_none());
+        assert_eq!(h, Settings::default());
+        assert!(h_problem.is_some());
     }
 
     #[test]

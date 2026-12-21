@@ -52,6 +52,7 @@ use detent_core::{
     source::{Failure, ProgressFn, Source, Staged},
 };
 use detent_sdio::matcher::{Arch, Target};
+use detent_wu::helper::ExeSigner;
 use futures::{FutureExt, StreamExt, future::BoxFuture, stream::BoxStream};
 
 use crate::{
@@ -122,6 +123,32 @@ impl NvidiaConfig {
     }
 }
 
+/// Authenticode signature verifier for downloaded NVIDIA installer EXEs,
+/// invoked before opening or extracting the embedded 7z archive.
+pub trait ExeVerifier: Send + Sync + std::fmt::Debug {
+    /// Verifies `exe`'s Authenticode signature and returns the leaf signer.
+    fn verify(&self, exe: &Path) -> Result<ExeSigner, String>;
+}
+
+/// Real Windows `WinVerifyTrust` verifier (`detent_wu::helper::verify_exe_signer`).
+#[derive(Debug, Default)]
+struct WinExeVerifier;
+
+impl ExeVerifier for WinExeVerifier {
+    fn verify(&self, exe: &Path) -> Result<ExeSigner, String> {
+        detent_wu::helper::verify_exe_signer(exe)
+    }
+}
+
+/// Expected NVIDIA Corporation Authenticode publisher pin (`CN` and `O`).
+const NVIDIA_PUBLISHER: &str = "NVIDIA Corporation";
+
+/// Whether `signer` matches NVIDIA Corporation's Authenticode publisher pin.
+#[must_use]
+pub fn is_nvidia_signer(signer: &ExeSigner) -> bool {
+    signer.subject_cn == NVIDIA_PUBLISHER && signer.subject_o == NVIDIA_PUBLISHER
+}
+
 /// NVIDIA's driver lookup.
 #[derive(Debug, Clone)]
 pub struct NvidiaSource {
@@ -134,6 +161,7 @@ struct Inner {
     net: Net,
     cache: Cache,
     limiter: Limiter,
+    verifier: Arc<dyn ExeVerifier>,
 }
 
 /// `PCI\VEN_10DE&DEV_xxxx` and the 4-hex-digit device id, if `d` is an
@@ -182,9 +210,19 @@ impl NvidiaSource {
         Self::with_net(config, Net::real())
     }
 
-    /// A source over `net`.
+    /// A source over `net` with the real Windows Authenticode verifier.
     #[must_use]
     pub fn with_net(config: NvidiaConfig, net: Net) -> Self {
+        Self::with_net_and_verifier(config, net, Arc::new(WinExeVerifier))
+    }
+
+    /// A source over `net` with a custom Authenticode verifier (test seam).
+    #[must_use]
+    pub fn with_net_and_verifier(
+        config: NvidiaConfig,
+        net: Net,
+        verifier: Arc<dyn ExeVerifier>,
+    ) -> Self {
         let cache = Cache::new(config.cache.clone());
         Self {
             inner: Arc::new(Inner {
@@ -192,6 +230,7 @@ impl NvidiaSource {
                 net,
                 cache,
                 limiter: Limiter::polite(),
+                verifier,
             }),
         }
     }
@@ -271,13 +310,30 @@ impl NvidiaSource {
             progress,
             cancel,
         )?;
-        let result = extract::extract_sfx_folder(
-            &exe,
-            DRIVER_FOLDER,
-            &staging.join(&token),
-            &|_, _| {},
-            cancel,
-        );
+        // Verify NVIDIA's Authenticode signature and publisher pin BEFORE
+        // opening or parsing the embedded 7z archive inside the elevated
+        // helper.
+        let result = (|| -> Result<(), SourceError> {
+            let signer = self.inner.verifier.verify(&exe).map_err(|msg| {
+                SourceError::Verification(format!(
+                    "NVIDIA installer Authenticode check failed: {msg}"
+                ))
+            })?;
+            if !is_nvidia_signer(&signer) {
+                return Err(SourceError::Verification(format!(
+                    "NVIDIA installer is signed by {:?} ({:?}), expected {NVIDIA_PUBLISHER}",
+                    signer.subject_cn, signer.subject_o
+                )));
+            }
+            extract::extract_sfx_folder(
+                &exe,
+                DRIVER_FOLDER,
+                &staging.join(&token),
+                &|_, _| {},
+                cancel,
+            )?;
+            Ok(())
+        })();
         let _ = fs::remove_file(&exe);
         result?;
         Ok(Staged {
@@ -557,7 +613,27 @@ mod tests {
         }
     }
 
-    fn setup(staging: Option<PathBuf>) -> (Arc<MapTransport>, NvidiaSource) {
+    #[derive(Debug)]
+    struct FixedVerifier(Result<ExeSigner, String>);
+
+    impl ExeVerifier for FixedVerifier {
+        fn verify(&self, _exe: &Path) -> Result<ExeSigner, String> {
+            self.0.clone()
+        }
+    }
+
+    fn nvidia_signer() -> ExeSigner {
+        ExeSigner {
+            subject_cn: "NVIDIA Corporation".into(),
+            subject_o: "NVIDIA Corporation".into(),
+            issuer_cn: "DigiCert Trusted G4 Code Signing RSA4096 SHA384 2021 CA1".into(),
+        }
+    }
+
+    fn setup_with_verifier(
+        staging: Option<PathBuf>,
+        verifier: Arc<dyn ExeVerifier>,
+    ) -> (Arc<MapTransport>, NvidiaSource) {
         let t = Arc::new(MapTransport::default());
         let target = Target::windows_x64(26100);
         t.route(
@@ -570,7 +646,14 @@ mod tests {
         let mut cfg = NvidiaConfig::new(target);
         cfg.cache = None;
         cfg.staging = staging;
-        (t.clone(), NvidiaSource::with_net(cfg, Net::new(t)))
+        (
+            t.clone(),
+            NvidiaSource::with_net_and_verifier(cfg, Net::new(t), verifier),
+        )
+    }
+
+    fn setup(staging: Option<PathBuf>) -> (Arc<MapTransport>, NvidiaSource) {
+        setup_with_verifier(staging, Arc::new(FixedVerifier(Ok(nvidia_signer()))))
     }
 
     #[test]
@@ -704,5 +787,55 @@ mod tests {
         };
         assert!(src.verify_package(&c, &plain).is_err());
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn publisher_pin_and_authenticode_reject_untrusted_exe_before_extraction() {
+        assert!(is_nvidia_signer(&nvidia_signer()));
+        assert!(!is_nvidia_signer(&ExeSigner {
+            subject_cn: "NVIDIA Corporation".into(),
+            subject_o: "Impostor Inc.".into(),
+            issuer_cn: String::new(),
+        }));
+        assert!(!is_nvidia_signer(&ExeSigner {
+            subject_cn: "Impostor Inc.".into(),
+            subject_o: "NVIDIA Corporation".into(),
+            issuer_cn: String::new(),
+        }));
+        assert!(!is_nvidia_signer(&ExeSigner {
+            subject_cn: String::new(),
+            subject_o: String::new(),
+            issuer_cn: String::new(),
+        }));
+
+        // Even with garbage (non-7z) EXE bytes, Authenticode / publisher pin
+        // rejects BEFORE find_7z runs and removes the downloaded .exe.
+        for verifier in [
+            Arc::new(FixedVerifier(Err("TRUST_E_NOSIGNATURE".into()))) as Arc<dyn ExeVerifier>,
+            Arc::new(FixedVerifier(Ok(ExeSigner {
+                subject_cn: "Evil Corp".into(),
+                subject_o: "Evil Corp".into(),
+                issuer_cn: String::new(),
+            }))),
+        ] {
+            let dir = temp_dir("nv-bad-sig");
+            let staging = dir.join("staging");
+            let (t, src) = setup_with_verifier(Some(staging.clone()), verifier);
+            t.route("GET", URL, 200, b"MZ not a 7z archive".to_vec());
+            let c = src
+                .scan_device(&gtx1060(Some("32.0.15.8266")))
+                .unwrap()
+                .unwrap();
+            let err = src
+                .download_blocking(&c, &|_, _| {}, &AtomicBool::new(false))
+                .unwrap_err();
+            assert!(
+                matches!(err, SourceError::Verification(_)),
+                "expected verification failure before 7z parse, got {err:?}"
+            );
+            assert!(!staging.join("nvidia-280034.exe").exists());
+            assert!(!staging.join("nvidia-280034-582.78").exists());
+            let _ = fs::remove_dir_all(dir);
+        }
     }
 }

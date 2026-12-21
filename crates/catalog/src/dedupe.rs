@@ -26,7 +26,7 @@ fn preference(k: SourceKind) -> u8 {
 
 /// Whether `a` and `b` are the same driver for the same device.
 fn same_driver(a: &Candidate, b: &Candidate) -> bool {
-    if a.device != b.device {
+    if a.device != b.device || a.is_extension() != b.is_extension() {
         return false;
     }
     match (a.version, b.version) {
@@ -193,6 +193,17 @@ mod tests {
             cand(cat(), Some("32.0.15.8278"), None),
             cand(wu(), Some("32.0.15.8163"), Some((2025, 10, 14))),
         ]);
+        assert_eq!(kept.len(), 2);
+        assert!(dropped.is_empty());
+    }
+
+    #[test]
+    fn extension_and_function_drivers_do_not_dedupe_each_other() {
+        let mut ext = cand(cat(), Some("1.2.3.4"), Some((2026, 9, 18)));
+        ext.class_guid =
+            detent_core::ids::ClassGuid::new(detent_core::device::EXTENSION_CLASS_GUID).ok();
+        let func = cand(wu(), Some("1.2.3.4"), Some((2026, 9, 18)));
+        let (kept, dropped) = prefer_trusted(vec![ext, func]);
         assert_eq!(kept.len(), 2);
         assert!(dropped.is_empty());
     }

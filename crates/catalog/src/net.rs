@@ -228,10 +228,13 @@ impl AllowList {
     /// allowed.
     #[must_use]
     pub fn check(&self, url: &str) -> Option<String> {
+        if url.chars().any(|c| c.is_control() || c.is_whitespace()) {
+            return None;
+        }
         let (scheme, rest) = url.split_once("://")?;
-        let https = if scheme.eq_ignore_ascii_case("https") {
-            url.to_owned()
-        } else if scheme.eq_ignore_ascii_case("http") && self.upgrade_http {
+        let https = if scheme.eq_ignore_ascii_case("https")
+            || (scheme.eq_ignore_ascii_case("http") && self.upgrade_http)
+        {
             format!("https://{rest}")
         } else {
             return None;
@@ -243,9 +246,12 @@ impl AllowList {
         }
         let host = authority.to_ascii_lowercase();
         let host = host.strip_suffix('.').unwrap_or(&host);
-        if !host
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+        if host.is_empty()
+            || host.starts_with('.')
+            || host.contains("..")
+            || !host
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
         {
             return None;
         }
@@ -281,11 +287,39 @@ fn resolve_location(base: &str, location: &str) -> Option<String> {
     }
     // Relative path: replace the last segment of the base path.
     let path_end = rest.find(['?', '#']).unwrap_or(rest.len());
-    let dir = rest[..path_end].rfind('/').map_or(rest.len(), |i| i + 1);
-    Some(format!(
-        "{scheme}://{}{location}",
-        &rest[..dir.min(path_end)]
-    ))
+    if let Some(slash) = rest[..path_end].rfind('/') {
+        Some(format!("{scheme}://{}{location}", &rest[..=slash]))
+    } else {
+        Some(format!("{scheme}://{authority}/{location}"))
+    }
+}
+
+/// RFC 9110 §13.1.5: `If-Range` requires a strong entity-tag (quoted, not `W/`).
+fn is_strong_etag(tag: &str) -> bool {
+    let t = tag.trim();
+    t.len() >= 2 && t.starts_with('"') && t.ends_with('"') && !t.chars().any(char::is_control)
+}
+
+#[cfg(windows)]
+fn is_plain_file_meta(meta: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+    meta.is_file()
+        && !meta.file_type().is_symlink()
+        && meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
+}
+
+#[cfg(not(windows))]
+fn is_plain_file_meta(meta: &fs::Metadata) -> bool {
+    meta.is_file() && !meta.file_type().is_symlink()
+}
+
+fn create_fresh_file(path: &Path) -> std::io::Result<fs::File> {
+    let _ = fs::remove_file(path);
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
 }
 
 /// At most `max` requests in flight, starts at least `gap` apart.
@@ -512,19 +546,29 @@ impl Net {
         let (mut resp, mut file, mut done) = loop {
             let have = fs::symlink_metadata(&part)
                 .ok()
-                .filter(fs::Metadata::is_file)
+                .filter(is_plain_file_meta)
                 .map_or(0, |m| m.len());
-            let old_tag = fs::read_to_string(&tag_file).ok().filter(|t| !t.is_empty());
+            let old_tag = fs::symlink_metadata(&tag_file)
+                .ok()
+                .filter(is_plain_file_meta)
+                .and_then(|_| fs::read_to_string(&tag_file).ok())
+                .map(|t| t.trim().to_owned())
+                .filter(|t| is_strong_etag(t));
             let mut req = Request::get(url);
             req.download = true;
             let ranged = resume && have > 0 && have < max && old_tag.is_some();
             if ranged {
                 req.range_from = Some(have);
-                req.if_range = old_tag;
+                req.if_range.clone_from(&old_tag);
             }
             let (resp, _) = self.send(req, allow)?;
+            let etag_matches = match (&resp.etag, &old_tag) {
+                (Some(got), Some(want)) => got.trim() == want,
+                (None, _) => true,
+                (Some(_), None) => false,
+            };
             match resp.status {
-                206 if ranged && resp.range_start == Some(have) => {
+                206 if ranged && resp.range_start == Some(have) && etag_matches => {
                     let f = fs::OpenOptions::new()
                         .append(true)
                         .open(&part)
@@ -532,10 +576,18 @@ impl Net {
                     break (resp, f, have);
                 }
                 200 => {
-                    let f = fs::File::create(&part).map_err(|e| SourceError::io(&part, e))?;
-                    match &resp.etag {
+                    let f = create_fresh_file(&part).map_err(|e| SourceError::io(&part, e))?;
+                    match resp
+                        .etag
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|t| is_strong_etag(t))
+                    {
                         Some(t) => {
-                            fs::write(&tag_file, t).map_err(|e| SourceError::io(&tag_file, e))?;
+                            let mut tf = create_fresh_file(&tag_file)
+                                .map_err(|e| SourceError::io(&tag_file, e))?;
+                            tf.write_all(t.as_bytes())
+                                .map_err(|e| SourceError::io(&tag_file, e))?;
                         }
                         None => {
                             let _ = fs::remove_file(&tag_file);
@@ -730,6 +782,18 @@ pub(crate) mod tests {
         assert!(MS.check("ftp://download.windowsupdate.com/x").is_none());
         assert!(MS.check("file:///C:/x").is_none());
         assert!(MS.check("https://DOWNLOAD.windowsupdate.com./x").is_some());
+        assert_eq!(
+            MS.check("HTTPS://download.windowsupdate.com/a.cab")
+                .as_deref(),
+            Some("https://download.windowsupdate.com/a.cab")
+        );
+        assert!(MS.check("https://..download.windowsupdate.com/x").is_none());
+        assert!(MS.check("https://.download.windowsupdate.com/x").is_none());
+        assert!(
+            MS.check("https://download.windowsupdate.com/x\r\n")
+                .is_none()
+        );
+        assert!(MS.check("https://download.windowsupdate.com/a b").is_none());
         let strict = AllowList {
             upgrade_http: false,
             ..MS
@@ -783,6 +847,14 @@ pub(crate) mod tests {
         assert_eq!(
             resolve_location("https://a.com/x/y?q", "z").as_deref(),
             Some("https://a.com/x/z")
+        );
+        assert_eq!(
+            resolve_location("https://a.com", "z").as_deref(),
+            Some("https://a.com/z")
+        );
+        assert_eq!(
+            resolve_location("https://a.com?q=1", "z").as_deref(),
+            Some("https://a.com/z")
         );
         assert_eq!(
             resolve_location("https://a.com/x", "//b.com/c").as_deref(),
@@ -878,6 +950,49 @@ pub(crate) mod tests {
         assert_eq!(fs::read(&dest).unwrap(), body);
         assert_eq!(t.requests()[0].range_from, Some(400));
         assert!(!dir.join("f.part").exists());
+
+        // Weak ETag must not be used for If-Range resume.
+        fs::write(dir.join("w.part"), &body[..400]).unwrap();
+        fs::write(dir.join("w.etag"), "W/\"v1\"").unwrap();
+        let before = t.requests().len();
+        let n = net
+            .download(
+                "https://download.windowsupdate.com/f.cab",
+                &MS,
+                &dir.join("w.cab"),
+                10_000,
+                &|_, _| {},
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+        assert_eq!(n, 1000);
+        assert_eq!(t.requests()[before].range_from, None);
+
+        // A 206 whose ETag does not match the stored ETag discards the partial
+        // file and refetches from scratch.
+        t.routes.lock().unwrap().insert(
+            "GET https://download.windowsupdate.com/changed.cab".into(),
+            (200, vec![("etag".into(), "\"v2\"".into())], body.clone()),
+        );
+        fs::write(dir.join("c.part"), vec![0xFFu8; 400]).unwrap();
+        fs::write(dir.join("c.etag"), "\"v1\"").unwrap();
+        let before = t.requests().len();
+        let n = net
+            .download(
+                "https://download.windowsupdate.com/changed.cab",
+                &MS,
+                &dir.join("c.cab"),
+                10_000,
+                &|_, _| {},
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+        assert_eq!(n, 1000);
+        assert_eq!(fs::read(dir.join("c.cab")).unwrap(), body);
+        assert_eq!(t.requests().len() - before, 2);
+        assert_eq!(t.requests()[before].range_from, Some(400));
+        assert_eq!(t.requests()[before + 1].range_from, None);
+
         // Too large.
         let err = net
             .download(
