@@ -6,7 +6,7 @@
 //! ```text
 //! pipe_probe ensure        start the test helper if needed (no UAC in test mode)
 //! pipe_probe status        print the helper's status
-//! pipe_probe install       run the fake "Update all" batch; retry failures once
+//! pipe_probe install       run the fake "Update all" batch; retry each failed item once
 //! pipe_probe rollback      roll back the last device the fake journal shows
 //! pipe_probe bad-frames    send malformed frames; expect errors and closed connections
 //! ```
@@ -100,7 +100,7 @@ mod win {
         let (fut, mut handle) = client().run(p);
         let ctl = handle.control.clone();
         futures::executor::block_on(async move {
-            let mut retried = false;
+            let mut retried = std::collections::HashSet::new();
             let mut code = 1;
             let drive = async {
                 while let Some(ev) = handle.events.next().await {
@@ -133,12 +133,11 @@ mod win {
                             {
                                 println!("EVENT idle failed={} first={message:?}", failed.len());
                             }
-                            if !failed.is_empty()
-                                && !retried
-                                && !failed.iter().any(|i| is_decline(&i.state))
-                            {
-                                retried = true;
-                                for i in failed {
+                            let again: Vec<_> =
+                                failed.iter().filter(|i| !retried.contains(&i.id)).collect();
+                            if !again.is_empty() && !failed.iter().any(|i| is_decline(&i.state)) {
+                                for i in again {
+                                    retried.insert(i.id.clone());
                                     let _ = ctl.unbounded_send(Control::Retry(i.id.clone()));
                                 }
                             } else {
