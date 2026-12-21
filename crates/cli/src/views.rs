@@ -180,6 +180,10 @@ pub enum SourceJson {
     WindowsUpdate,
     /// A driver pack already on this PC.
     Pack,
+    /// The Microsoft Update Catalog.
+    Catalog,
+    /// NVIDIA's driver lookup.
+    Nvidia,
 }
 
 /// Why an update is offered.
@@ -363,6 +367,8 @@ impl From<&OfferedUpdate> for UpdateJson {
             source: match c.source {
                 CandidateSource::WindowsUpdate { .. } => SourceJson::WindowsUpdate,
                 CandidateSource::Pack { .. } => SourceJson::Pack,
+                CandidateSource::Catalog { .. } => SourceJson::Catalog,
+                CandidateSource::Nvidia { .. } => SourceJson::Nvidia,
             },
             signer: c.signer.into(),
             reason: o.reason.into(),

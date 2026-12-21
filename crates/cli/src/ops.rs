@@ -78,6 +78,8 @@ fn source_json(k: SourceKind) -> SourceJson {
     match k {
         SourceKind::WindowsUpdate => SourceJson::WindowsUpdate,
         SourceKind::Pack => SourceJson::Pack,
+        SourceKind::Catalog => SourceJson::Catalog,
+        SourceKind::Nvidia => SourceJson::Nvidia,
     }
 }
 

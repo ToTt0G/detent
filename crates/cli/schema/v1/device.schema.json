@@ -219,6 +219,16 @@
           "const": "pack",
           "description": "A driver pack already on this PC.",
           "type": "string"
+        },
+        {
+          "const": "catalog",
+          "description": "The Microsoft Update Catalog.",
+          "type": "string"
+        },
+        {
+          "const": "nvidia",
+          "description": "NVIDIA's driver lookup.",
+          "type": "string"
         }
       ]
     },

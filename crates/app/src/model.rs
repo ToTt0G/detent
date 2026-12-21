@@ -56,7 +56,7 @@ pub(crate) struct Driver {
     pub from: Option<String>,
     /// Offered version (or its date when the source gives no version).
     pub to: String,
-    /// `Windows Update` or `Driver pack`.
+    /// `Windows Update`, `Update Catalog`, `NVIDIA` or `Driver pack`.
     pub source: &'static str,
     pub st: St,
     /// Download fraction, 0..1.
@@ -87,13 +87,19 @@ impl Driver {
             .unwrap_or_else(|| "\u{2013}".to_owned());
         Self {
             name: offer.device_name.as_str().to_owned(),
+            // An extension or software component installs beside the
+            // device's driver: it is new, not a change of that driver's
+            // version (which would read like a downgrade).
             from: offer
                 .installed_version
+                .filter(|_| !adds_beside(c))
                 .map(|v| crate::geom::short_ver(&v.to_string())),
             to,
             source: match c.source.kind() {
                 detent_core::device::SourceKind::WindowsUpdate => "Windows Update",
                 detent_core::device::SourceKind::Pack => "Driver pack",
+                detent_core::device::SourceKind::Catalog => "Update Catalog",
+                detent_core::device::SourceKind::Nvidia => "NVIDIA",
             },
             st: St::Pend,
             dl: 0.0,
@@ -115,6 +121,13 @@ impl Driver {
     pub(crate) fn category(&self) -> Category {
         self.offer.category
     }
+}
+
+/// Whether `c` installs beside the device's own driver (an extension INF or
+/// a software component) instead of replacing it.
+fn adds_beside(c: &detent_core::device::Candidate) -> bool {
+    detent_core::category::class_info(c.class_guid.as_ref(), None)
+        .is_some_and(|i| matches!(i.name, "Extension" | "SoftwareComponent"))
 }
 
 /// Work for the view to run against the backend.
@@ -227,8 +240,10 @@ pub(crate) struct Model {
     pub batch_open: bool,
     /// Latest estimate from the runner.
     pub eta: Eta,
-    /// The device being checked during a scan, or `Windows Update`.
+    /// The device being checked during a scan, or the source searched.
     pub scan_name: String,
+    /// The last scan could not check for updates at all (idle shows Retry).
+    pub scan_failed: bool,
     /// Typical-install-time scale of the backend (fakes run faster).
     install_scale: f64,
     by_id: HashMap<CandidateId, usize>,
@@ -256,6 +271,7 @@ impl Model {
             batch_open: false,
             eta: Eta::Measuring,
             scan_name: String::new(),
+            scan_failed: false,
             install_scale,
             by_id: HashMap::new(),
             ring_dirty: false,
@@ -418,6 +434,11 @@ impl Model {
             key,
         };
         match self.mode {
+            Mode::Idle if self.scan_failed => Knob {
+                go: true,
+                disabled: false,
+                ..plain(Face::Retry, "Retry".into(), "retry-scan".into())
+            },
             Mode::Idle => Knob {
                 go: true,
                 disabled: false,
@@ -663,6 +684,91 @@ impl Model {
             self.mode = Mode::UpToDate;
             vec![Effect::Announce("Up to date".into())]
         }
+    }
+
+    /// Offers that arrived after the scan ended (a slow source such as the
+    /// Update Catalog). Adds drivers for new devices and replaces a device's
+    /// offer only while that driver is untouched (pending, not queued, not
+    /// skipped). Done or up to date goes back to results when something was
+    /// added. Returns whether anything changed.
+    pub(crate) fn late_offers(&mut self, offers: &[OfferedUpdate]) -> bool {
+        if !matches!(
+            self.mode,
+            Mode::Results | Mode::Done | Mode::UpToDate | Mode::Idle
+        ) {
+            return false;
+        }
+        let mut changed = false;
+        let mut added = false;
+        for o in offers {
+            if self.by_id.contains_key(&o.candidate.id) {
+                continue;
+            }
+            match self
+                .drivers
+                .iter()
+                .position(|d| d.offer.candidate.device == o.candidate.device)
+            {
+                Some(i) => {
+                    let d = &self.drivers[i];
+                    let untouched = d.st == St::Pend
+                        && d.failures == 0
+                        && !self.sent.contains(&i)
+                        && !self.queue.contains(&i)
+                        && self.active != Some(i)
+                        && !self.skipped.candidates.contains(d.id());
+                    if untouched {
+                        self.by_id.remove(self.drivers[i].id());
+                        self.drivers[i] = Driver::new(o.clone(), self.install_scale);
+                        self.by_id.insert(o.candidate.id.clone(), i);
+                        changed = true;
+                    }
+                }
+                None => {
+                    self.by_id
+                        .insert(o.candidate.id.clone(), self.drivers.len());
+                    self.drivers
+                        .push(Driver::new(o.clone(), self.install_scale));
+                    changed = true;
+                    added = true;
+                }
+            }
+        }
+        if changed {
+            self.rebuild_ring();
+        }
+        if added && self.mode != Mode::Results {
+            self.mode = Mode::Results;
+            self.scan_failed = false;
+        }
+        changed
+    }
+
+    /// A device was rolled back outside Undo (History): its driver, if it
+    /// was installed this session, is pending again. Returns whether the
+    /// ring changed.
+    pub(crate) fn rolled_back(&mut self, device: &detent_core::ids::DeviceInstanceId) -> bool {
+        let Some(i) = self
+            .drivers
+            .iter()
+            .position(|d| &d.offer.candidate.device == device && d.st == St::Done)
+        else {
+            return false;
+        };
+        let d = &mut self.drivers[i];
+        d.st = St::Pend;
+        d.dl = 0.0;
+        d.fill = 0.0;
+        d.reboot_required = false;
+        self.session.retain(|&s| s != i);
+        if matches!(self.mode, Mode::Done | Mode::UpToDate) {
+            self.mode = Mode::Results;
+        }
+        self.needs_restart = self.drivers.iter().any(|d| d.reboot_required);
+        if self.mode == Mode::Restart && !self.needs_restart && !self.undo_restart {
+            self.mode = Mode::Results;
+        }
+        true
     }
 
     fn rebuild_ring(&mut self) {

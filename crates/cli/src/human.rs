@@ -179,6 +179,8 @@ fn source_label(s: crate::views::SourceJson) -> &'static str {
     match s {
         crate::views::SourceJson::WindowsUpdate => "Windows Update",
         crate::views::SourceJson::Pack => "driver packs",
+        crate::views::SourceJson::Catalog => "Microsoft Update Catalog",
+        crate::views::SourceJson::Nvidia => "NVIDIA",
     }
 }
 
