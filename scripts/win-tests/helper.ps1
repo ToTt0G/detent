@@ -146,8 +146,9 @@ $else = Join-Path $env:TEMP 'detent-probe-elsewhere'
 New-Item -ItemType Directory $else -Force | Out-Null
 Copy-Item "$Dir\pipe_probe.exe" $else -Force
 $o = & "$else\pipe_probe.exe" status
-Result 'a client from another directory is disconnected' ("$o" -match '^ERROR') "$o"
-Remove-Item $else -Recurse -Force
+$refused = Select-String -Path "$env:TEMP\detent-helper-fake\helper.log" -Pattern 'refused a client' -Quiet
+Result 'a client from another directory is disconnected' ("$o" -match '^ERROR' -and "$o" -notmatch 'not running' -and $refused) "$o"
+Remove-Item $else -Recurse -Force -ErrorAction SilentlyContinue   # may be held briefly (e.g. by antivirus)
 
 # --- decline ----------------------------------------------------------------
 $probe = Start-Probe 'install' "$Dir\probe-decline.txt"
