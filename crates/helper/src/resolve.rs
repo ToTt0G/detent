@@ -105,6 +105,9 @@ pub fn reject_text(r: &RejectReason) -> String {
         RejectReason::WorseMatch => {
             "it matches the device less well than the installed driver".into()
         }
+        RejectReason::GenericMatch => {
+            "it matches only a generic id, and the device already works".into()
+        }
         RejectReason::UnknownDate => "its date is unknown, so it can't be shown to be newer".into(),
         RejectReason::SentinelDate => "it carries a placeholder date".into(),
         RejectReason::Older => "it is older than the installed driver".into(),

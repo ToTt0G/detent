@@ -240,6 +240,33 @@ string_id!(
     validate_sha256
 );
 
+impl HardwareId {
+    /// Whether this id names a kind of device rather than a product: a
+    /// class or bare-vendor PCI id (`PCI\CC_0C03`, `PCI\VEN_8086`), a USB
+    /// class id, an HD Audio function without a codec, an HID usage id
+    /// (`HID_DEVICE_UP:FF00_U:0001`, `HID\VID_046D&UP:FF00_U:0001`), or a
+    /// standard `PNP` id (`*PNP0103`, the HPET). Windows lists some of these
+    /// among a device's *hardware* ids; policy treats a match on one like a
+    /// compatible-id match.
+    #[must_use]
+    pub fn is_generic(&self) -> bool {
+        let s = self.as_str();
+        let (bus, rest) = s.split_once('\\').unwrap_or(("", s));
+        let has = |part: &str| rest.split('&').any(|p| p.starts_with(part));
+        if s.starts_with("HID_DEVICE") {
+            return true;
+        }
+        match bus {
+            "PCI" | "HDAUDIO" | "INTELAUDIO" => !has("DEV_"),
+            "USB" => !has("VID_") || !has("PID_"),
+            "HID" => !has("PID_") && !has("DEV_") && rest.contains("UP:"),
+            "ACPI" => rest.starts_with("PNP") || rest.starts_with("VEN_PNP&"),
+            "" => s.starts_with("*PNP"),
+            _ => false,
+        }
+    }
+}
+
 /// FNV-1a, 64 bit: stable across builds and platforms.
 fn fnv1a64(s: &str) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
@@ -337,6 +364,42 @@ impl fmt::Display for EntryId {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn generic_ids() {
+        let g = |s: &str| HardwareId::new(s).unwrap().is_generic();
+        for id in [
+            "PCI\\CC_0C0330",
+            "PCI\\VEN_8086&CC_0C03",
+            "PCI\\VEN_8086",
+            "USB\\CLASS_E0&SUBCLASS_01&PROT_01",
+            "USB\\COMPOSITE",
+            "HDAUDIO\\FUNC_01",
+            "HID_DEVICE",
+            "HID_DEVICE_UP:FF00_U:0001",
+            "HID_DEVICE_UPR:FF00-FFFF",
+            "HID\\VID_046D&UP:FF00_U:0001",
+            "*PNP0103",
+            "ACPI\\PNP0103",
+            "ACPI\\VEN_PNP&DEV_0103",
+        ] {
+            assert!(g(id), "{id}");
+        }
+        for id in [
+            "PCI\\VEN_8086&DEV_2723",
+            "PCI\\VEN_8086&DEV_2723&SUBSYS_00848086&REV_1A",
+            "USB\\VID_8087&PID_0029&REV_0001",
+            "HDAUDIO\\FUNC_01&VEN_10EC&DEV_0897",
+            "HID\\VID_046D&PID_C08B&MI_01&COL04",
+            "HID\\VEN_SYNA&DEV_3281&COL02",
+            "ACPI\\INT34C5",
+            "*AMDI0030",
+            "ROOT\\OCULUS_VIGEMBUS",
+            "SWC\\VEN_NHHS&AID_0100",
+        ] {
+            assert!(!g(id), "{id}");
+        }
+    }
 
     #[test]
     fn instance_ids_are_normalized_and_bounded() {

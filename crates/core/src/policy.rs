@@ -4,24 +4,45 @@
 //! UI"); the UI only uses it to show the same answer early.
 //!
 //! # Ranking
-//! Windows picks a driver by **signature → match quality → date → version**
-//! (lower rank wins; ties broken by newer date, then higher version). We offer
-//! a candidate only if it would outrank the installed driver under that order,
-//! with these deliberate deviations, each stricter than Windows:
+//! Windows picks a driver by its rank, lowest first: **match quality**
+//! (hardware ids before compatible ids, earlier positions first; every
+//! Microsoft signature scores alike), then **date**, then **version**. We
+//! offer a candidate only if it would outrank the installed driver under
+//! that order, with these deliberate deviations, each stricter than Windows:
 //!
+//! - **Never older.** A candidate with an older date than the installed
+//!   driver is never offered, even with a better match or signature
+//!   (UniGetUI #6016: Windows Update offering a 2017 driver over a 2022
+//!   one). The only exception is a device without a working driver.
+//! - **Generic ids don't replace working drivers.** A candidate that
+//!   matches only an id naming a kind of device rather than a product
+//!   ([`HardwareId::is_generic`]: class and usage ids, standard `PNP` ids;
+//!   Windows lists `HID_DEVICE_UP:FF00_U:0001` and `*PNP0103` among the
+//!   *hardware* ids) is offered only for a device with no working driver.
+//!   Whether an id is a hardware or a compatible id doesn't decide this:
+//!   `PCI\VEN_10DE&DEV_1C03` is a compatible id that names the product.
+//! - **Inbox drivers count.** Windows' own drivers carry the placeholder
+//!   date 2006-06-21, so their version is what they are compared by: a
+//!   vendor driver with a lower version is older (an Intel 2008 INF,
+//!   7.0.1.1011, does not replace Windows' 10.0.26100 HPET driver). A vendor
+//!   driver replaces one only on a better kind of match: the inbox driver
+//!   matched a compatible id (a class driver such as HD Audio) and the
+//!   vendor's matches a hardware id ([`OfferReason::ReplacesGeneric`]).
 //! - Between two **candidates**, WHQL ranks above attestation-signed
-//!   (Windows treats them alike). Against the **installed** driver they
-//!   tie: SetupAPI scores an installed attestation-signed driver as WHQL
-//!   (both are signed by "Microsoft Windows Hardware Compatibility
-//!   Publisher"), so the installed side can't be told apart and a vendor's
-//!   newer attestation-signed driver must not lose to its own older one.
-//! - A candidate with an **older date** is never offered, even if it has a
-//!   better signature or match (UniGetUI #6016: Windows Update offering a 2017
-//!   driver over a 2022 one).
+//!   (Windows treats them alike), after match quality. Against the
+//!   **installed** driver they tie: SetupAPI scores an installed
+//!   attestation-signed driver as WHQL, so the installed side can't be told
+//!   apart and a vendor's newer attestation-signed driver must not lose to
+//!   its own older one.
+//! - **"Same driver, better signature"** is offered only when the installed
+//!   driver is unsigned or attestation-signed and the candidate is WHQL by
+//!   its source's own word ([`CandidateSource::signer_known`]); signatures
+//!   Detent only assumes before download (Windows Update, the catalog,
+//!   packs, depots) never make the same version "better".
 //! - Sentinel dates (2006-06-21 inbox, 1968/1970 Intel placeholders) carry no
 //!   information: a sentinel-dated candidate never wins on date; an installed
-//!   driver with a sentinel date is compared by version (same provider) or
-//!   replaced by a real vendor driver (different provider).
+//!   driver with a sentinel date is compared by version, unless the
+//!   candidate is a better kind of match (above).
 //! - A candidate whose date is unknown (e.g. an unparseable Windows Update
 //!   title) is never considered newer.
 //! - Unknown or missing signatures are never offered. An installed driver
@@ -47,9 +68,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     category::Category,
-    device::{Candidate, Device, InstalledDriver, SignerClass, SourceKind},
+    device::{Candidate, Device, InstalledDriver, MatchRank, SignerClass, SourceKind},
     ids::{CandidateId, DeviceInstanceId, HardwareId},
-    version::{DriverDate, DriverVersion, SentinelDate},
+    version::{DriverDate, DriverVersion},
 };
 
 /// Policy tiers (PLAN §3), in install order.
@@ -81,7 +102,8 @@ pub enum OfferReason {
     BetterSignature,
     /// Same date/version, more specific hardware-id match.
     BetterMatch,
-    /// Replaces an inbox/placeholder-dated driver with a vendor driver.
+    /// Replaces a generic driver (inbox or placeholder-dated, matched on a
+    /// generic id) with a vendor driver for the product's own id.
     ReplacesGeneric,
     /// An extension driver the device does not have yet (it adds to the
     /// function driver, which stays).
@@ -102,6 +124,9 @@ pub enum RejectReason {
     WeakerSignature,
     /// Matches a less specific id than the installed driver.
     WorseMatch,
+    /// Matches only a generic id ([`HardwareId::is_generic`]), and the
+    /// device has a working driver.
+    GenericMatch,
     /// Date unknown (e.g. unparseable title): never newer.
     UnknownDate,
     /// Placeholder date: never wins on date.
@@ -227,7 +252,7 @@ pub fn evaluate(
             return Err(RejectReason::PackForWorkingDevice);
         }
         return match installed_extension(device, candidate) {
-            Some(ext) => rank(ext, candidate),
+            Some(ext) => rank_on(device, ext, candidate),
             None => Ok(OfferReason::AddsExtension),
         };
     }
@@ -238,7 +263,7 @@ pub fn evaluate(
         return Err(RejectReason::PackForWorkingDevice);
     }
     match &device.installed {
-        Some(installed) => rank(installed, candidate),
+        Some(installed) => rank_on(device, installed, candidate),
         None => Ok(OfferReason::MissingDriver),
     }
 }
@@ -254,14 +279,67 @@ pub fn installed_extension<'d>(device: &'d Device, c: &Candidate) -> Option<&'d 
         .find(|e| e.provider.eq_ignore_ascii_case(provider))
 }
 
-/// Compares a candidate with the installed driver (see module docs).
+/// How specific a driver's match on a device is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MatchKind {
+    /// An id that names the product (`PCI\VEN_10DE&DEV_1C03`, which
+    /// Windows lists among the compatible ids, counts).
+    Specific,
+    /// A generic id ([`HardwareId::is_generic`]), hardware or compatible.
+    Generic,
+    /// Not known (no match rank, or no device to look the id up in).
+    Unknown,
+}
+
+fn match_kind(device: Option<&Device>, rank: Option<MatchRank>) -> MatchKind {
+    let id = match (device, rank) {
+        (Some(d), Some(MatchRank::HardwareId(i))) => d.hardware_ids.get(usize::from(i)),
+        (Some(d), Some(MatchRank::CompatibleId(i))) => d.compatible_ids.get(usize::from(i)),
+        _ => None,
+    };
+    match id {
+        Some(id) if id.is_generic() => MatchKind::Generic,
+        Some(_) => MatchKind::Specific,
+        None => MatchKind::Unknown,
+    }
+}
+
+/// Compares a candidate with the installed driver of a working device (see
+/// module docs), knowing the match ranks but not the device's ids, so
+/// without the generic-id rules. [`evaluate`] uses [`rank_on`].
 pub fn rank(installed: &InstalledDriver, c: &Candidate) -> Verdict {
+    rank_kinds(installed, c, None)
+}
+
+/// [`rank`] for `device`, whose ids tell generic hardware ids apart.
+pub fn rank_on(device: &Device, installed: &InstalledDriver, c: &Candidate) -> Verdict {
+    rank_kinds(installed, c, Some(device))
+}
+
+fn rank_kinds(installed: &InstalledDriver, c: &Candidate, device: Option<&Device>) -> Verdict {
     use std::cmp::Ordering::{Equal, Greater, Less};
 
     if c.signer.trust() == 0 {
         return Err(RejectReason::UntrustedSignature);
     }
-    // 1. Signature. An installed signature we could not read is a tie, not
+    // 1. Match quality (only when both are known; smaller MatchRank is
+    //    better), as Windows ranks first.
+    let matched = match (c.match_rank, installed.match_rank) {
+        (Some(cm), Some(im)) => im.cmp(&cm), // Greater = candidate better
+        _ => Equal,
+    };
+    if matched == Less {
+        return Err(RejectReason::WorseMatch);
+    }
+    let c_kind = match_kind(device, c.match_rank);
+    if c_kind == MatchKind::Generic {
+        return Err(RejectReason::GenericMatch);
+    }
+    // The installed driver matched a generic id, the candidate one naming
+    // the product: a generic driver would make way for the device's own.
+    let better_kind = match_kind(device, installed.match_rank) == MatchKind::Generic
+        && c_kind == MatchKind::Specific;
+    // 2. Signature. An installed signature we could not read is a tie, not
     //    a reason to call every candidate better signed.
     //    WHQL and attestation compare equal here, as Windows ranks them: the
     //    installed side comes from SetupAPI, which scores both as WHQL, while
@@ -278,16 +356,15 @@ pub fn rank(installed: &InstalledDriver, c: &Candidate) -> Verdict {
     if sig == Less {
         return Err(RejectReason::WeakerSignature);
     }
-    // 2. Match quality (only when both are known; smaller MatchRank is better).
-    let matched = match (c.match_rank, installed.match_rank) {
-        (Some(cm), Some(im)) => im.cmp(&cm), // Greater = candidate better
-        _ => Equal,
-    };
-    if matched == Less {
-        return Err(RejectReason::WorseMatch);
-    }
+    // The same driver is "better signed" only by the source's own word, and
+    // only over an unsigned or attestation-signed one (module docs).
+    let better_signed = matches!(
+        installed.signer,
+        SignerClass::Unsigned | SignerClass::Attestation
+    ) && c.signer == SignerClass::Whql
+        && c.source.signer_known();
     let strictly_better = || {
-        if sig == Greater {
+        if better_signed {
             Ok(OfferReason::BetterSignature)
         } else if matched == Greater {
             Ok(OfferReason::BetterMatch)
@@ -321,13 +398,16 @@ pub fn rank(installed: &InstalledDriver, c: &Candidate) -> Verdict {
                 .provider
                 .as_deref()
                 .is_some_and(|p| p.eq_ignore_ascii_case(&installed.provider));
+            let generic =
+                matches!(i_sentinel, Some(Some(_))) || installed.signer == SignerClass::Inbox;
             if same_provider {
                 compare_versions(false)
-            } else if matches!(i_sentinel, Some(Some(SentinelDate::MicrosoftInbox)))
-                || installed.signer == SignerClass::Inbox
-                || matches!(i_sentinel, Some(Some(SentinelDate::Placeholder)))
-            {
+            } else if generic && better_kind {
                 Ok(OfferReason::ReplacesGeneric)
+            } else if generic {
+                // Windows' own (or a placeholder) driver for this very id:
+                // its version is the only real information (module docs).
+                compare_versions(true)
             } else {
                 // Unknown installed date, different provider: we can't prove it's newer.
                 Err(RejectReason::UnknownDate)
@@ -394,16 +474,11 @@ pub fn qualify_shared_ids(mut candidates: Vec<Candidate>) -> Vec<Candidate> {
 }
 
 /// Compares two valid competing candidates for the same device under the same
-/// ranking order used by [`rank`]: signature trust → match quality (when both
-/// are known) → real non-sentinel date → version. Returns `(a_beats_b, reason)`
+/// ranking order used by [`rank`]: match quality (when both are known) →
+/// signature trust → real non-sentinel date → version. Returns `(a_beats_b, reason)`
 /// where `reason` explains why the loser was dropped.
 fn compare_candidates(a: &Candidate, b: &Candidate) -> (bool, RejectReason) {
     use std::cmp::Ordering::{Equal, Greater, Less};
-    match a.signer.trust().cmp(&b.signer.trust()) {
-        Greater => return (true, RejectReason::WeakerSignature),
-        Less => return (false, RejectReason::WeakerSignature),
-        Equal => {}
-    }
     if let (Some(am), Some(bm)) = (a.match_rank, b.match_rank) {
         // Smaller MatchRank is better.
         match bm.cmp(&am) {
@@ -411,6 +486,11 @@ fn compare_candidates(a: &Candidate, b: &Candidate) -> (bool, RejectReason) {
             Less => return (false, RejectReason::WorseMatch),
             Equal => {}
         }
+    }
+    match a.signer.trust().cmp(&b.signer.trust()) {
+        Greater => return (true, RejectReason::WeakerSignature),
+        Less => return (false, RejectReason::WeakerSignature),
+        Equal => {}
     }
     let real_date = |d: Option<DriverDate>| d.filter(|d| d.sentinel().is_none());
     match real_date(a.date).cmp(&real_date(b.date)) {
@@ -634,11 +714,53 @@ mod tests {
             rank(&i, &wu(Some("2023-01-01"), Some("2.0"), A)),
             Err(RejectReason::Older)
         );
-        // Attestation still beats a third-party Authenticode signature.
+        // A signature Detent only assumes never makes the same driver
+        // "better signed", not even over third-party Authenticode.
         let i = installed("2024-01-01", "1.0", SignerClass::Authenticode);
         assert_eq!(
             rank(&i, &wu(Some("2024-01-01"), Some("1.0"), A)),
-            Ok(OfferReason::BetterSignature)
+            Err(RejectReason::NotNewer)
+        );
+    }
+
+    fn nvidia(c: Candidate) -> Candidate {
+        let source = CandidateSource::Nvidia {
+            download_id: 280_034,
+            studio: false,
+            hardware_id: HardwareId::new(r"PCI\VEN_1234&DEV_5678").unwrap(),
+        };
+        Candidate {
+            id: source.candidate_id(),
+            source,
+            ..c
+        }
+    }
+
+    #[test]
+    fn better_signature_only_when_known_and_installed_is_weak() {
+        // NVIDIA states WHQL in its index: the same version replaces an
+        // unsigned or attestation-signed install.
+        for weak in [SignerClass::Unsigned, A] {
+            let i = installed("2024-01-01", "1.0", weak);
+            assert_eq!(
+                rank(&i, &nvidia(wu(Some("2024-01-01"), Some("1.0"), W))),
+                Ok(OfferReason::BetterSignature),
+                "{weak:?}"
+            );
+        }
+        // Not over Authenticode or WHQL, and never on an assumed signature.
+        for strong in [SignerClass::Authenticode, W] {
+            let i = installed("2024-01-01", "1.0", strong);
+            assert_eq!(
+                rank(&i, &nvidia(wu(Some("2024-01-01"), Some("1.0"), W))),
+                Err(RejectReason::NotNewer),
+                "{strong:?}"
+            );
+        }
+        let i = installed("2024-01-01", "1.0", A);
+        assert_eq!(
+            rank(&i, &wu(Some("2024-01-01"), Some("1.0"), W)),
+            Err(RejectReason::NotNewer)
         );
     }
 
@@ -700,13 +822,211 @@ mod tests {
     }
 
     #[test]
-    fn inbox_sentinel_installed_is_replaced_by_vendor_driver() {
+    fn inbox_class_driver_is_replaced_by_the_products_own_driver() {
+        // Windows' HD Audio class driver matched `HDAUDIO\FUNC_01`;
+        // Realtek's driver matches the codec. Its lower version doesn't make
+        // it older: the two are not the same driver.
+        let mut d = device("MEDIA", None);
+        d.hardware_ids =
+            vec![HardwareId::new(r"HDAUDIO\FUNC_01&VEN_10EC&DEV_0897&SUBSYS_10431603").unwrap()];
+        d.compatible_ids = vec![
+            HardwareId::new(r"HDAUDIO\FUNC_01&VEN_10EC&DEV_0897").unwrap(),
+            HardwareId::new(r"HDAUDIO\FUNC_01").unwrap(),
+        ];
         let mut i = installed("2006-06-21", "10.0.22621.1", SignerClass::Inbox);
         i.provider = "Microsoft".into();
-        assert_eq!(
-            rank(&i, &wu(Some("2023-01-01"), Some("6.0.1"), W)),
-            Ok(OfferReason::ReplacesGeneric)
+        i.match_rank = Some(MatchRank::CompatibleId(1));
+        d.installed = Some(i);
+        let mut c = wu(Some("2023-01-01"), Some("6.0.1"), W);
+        c.device = d.instance_id.clone();
+        c.provider = Some("Realtek".into());
+        c.match_rank = Some(MatchRank::CompatibleId(0));
+        let v = |d: &Device, c: &Candidate| {
+            evaluate(d, c, &Blocklist::default(), PolicyOptions::default())
+        };
+        assert_eq!(v(&d, &c), Ok(OfferReason::ReplacesGeneric));
+        // Matched on the same id as the inbox driver, the inbox driver's
+        // version counts: a lower one is not newer, a higher one is.
+        let i = d.installed.as_mut().unwrap();
+        i.match_rank = Some(MatchRank::CompatibleId(0));
+        assert_eq!(v(&d, &c), Err(RejectReason::NotNewer));
+        c.version = Some(ver("10.0.22621.2"));
+        assert_eq!(v(&d, &c), Ok(OfferReason::Newer));
+    }
+
+    #[test]
+    fn generic_match_never_replaces_a_working_driver() {
+        let mut d = device("USB", Some(installed("2020-01-01", "1.0", W)));
+        d.compatible_ids = vec![HardwareId::new(r"USB\CLASS_E0&SUBCLASS_01&PROT_01").unwrap()];
+        let mut c = wu(Some("2025-01-01"), Some("2.0"), W);
+        c.match_rank = Some(MatchRank::CompatibleId(0));
+        d.installed.as_mut().unwrap().match_rank = Some(MatchRank::CompatibleId(0));
+        let v = |d: &Device| evaluate(d, &c, &Blocklist::default(), PolicyOptions::default());
+        assert_eq!(v(&d), Err(RejectReason::GenericMatch));
+        // A device without a working driver still gets it.
+        d.installed = None;
+        assert_eq!(v(&d), Ok(OfferReason::MissingDriver));
+        // A compatible id that names the product is not generic.
+        let mut d = device("Display", Some(installed("2020-01-01", "1.0", W)));
+        d.compatible_ids = vec![HardwareId::new(r"PCI\VEN_1234&DEV_5678&REV_A1").unwrap()];
+        d.installed.as_mut().unwrap().match_rank = Some(MatchRank::CompatibleId(0));
+        assert_eq!(v(&d), Ok(OfferReason::Newer));
+    }
+
+    /// A device as the PC's inventory read it on a real Windows 11 24H2 PC.
+    fn real_device(instance: &str, hw: &[&str], class: &str, inst: InstalledDriver) -> Device {
+        Device {
+            instance_id: DeviceInstanceId::new(instance).unwrap(),
+            hardware_ids: hw.iter().map(|h| HardwareId::new(*h).unwrap()).collect(),
+            compatible_ids: vec![],
+            class_guid: None,
+            class_name: Some(class.into()),
+            name: UntrustedText::new("device"),
+            manufacturer: None,
+            installed: Some(inst),
+            problem_code: None,
+            extensions: Vec::new(),
+        }
+    }
+
+    fn real_installed(
+        inf: &str,
+        provider: &str,
+        v: &str,
+        d: &str,
+        signer: SignerClass,
+        hw: u8,
+    ) -> InstalledDriver {
+        InstalledDriver {
+            inf_name: inf.into(),
+            provider: provider.into(),
+            version: Some(ver(v)),
+            date: Some(date(d)),
+            signer,
+            match_rank: Some(MatchRank::HardwareId(hw)),
+        }
+    }
+
+    /// A depot candidate (signature assumed attestation, as the depot does)
+    /// matching `device`'s id `hwid`.
+    fn depot_offer(device: &Device, hwid: &str, provider: &str, v: &str, d: &str) -> Candidate {
+        let hwid = HardwareId::new(hwid).unwrap();
+        let source = CandidateSource::Depot {
+            offer_id: crate::ids::DepotOfferId::new("sdio:x/y.inf").unwrap(),
+            bundle_sha256: None,
+            hardware_id: hwid.clone(),
+            upstream: "sdio".into(),
+        };
+        Candidate {
+            id: source.candidate_id(),
+            device: device.instance_id.clone(),
+            source,
+            version: Some(ver(v)),
+            date: Some(date(d)),
+            provider: Some(provider.into()),
+            size_bytes: 0,
+            signer: A,
+            match_rank: device.match_rank_of(&hwid),
+            class_guid: None,
+            title: UntrustedText::new("offer"),
+            reboot_likely: false,
+        }
+    }
+
+    fn verdict(d: &Device, c: &Candidate) -> Verdict {
+        evaluate(d, c, &Blocklist::default(), PolicyOptions::default())
+    }
+
+    #[test]
+    fn regression_hpet_keeps_windows_newer_inbox_driver() {
+        // Offered: Intel's 2008 chipset INF (dmi_pci.inf, 7.0.1.1011) over
+        // Windows' machine.inf, 10.0.26100.9818, both on `*PNP0103`.
+        let d = real_device(
+            r"ACPI\PNP0103\2&DABA3FF&0",
+            &[r"ACPI\VEN_PNP&DEV_0103", r"ACPI\PNP0103", "*PNP0103"],
+            "System",
+            real_installed(
+                "machine.inf",
+                "Microsoft",
+                "10.0.26100.9818",
+                "2006-06-21",
+                SignerClass::Inbox,
+                2,
+            ),
         );
+        let c = depot_offer(&d, "*PNP0103", "Intel", "7.0.1.1011", "2008-11-07");
+        assert_eq!(verdict(&d, &c), Err(RejectReason::GenericMatch));
+        // Even on a product id of its own, a lower version than Windows'
+        // inbox driver for the same id is not newer.
+        let mut on_own_id = c.clone();
+        on_own_id.match_rank = Some(MatchRank::HardwareId(0));
+        let mut i = d.installed.clone().unwrap();
+        i.match_rank = Some(MatchRank::HardwareId(0));
+        assert_eq!(rank(&i, &on_own_id), Err(RejectReason::NotNewer));
+    }
+
+    #[test]
+    fn regression_logitech_hid_keeps_inbox_driver_over_samsung_generic() {
+        // Offered: Samsung's 2012 "Radio HID Mini-driver" (20.57.1.735),
+        // which lists `HID_DEVICE_UP:FF00_U:0001`, for a Logitech G502's
+        // vendor-defined HID collection on Windows' input.inf.
+        let d = real_device(
+            r"HID\VID_046D&PID_C08B&MI_01&COL04\8&155B1BBC&0&0003",
+            &[
+                r"HID\VID_046D&PID_C08B&REV_2700&MI_01&COL04",
+                r"HID\VID_046D&PID_C08B&MI_01&COL04",
+                r"HID\VID_046D&UP:FF00_U:0001",
+                "HID_DEVICE_UP:FF00_U:0001",
+                "HID_DEVICE_UPR:FF00-FFFF",
+                "HID_DEVICE",
+            ],
+            "HIDClass",
+            real_installed(
+                "input.inf",
+                "Microsoft",
+                "10.0.26100.9818",
+                "2006-06-21",
+                SignerClass::Inbox,
+                5,
+            ),
+        );
+        let c = depot_offer(
+            &d,
+            "HID_DEVICE_UP:FF00_U:0001",
+            "Samsung Electronics Co. Ltd.",
+            "20.57.1.735",
+            "2012-07-27",
+        );
+        assert_eq!(c.match_rank, Some(MatchRank::HardwareId(3)));
+        assert_eq!(verdict(&d, &c), Err(RejectReason::GenericMatch));
+    }
+
+    #[test]
+    fn regression_oculus_same_version_is_not_better_signed() {
+        // Offered: the same Oculus Virtual Gamepad Emulation Bus driver,
+        // 1.5.8.0 of 2017-08-02, as "better signed" than the installed
+        // Authenticode-signed copy.
+        let d = real_device(
+            r"ROOT\SYSTEM\0001",
+            &[r"ROOT\OCULUS_VIGEMBUS"],
+            "System",
+            real_installed(
+                "oem21.inf",
+                "Facebook, Inc.",
+                "1.5.8.0",
+                "2017-08-02",
+                SignerClass::Authenticode,
+                0,
+            ),
+        );
+        let c = depot_offer(
+            &d,
+            r"ROOT\OCULUS_VIGEMBUS",
+            "Facebook, Inc.",
+            "1.5.8.0",
+            "2017-08-02",
+        );
+        assert_eq!(verdict(&d, &c), Err(RejectReason::NotNewer));
     }
 
     #[test]
@@ -1104,10 +1424,11 @@ mod tests {
             rank(&i, &wu(Some("1968-07-18"), Some("10.1.17.0"), W)),
             Err(RejectReason::NotNewer)
         );
-        // Same sentinel date, equal version, stronger signature -> BetterSignature.
+        // Same sentinel date, equal version, an assumed stronger signature:
+        // not better.
         assert_eq!(
             rank(&i, &wu(Some("1968-07-18"), Some("10.1.18.1"), W)),
-            Ok(OfferReason::BetterSignature)
+            Err(RejectReason::NotNewer)
         );
     }
 

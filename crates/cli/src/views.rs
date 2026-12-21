@@ -83,6 +83,7 @@ pub enum Kind {
     Error,
     Depot,
     Notify,
+    Sources,
 }
 
 /// A `--json` document's data, with its kind and untrusted-text paths.
@@ -491,6 +492,7 @@ impl NotOfferedJson {
             RejectReason::UntrustedSignature => ("untrusted_signature", None),
             RejectReason::WeakerSignature => ("weaker_signature", None),
             RejectReason::WorseMatch => ("worse_match", None),
+            RejectReason::GenericMatch => ("generic_match", None),
             RejectReason::UnknownDate => ("unknown_date", None),
             RejectReason::SentinelDate => ("sentinel_date", None),
             RejectReason::Older => ("older", None),
@@ -1293,6 +1295,37 @@ impl Document for NotifyData {
     }
 }
 
+// ---------------------------------------------------------------- sources
+
+/// `detent sources list | enable | disable`: where Detent looks for drivers.
+#[derive(Debug, Clone, Default, Serialize, JsonSchema)]
+pub struct SourcesData {
+    /// Every source, in the order duplicates are resolved (the first that
+    /// offers a driver is the one shown).
+    pub sources: Vec<SourceEntry>,
+}
+
+/// One driver source.
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct SourceEntry {
+    /// What `enable` and `disable` take: `windows-update`, `depot`,
+    /// `catalog`, `nvidia`, `amd`, `intel`, `dell`, `hp`, `lenovo`, `asus`,
+    /// `sdio`, `packs`.
+    pub name: String,
+    /// Its name in words.
+    pub label: String,
+    /// Whether scans ask it.
+    pub on: bool,
+    /// Why it is on or off, or what it needs.
+    pub note: Option<String>,
+}
+
+impl Document for SourcesData {
+    const KIND: Kind = Kind::Sources;
+    const UNTRUSTED: &'static [&'static str] = &[];
+    fn sanitize(&mut self) {}
+}
+
 /// The JSON Schema of every document, as `(file stem, schema)`. These are
 /// the files in `crates/cli/schema/v1/`; a golden test keeps them current.
 #[must_use]
@@ -1319,6 +1352,7 @@ pub fn schemas() -> Vec<(&'static str, serde_json::Value)> {
         one::<ErrorData>("error"),
         one::<DepotData>("depot"),
         one::<NotifyData>("notify"),
+        one::<SourcesData>("sources"),
     ]
 }
 
@@ -1345,6 +1379,7 @@ mod tests {
         check::<UpdatesData>();
         check::<DepotData>();
         check::<NotifyData>();
+        check::<SourcesData>();
         check::<DeviceData>();
         check::<HistoryData>();
         check::<InstallEventData>();

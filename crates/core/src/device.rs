@@ -265,6 +265,16 @@ impl CandidateSource {
         }
     }
 
+    /// Whether the source states a candidate's signature before download,
+    /// in a field of its index, rather than Detent assuming one. Only
+    /// NVIDIA does: its lookup marks WHQL packages (and only those are
+    /// offered). Windows Update, the catalog, packs and depots are assumed
+    /// Microsoft-signed until the package is checked.
+    #[must_use]
+    pub fn signer_known(&self) -> bool {
+        matches!(self, Self::Nvidia { .. })
+    }
+
     /// The stable candidate id for this source.
     #[must_use]
     pub fn candidate_id(&self) -> CandidateId {
