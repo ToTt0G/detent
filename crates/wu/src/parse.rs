@@ -290,11 +290,28 @@ pub fn is_oem_inf(name: &str) -> bool {
 // HRESULTs
 // ---------------------------------------------------------------------------
 
+/// SetupAPI's own error codes (`0xE000_0xxx`, e.g. `ERROR_NO_SUCH_DEVINST`
+/// = `0xE000020B`) as the `HRESULT_FROM_SETUPAPI` form (`0x800F_0xxx`).
+///
+/// `windows::core::Error::from_win32` keeps a last-error value whose top bit
+/// is set unchanged, so a failed `SetupDi*`/`Di*` call reports the raw
+/// `0xE000_0xxx` value; every match on SetupAPI errors must see it through
+/// this. Other values are returned as they are.
+#[must_use]
+pub const fn setupapi_hresult(hr: u32) -> u32 {
+    if hr & 0xE000_0000 == 0xE000_0000 {
+        (hr & 0xFFFF) | 0x800F_0000
+    } else {
+        hr
+    }
+}
+
 /// Turns an HRESULT from WUA, SetupAPI or COM into a [`Failure`] with an honest
 /// kind, retry hint and a message naming the operation and the code.
 #[must_use]
 pub fn classify_hresult(what: &str, hr: u32) -> Failure {
     use FailureKind::{Cancelled, Install, Network, Other, ServiceUnavailable, Verification};
+    let hr = setupapi_hresult(hr);
     let (kind, retryable, text) = match hr {
         0x8000_4004 | 0x8024_000B | 0x8024_2008 => (Cancelled, true, "cancelled"),
         0x8007_0422 => (
@@ -307,7 +324,7 @@ pub fn classify_hresult(what: &str, hr: u32) -> Failure {
             false,
             "Windows Update is blocked by policy on this PC",
         ),
-        0x8024_001E | 0x8024_A000 | 0x8008_0005 | 0x8007_06BA | 0x8007_0420 => (
+        0x8024_001E | 0x8024_A000 | 0x8008_0005 | 0x8007_06BA => (
             ServiceUnavailable,
             true,
             "the Windows Update service is not available",
@@ -322,7 +339,8 @@ pub fn classify_hresult(what: &str, hr: u32) -> Failure {
         }
         0x8007_0BC9 | 0x8024_2014 => (Install, false, "Windows needs a restart first"),
         0x8007_0070 | 0x8007_0027 => (Other, true, "not enough disk space"),
-        0x8024_6002 | 0x8024_601C | 0x8024_200C => (
+        // (0x8024200C is WU_E_UH_FALLBACKTOSELFCONTAINED, not a hash error.)
+        0x8024_6002 | 0x8024_601C => (
             Verification,
             true,
             "the downloaded file did not match its expected hash",
@@ -895,6 +913,17 @@ mod tests {
         assert_eq!(k(0x8024_6007), FailureKind::Network);
         assert_eq!(k(0x8024_6002), FailureKind::Verification);
         assert_eq!(k(0x800F_0247), FailureKind::Install);
+        // What a failed SetupAPI call really reports (raw last-error value).
+        assert_eq!(k(0xE000_0247), FailureKind::Install);
+        assert_eq!(setupapi_hresult(0xE000_020B), 0x800F_020B);
+        assert_eq!(setupapi_hresult(0x8007_0005), 0x8007_0005);
+        assert!(
+            classify_hresult("x", 0xE000_0219)
+                .message
+                .ends_with("(0x800F0219)")
+        );
+        // WU_E_UH_FALLBACKTOSELFCONTAINED is an install-handler error, not a hash mismatch.
+        assert_eq!(k(0x8024_200C), FailureKind::Install);
         assert_eq!(k(0x8024_200B), FailureKind::Install);
         assert_eq!(k(0x8024_000B), FailureKind::Cancelled);
         assert_eq!(k(0x8007_0005), FailureKind::Other);

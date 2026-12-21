@@ -87,7 +87,7 @@ impl DevInfoSet {
             // ERROR_NO_SUCH_DEVINST, ERROR_INVALID_DEVINST_NAME, ERROR_INVALID_DATA: "not here".
             Err(e)
                 if matches!(
-                    e.code().0.cast_unsigned(),
+                    crate::parse::setupapi_hresult(e.code().0.cast_unsigned()),
                     0x800F_020B | 0x800F_0205 | 0x8007_000D
                 ) =>
             {
