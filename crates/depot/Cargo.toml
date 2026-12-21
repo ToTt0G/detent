@@ -100,5 +100,10 @@ sevenz-rust2 = { version = "0.29", default-features = false, features = ["compre
 # Plain HTTP client for the end-to-end test (no TLS needed on 127.0.0.1).
 ureq = { version = "3", default-features = false, features = ["json"] }
 
+[target.'cfg(windows)'.dependencies]
+# librqbit's SHA-1 is aws-lc: on Windows it builds with the crate's
+# prebuilt NASM objects, so building the PC half needs no NASM.
+aws-lc-rs = { version = "1.20", default-features = false, features = ["prebuilt-nasm"] }
+
 [lints]
 workspace = true
