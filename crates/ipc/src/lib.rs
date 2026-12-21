@@ -6,8 +6,9 @@
 //! **The request list is short on purpose** (PLAN §3, THREAT_MODEL): install
 //! Windows Update items *by id* (the helper queries WUA again itself), install
 //! pack drivers *by manifest id* (from a manifest the helper verified),
-//! Microsoft Update Catalog drivers *by update id* and NVIDIA drivers *by
-//! download id* (the helper repeats the lookup and downloads itself), roll
+//! Microsoft Update Catalog drivers *by update id*, NVIDIA drivers *by
+//! download id* and depot drivers *by offer id* (the helper repeats the
+//! lookup and downloads itself), roll
 //! back a device or everything from one journal entry (one confirmation),
 //! create a restore point, plus status/subscribe/cancel. No
 //! paths, hashes or commands ever come from the caller, and every id is
@@ -27,7 +28,10 @@ use std::io::{Read, Write};
 
 pub use boot::boot_time;
 use detent_core::{
-    ids::{CandidateId, DeviceInstanceId, EntryId, ManifestId, UpdateId},
+    ids::{
+        CandidateId, DepotOfferId, DeviceInstanceId, EntryId, HardwareId, ManifestId, Sha256Digest,
+        UpdateId,
+    },
     journal::RestorePointStatus,
     pipeline::ItemView,
     runner::BatchEvent,
@@ -37,7 +41,7 @@ use futures::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 /// Protocol version. Bump on any incompatible change to the messages below.
-pub const PROTOCOL_VERSION: u32 = 5;
+pub const PROTOCOL_VERSION: u32 = 6;
 
 /// Largest accepted frame payload (1 MiB). A 300-driver status fits easily.
 pub const MAX_FRAME_LEN: usize = 1 << 20;
@@ -92,6 +96,16 @@ pub enum InstallItem {
     /// Install an NVIDIA driver by NVIDIA's download id; the helper repeats
     /// NVIDIA's lookup for the GPUs it sees and requires the same id.
     InstallNvidiaDriver { download_id: u32, studio: bool },
+    /// Install a driver from the helper's own depot (`depot.json`, see
+    /// [`Request::SetDepot`]) by offer id; the helper asks the depot for the
+    /// offer again. The hash and hardware id only narrow what the helper
+    /// accepts: the depot's answer must name the same device id and, when
+    /// given, the same bundle. Protocol 6.
+    InstallDepotDriver {
+        offer_id: DepotOfferId,
+        bundle_sha256: Option<Sha256Digest>,
+        hardware_id: HardwareId,
+    },
 }
 
 /// Correlates a response with its request.
@@ -141,6 +155,22 @@ pub enum Request {
     /// Puts back, from a backup, the driver of every device whose driver
     /// changed since, after **one** confirmation that lists them.
     RestoreBackup { backup: files::BackupId },
+    /// Sets (`Some`) or clears (`None`) the depot the helper installs depot
+    /// drivers from (`%ProgramData%\Detent\depot.json`, administrators
+    /// only). Setting one is shown in the helper's window first; clearing
+    /// needs no confirmation. Protocol 6.
+    SetDepot { depot: Option<DepotLogin> },
+}
+
+/// A depot and this PC's token for it ([`Request::SetDepot`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DepotLogin {
+    /// `http://host:port` or `https://host[:port]`, nothing after the
+    /// authority. The helper checks it.
+    pub url: String,
+    /// Bearer token from pairing.
+    pub token: String,
 }
 
 /// Client → helper.
@@ -188,6 +218,10 @@ pub enum Response {
     /// One result per device of a [`Request::RestoreBackup`].
     RestoreBackup {
         results: Vec<DeviceRollback>,
+    },
+    /// The depot the helper uses now (its URL; never the token), if any.
+    Depot {
+        url: Option<String>,
     },
 }
 
@@ -442,6 +476,11 @@ mod tests {
                         download_id: 280_034,
                         studio: false,
                     },
+                    InstallItem::InstallDepotDriver {
+                        offer_id: DepotOfferId::new("sdio:DP_WLAN/x.inf").unwrap(),
+                        bundle_sha256: None,
+                        hardware_id: HardwareId::new(r"PCI\VEN_8086&DEV_2723").unwrap(),
+                    },
                 ],
                 restore_point: true,
             },
@@ -454,7 +493,7 @@ mod tests {
         let json = serde_json::to_string(&install()).unwrap();
         assert_eq!(
             json,
-            r#"{"type":"request","id":7,"body":{"request":"install","items":[{"kind":"install_windows_update","update_id":"0b4a5f2e-1c3d-4e5f-8a9b-0c1d2e3f4a5b"},{"kind":"install_pack_driver","manifest_id":"dp-biometric-goodix-3f2a"},{"kind":"install_catalog_driver","update_id":"764a9445-cb87-4b73-9d7d-c23b4654d2e9"},{"kind":"install_nvidia_driver","download_id":280034,"studio":false}],"restore_point":true}}"#
+            r#"{"type":"request","id":7,"body":{"request":"install","items":[{"kind":"install_windows_update","update_id":"0b4a5f2e-1c3d-4e5f-8a9b-0c1d2e3f4a5b"},{"kind":"install_pack_driver","manifest_id":"dp-biometric-goodix-3f2a"},{"kind":"install_catalog_driver","update_id":"764a9445-cb87-4b73-9d7d-c23b4654d2e9"},{"kind":"install_nvidia_driver","download_id":280034,"studio":false},{"kind":"install_depot_driver","offer_id":"sdio:DP_WLAN/x.inf","bundle_sha256":null,"hardware_id":"PCI\\VEN_8086&DEV_2723"}],"restore_point":true}}"#
         );
     }
 
@@ -491,6 +530,19 @@ mod tests {
             ClientMessage::Request {
                 id: 10,
                 body: Request::Backup,
+            },
+            ClientMessage::Request {
+                id: 12,
+                body: Request::SetDepot {
+                    depot: Some(DepotLogin {
+                        url: "http://depot:8740".into(),
+                        token: "t".into(),
+                    }),
+                },
+            },
+            ClientMessage::Request {
+                id: 13,
+                body: Request::SetDepot { depot: None },
             },
             ClientMessage::Request {
                 id: 11,
@@ -563,6 +615,10 @@ mod tests {
         assert!(serde_json::from_str::<ClientMessage>(extra).is_err());
         let sha = r#"{"type":"request","id":1,"body":{"request":"install","items":[],"restore_point":true,"sha256":"00"}}"#;
         assert!(serde_json::from_str::<ClientMessage>(sha).is_err());
+        let bad_sha = r#"{"type":"request","id":1,"body":{"request":"install","items":[{"kind":"install_depot_driver","offer_id":"x","bundle_sha256":"C:\\x","hardware_id":"PCI\\X"}],"restore_point":true}}"#;
+        assert!(serde_json::from_str::<ClientMessage>(bad_sha).is_err());
+        let depot_path = r#"{"type":"request","id":1,"body":{"request":"set_depot","depot":{"url":"http://x","token":"t","path":"C:\\x"}}}"#;
+        assert!(serde_json::from_str::<ClientMessage>(depot_path).is_err());
         let cmd = r#"{"type":"request","id":1,"body":{"request":"run","command":"cmd.exe"}}"#;
         assert!(serde_json::from_str::<ClientMessage>(cmd).is_err());
     }

@@ -59,9 +59,9 @@ use detent_core::{
 use futures::{FutureExt, StreamExt, channel::mpsc::UnboundedSender, future::BoxFuture};
 
 use crate::{
-    ClientKind, ClientMessage, DeviceRollback, ErrorCode, FrameError, Hello, HelperEvent,
-    HelperMessage, HelperStatus, InstallItem, IpcError, PROTOCOL_VERSION, Request, RequestId,
-    Response, pipe::Stream, read_frame, write_frame,
+    ClientKind, ClientMessage, DepotLogin, DeviceRollback, ErrorCode, FrameError, Hello,
+    HelperEvent, HelperMessage, HelperStatus, InstallItem, IpcError, PROTOCOL_VERSION, Request,
+    RequestId, Response, pipe::Stream, read_frame, write_frame,
 };
 
 /// How the client reaches the helper.
@@ -246,12 +246,24 @@ pub fn install_item(candidate: &Candidate) -> InstallItem {
             download_id: *download_id,
             studio: *studio,
         },
+        CandidateSource::Depot {
+            offer_id,
+            bundle_sha256,
+            hardware_id,
+            ..
+        } => InstallItem::InstallDepotDriver {
+            offer_id: offer_id.clone(),
+            bundle_sha256: bundle_sha256.clone(),
+            hardware_id: hardware_id.clone(),
+        },
     }
 }
 
 /// The install request for a candidate id (`wu:<update>:<rev>`,
 /// `pack:<manifest>`, `catalog:<update>`, `nvidia:<download>` or
 /// `nvidia-studio:<download>`), for items known only by id after re-attaching.
+/// Depot ids are a hash of the offer id, so they map back to nothing: a
+/// batch session remembers the depot items it was given instead.
 #[must_use]
 pub fn install_item_for_id(id: &CandidateId) -> Option<InstallItem> {
     // Device-qualified ids (`<id>::<hash>`, see `CandidateId::for_device`)
@@ -431,6 +443,20 @@ impl HelperClient {
         }
     }
 
+    /// Sets or clears the helper's depot ([`Request::SetDepot`]; setting one
+    /// waits for the person to approve it in the helper's window). Returns
+    /// the depot URL the helper keeps.
+    pub fn set_depot(&self, depot: Option<DepotLogin>) -> Result<Option<String>, ClientError> {
+        match self
+            .inner
+            .open(true)?
+            .request(Request::SetDepot { depot })?
+        {
+            Response::Depot { url } => Ok(url),
+            other => Err(unexpected(&other)),
+        }
+    }
+
     /// Backs up every third-party driver in use (no confirmation window:
     /// it changes no driver). List backups with
     /// [`crate::files::list_backups`].
@@ -495,12 +521,8 @@ impl HelperClient {
 impl BatchRunner for HelperClient {
     fn run(&self, plan: BatchPlan) -> (BoxFuture<'static, ()>, BatchHandle) {
         let items: Vec<ItemView> = plan.items.iter().map(queued).collect();
-        let (session, fut, handle) = Session::new(self.inner.clone(), items);
-        let wanted: Vec<InstallItem> = plan
-            .items
-            .iter()
-            .map(|o| install_item(&o.candidate))
-            .collect();
+        let (mut session, fut, handle) = Session::new(self.inner.clone(), items);
+        let wanted: Vec<InstallItem> = plan.items.iter().map(|o| session.remember(o)).collect();
         thread::spawn(move || session.run_new(wanted));
         (fut, handle)
     }
@@ -542,6 +564,9 @@ struct Session {
     closing: bool,
     /// This session has talked to the helper (reconnects are patient).
     reached: bool,
+    /// The install request of every item this session was given by
+    /// candidate (depot ids can't be turned back into one).
+    known: Vec<(CandidateId, InstallItem)>,
 }
 
 enum Outcome {
@@ -585,12 +610,31 @@ impl Session {
             started_sent: false,
             closing: false,
             reached: false,
+            known: Vec::new(),
         };
         (session, fut, BatchHandle { events, control })
     }
 
     fn emit(&self, e: BatchEvent) {
         let _ = self.ev.unbounded_send(e);
+    }
+
+    /// Remembers `o`'s install request and returns it.
+    fn remember(&mut self, o: &OfferedUpdate) -> InstallItem {
+        let item = install_item(&o.candidate);
+        if !self.known.iter().any(|(id, _)| *id == o.candidate.id) {
+            self.known.push((o.candidate.id.clone(), item.clone()));
+        }
+        item
+    }
+
+    /// The install request for item `id`.
+    fn item_for(&self, id: &CandidateId) -> Option<InstallItem> {
+        self.known
+            .iter()
+            .find(|(k, _)| k == id)
+            .map(|(_, i)| i.clone())
+            .or_else(|| install_item_for_id(id))
     }
 
     fn report(&self) -> BatchReport {
@@ -766,7 +810,7 @@ impl Session {
                         self.reject(Control::Enqueue(o), ActionError::AlreadyQueued);
                         continue;
                     }
-                    wanted.push(install_item(&o.candidate));
+                    wanted.push(self.remember(&o));
                     self.items.push(queued(&o));
                     self.emit(BatchEvent::Item(queued(&o)));
                     self.requeue_all();
@@ -779,10 +823,10 @@ impl Session {
                     };
                     self.items[pos].state = ItemState::Cancelled;
                     self.items[pos].failure_action = None;
-                    if let Some(item) = install_item_for_id(&id) {
+                    if let Some(item) = self.item_for(&id) {
                         let still_needed = self.items.iter().any(|i| {
                             !matches!(i.state, ItemState::Cancelled)
-                                && install_item_for_id(&i.id).as_ref() == Some(&item)
+                                && self.item_for(&i.id).as_ref() == Some(&item)
                         });
                         if !still_needed {
                             wanted.retain(|w| *w != item);
@@ -911,7 +955,7 @@ impl Session {
                 item: Some(id.clone()),
             },
             Control::Retry(id) => {
-                let Some(item) = install_item_for_id(id) else {
+                let Some(item) = self.item_for(id) else {
                     self.reject(c, ActionError::UnknownItem);
                     return;
                 };
@@ -921,7 +965,7 @@ impl Session {
                 }
             }
             Control::Enqueue(o) => Request::Install {
-                items: vec![install_item(&o.candidate)],
+                items: vec![self.remember(o)],
                 restore_point: self.inner.restore_point,
             },
             Control::Close => return,
@@ -1132,6 +1176,14 @@ mod tests {
             install_item_for_id(&CandidateId::new("nvidia:x").unwrap()),
             None
         );
+        let depot = CandidateSource::Depot {
+            offer_id: detent_core::ids::DepotOfferId::new("sdio:a/b.inf").unwrap(),
+            bundle_sha256: None,
+            hardware_id: detent_core::HardwareId::new(r"PCI\VEN_1&DEV_2").unwrap(),
+            upstream: "sdio".into(),
+        };
+        // A depot id is a hash: only the candidate itself says what to install.
+        assert_eq!(install_item_for_id(&depot.candidate_id()), None);
         let dev = DeviceInstanceId::new(r"USB\VID_1038&PID_1702\5").unwrap();
         assert_eq!(
             install_item_for_id(&CandidateId::windows_update(&u, 201).for_device(&dev)),
