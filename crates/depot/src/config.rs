@@ -7,6 +7,7 @@
 //! name = "Home depot"
 //! # bind = "100.101.102.103"   # default: this machine's Tailscale address, else 127.0.0.1
 //! port = 8740
+//! # url = "https://depot.tailnet-name.ts.net"   # for pairing links; default http://<bind>:<port>
 //! allow_any_address = false    # true to allow binding 0.0.0.0 / ::
 //! shelf_quota_gb = 100
 //! bundle_grace_days = 14
@@ -61,6 +62,9 @@ pub struct Config {
     pub bind: Option<IpAddr>,
     /// TCP port.
     pub port: u16,
+    /// The URL PCs reach the depot at, for pairing links (e.g. a
+    /// `tailscale serve` HTTPS name). Default: `http://<bind address>:<port>`.
+    pub url: Option<String>,
     /// Allow binding an unspecified address (`0.0.0.0` or `::`). Off: the
     /// depot must not be reachable from everywhere.
     pub allow_any_address: bool,
@@ -81,6 +85,7 @@ impl Default for Config {
             name: "Detent depot".into(),
             bind: None,
             port: DEFAULT_PORT,
+            url: None,
             allow_any_address: false,
             shelf_quota_gb: 100,
             bundle_grace_days: 14,
@@ -204,6 +209,13 @@ impl Config {
         let bad = |m: &str| Err(ConfigError::Invalid(m.to_owned()));
         if self.name.trim().is_empty() || self.name.chars().count() > 64 {
             return bad("name must be 1 to 64 characters");
+        }
+        if self
+            .url
+            .as_deref()
+            .is_some_and(|u| !(u.starts_with("http://") || u.starts_with("https://")))
+        {
+            return bad("url must start with http:// or https://");
         }
         if self.shelf_quota_gb == 0 {
             return bad("shelf_quota_gb must be at least 1");

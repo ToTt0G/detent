@@ -459,6 +459,16 @@ impl Store {
         Ok(n > 0)
     }
 
+    /// The subscriber's generation, if it exists.
+    pub fn generation(&self, id: &str) -> DbResult<Option<u64>> {
+        Ok(self
+            .conn
+            .prepare_cached("SELECT generation FROM subscribers WHERE id = ?1")?
+            .query_row([id], |r| r.get::<_, i64>(0))
+            .optional()?
+            .map(to_u64))
+    }
+
     /// The subscriber's ready set: offer id → the generation it became ready in.
     pub fn ready_set(&self, id: &str) -> DbResult<BTreeMap<String, u64>> {
         let mut q = self.conn.prepare_cached(
@@ -802,7 +812,7 @@ pub(crate) mod tests {
         );
         s.put_offers(UpstreamKind::Sdio, &[a.clone(), b], true)
             .unwrap();
-        s.put_offers(UpstreamKind::Catalog, &[c.clone()], false)
+        s.put_offers(UpstreamKind::Catalog, std::slice::from_ref(&c), false)
             .unwrap();
         let found = s.offers_for_hwids(&ids(&["PCI\\VEN_1&DEV_1"])).unwrap();
         assert_eq!(found, vec![c.clone(), a.clone()]);
@@ -813,7 +823,7 @@ pub(crate) mod tests {
             &["PCI\\VEN_1&DEV_1"],
             "1.1.0.0",
         );
-        s.put_offers(UpstreamKind::Sdio, &[a2.clone()], true)
+        s.put_offers(UpstreamKind::Sdio, std::slice::from_ref(&a2), true)
             .unwrap();
         let found = s
             .offers_for_hwids(&ids(&["PCI\\VEN_1&DEV_1", "PCI\\VEN_1&DEV_2"]))
