@@ -435,9 +435,12 @@ impl Inner {
             self.net
                 .text_any_status(Request::get(url), &LOOKUP_HOSTS, &self.limiter)?;
         // NVIDIA answers an unknown device id with 404 and its usual JSON
-        // ("criteria": not supported). Any other non-200 is an error.
+        // ("criteria": not supported). Its CDN sometimes answers 206 with the
+        // whole body (`Content-Range: bytes 0-4410/4411`, seen for Studio
+        // lookups): the JSON parses only if it is complete. Any other
+        // status is an error.
         let v = match (status, parse(&body)) {
-            (200, v) => v?,
+            (200 | 206, v) => v?,
             (404, Ok(None)) => None,
             _ => {
                 return Err(SourceError::Http {
@@ -682,6 +685,20 @@ mod tests {
 
     fn setup(staging: Option<PathBuf>) -> (Arc<MapTransport>, NvidiaSource) {
         setup_with_verifier(staging, Arc::new(FixedVerifier(Ok(nvidia_signer()))))
+    }
+
+    #[test]
+    fn lookup_accepts_a_whole_body_the_cdn_sent_as_206() {
+        let (t, src) = setup(None);
+        let target = Target::windows_x64(26100);
+        let url = lookup_url("1C03", &target, true);
+        let body = fixture("nvidia/gtx1060-game-ready.json");
+        t.route("GET", &url, 206, body.clone());
+        let d = src.lookup_for("1C03", &target, true, false).unwrap().unwrap();
+        assert_eq!(d.version.to_string(), "582.78");
+        // A body cut short does not parse: an error, not "no driver".
+        t.route("GET", &url, 206, body[..body.len() / 2].to_owned());
+        assert!(src.lookup_for("1C03", &target, true, false).is_err());
     }
 
     #[test]
