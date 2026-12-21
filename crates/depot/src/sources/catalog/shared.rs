@@ -106,8 +106,27 @@ impl Scratch {
 /// listing `hwids` is cut from: the INF that lists the most of them, the
 /// first by path on a tie. `None` if no INF lists any.
 pub(crate) fn pick_inf(dir: &Path, hwids: &[HardwareId]) -> Result<Option<PathBuf>, SourceError> {
+    pick_inf_with(dir, hwids, detent_catalog::package::infs_listing)
+}
+
+/// [`pick_inf`] for ids that are device prefixes (an INF's
+/// `PCI\VEN_8086&DEV_2723&SUBSYS_…` lists `PCI\VEN_8086&DEV_2723`).
+pub(crate) fn pick_inf_by_prefix(
+    dir: &Path,
+    hwids: &[HardwareId],
+) -> Result<Option<PathBuf>, SourceError> {
+    pick_inf_with(dir, hwids, detent_catalog::package::infs_listing_prefixes)
+}
+
+type Listing = fn(&Path, &[&str]) -> Result<Vec<(String, usize)>, CatalogError>;
+
+fn pick_inf_with(
+    dir: &Path,
+    hwids: &[HardwareId],
+    listing: Listing,
+) -> Result<Option<PathBuf>, SourceError> {
     let ids: Vec<&str> = hwids.iter().map(HardwareId::as_str).collect();
-    let found = detent_catalog::package::infs_listing(dir, &ids).map_err(from_catalog)?;
+    let found = listing(dir, &ids).map_err(from_catalog)?;
     // `infs_listing` is sorted by path; keep the first of the best.
     let mut best: Option<(String, usize)> = None;
     for (rel, n) in found {

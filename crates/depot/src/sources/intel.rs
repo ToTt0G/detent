@@ -43,7 +43,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     io::{self, Read, Seek, SeekFrom, Write},
-    path::Path,
+    path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
 };
 
@@ -504,6 +504,14 @@ fn burn_payloads(xml: &str) -> Result<BTreeMap<String, String>, SourceError> {
     Ok(out)
 }
 
+/// Whether two files hold the same bytes.
+fn same_file(a: &Path, b: &Path) -> Result<bool, SourceError> {
+    if fs::metadata(a)?.len() != fs::metadata(b)?.len() {
+        return Ok(false);
+    }
+    Ok(shared::hash_file(a)?.0 == shared::hash_file(b)?.0)
+}
+
 /// Unpacks an EXE that carries cabinets (see the module docs) into `dest`.
 fn extract_exe_cabinets(
     exe: &Path,
@@ -511,57 +519,79 @@ fn extract_exe_cabinets(
     dest: &Path,
     cancel: &AtomicBool,
 ) -> Result<(), SourceError> {
-    let cabs = find_cabinets(exe)?;
-    if cabs.is_empty() {
+    let found = find_cabinets(exe)?;
+    if found.is_empty() {
         return Err(SourceError::BadData(
             "the package is neither a ZIP nor an EXE with cabinets".into(),
         ));
     }
-    let mut dirs = Vec::new();
-    for (i, (at, len)) in cabs.into_iter().enumerate() {
+    let mut cabs = Vec::new();
+    for (i, (at, len)) in found.into_iter().enumerate() {
         let cab = work.join(format!("c{i}.cab"));
         carve(exe, at, len, &cab)?;
-        let dir = work.join(format!("c{i}"));
-        extract_cab(&cab, &dir, &|_, _| {}, cancel).map_err(from_catalog)?;
-        fs::remove_file(&cab)?;
-        dirs.push(dir);
+        cabs.push(cab);
     }
     // A Burn bundle: its first cabinet (the UX container) holds the
-    // manifest as payload "0"; the others hold payloads by id.
-    let manifest = dirs[0].join("0");
-    let names = if manifest.is_file() && fs::metadata(&manifest)?.len() <= MAX_MANIFEST_BYTES {
-        let raw = fs::read(&manifest)?;
-        let text = String::from_utf8_lossy(&raw);
-        burn_payloads(text.trim_start_matches('\u{feff}')).ok()
-    } else {
-        None
-    };
+    // manifest as payload "0"; the others hold the payloads by id. Only the
+    // manifest is read from the UX container (it stores identical resources
+    // as overlapping entries, which the extractor otherwise refuses).
+    let ux = work.join("ux");
+    let names = detent_catalog::extract::extract_cab_matching(
+        &cabs[0],
+        &|n| n == "0",
+        &ux,
+        &|_, _| {},
+        cancel,
+    )
+    .ok()
+    .and_then(|_| {
+        let manifest = ux.join("0");
+        let small = fs::metadata(&manifest).ok()?.len() <= MAX_MANIFEST_BYTES;
+        let raw = small.then(|| fs::read(&manifest).ok()).flatten()?;
+        burn_payloads(String::from_utf8_lossy(&raw).trim_start_matches('\u{feff}')).ok()
+    });
     fs::create_dir(dest)?;
     match names {
         Some(names) => {
-            for dir in &dirs[1..] {
-                for e in fs::read_dir(dir)? {
+            for (i, cab) in cabs.iter().enumerate().skip(1) {
+                let dir = work.join(format!("c{i}"));
+                extract_cab(cab, &dir, &|_, _| {}, cancel).map_err(from_catalog)?;
+                fs::remove_file(cab)?;
+                for e in fs::read_dir(&dir)? {
                     let e = e?;
                     let id = e.file_name().to_string_lossy().into_owned();
                     let Some(rel) = names.get(&id).and_then(|p| safe_relative(p)) else {
                         continue;
                     };
-                    let to = dest.join(rel);
+                    // A FilePath is relative to its own package, so two
+                    // packages may each carry a file of the same name: keep
+                    // one copy of identical files, else file the second
+                    // under its payload id.
+                    let mut to = dest.join(&rel);
+                    if to.exists() {
+                        if same_file(&to, &e.path())? {
+                            fs::remove_file(e.path())?;
+                            continue;
+                        }
+                        to = dest.join(&id).join(&rel);
+                        if to.exists() {
+                            return Err(SourceError::BadData(format!(
+                                "Burn payload {id} names a file twice"
+                            )));
+                        }
+                    }
                     if let Some(parent) = to.parent() {
                         fs::create_dir_all(parent)?;
-                    }
-                    if to.exists() {
-                        return Err(SourceError::BadData(format!(
-                            "Burn payload {id} names a file twice"
-                        )));
                     }
                     fs::rename(e.path(), to)?;
                 }
             }
         }
         None => {
-            for (i, dir) in dirs.iter().enumerate() {
-                fs::rename(dir, dest.join(format!("c{i}")))?;
+            for (i, cab) in cabs.iter().enumerate() {
+                extract_cab(cab, &dest.join(format!("c{i}")), &|_, _| {}, cancel)
+                    .map_err(from_catalog)?;
+                fs::remove_file(cab)?;
             }
         }
     }
@@ -621,25 +651,41 @@ fn fetch_offer(
             cancel,
         )
         .map_err(from_catalog)?;
-    let (sha256, sha1) = shared::hash_file(&pkg)?;
+    let (_, sha1) = shared::hash_file(&pkg)?;
     if got != loc.size || sha1 != loc.sha1 {
         return Err(SourceError::Hash(loc.url));
     }
-    let mut magic = [0u8; 4];
-    fs::File::open(&pkg)?.read_exact(&mut magic)?;
-    let dir = scratch.path().join("x");
-    if &magic == b"PK\x03\x04" {
-        extract_zip(&pkg, &dir, cancel)?;
-    } else if &magic[..2] == b"MZ" {
-        extract_exe_cabinets(&pkg, scratch.path(), &dir, cancel)?;
-    } else {
-        return Err(SourceError::BadData(format!(
-            "{}: not a ZIP or an EXE",
-            offer.offer_id
-        )));
-    }
+    let dir = unpack(&pkg, scratch.path(), cancel)?;
     fs::remove_file(&pkg)?;
-    let inf = shared::pick_inf(&dir, &offer.hardware_ids)?.ok_or_else(|| {
+    bundle_from(ctx, offer, &dir, loc.url)
+}
+
+/// Unpacks a downloaded package (a ZIP, or an EXE with cabinets) into a new
+/// folder below `work`, which it returns.
+fn unpack(pkg: &Path, work: &Path, cancel: &AtomicBool) -> Result<PathBuf, SourceError> {
+    let mut magic = [0u8; 4];
+    fs::File::open(pkg)?.read_exact(&mut magic)?;
+    let dir = work.join("x");
+    if &magic == b"PK\x03\x04" {
+        extract_zip(pkg, &dir, cancel)?;
+    } else if &magic[..2] == b"MZ" {
+        extract_exe_cabinets(pkg, work, &dir, cancel)?;
+    } else {
+        return Err(SourceError::BadData(
+            "Intel's package is not a ZIP or an EXE".into(),
+        ));
+    }
+    Ok(dir)
+}
+
+/// The bundle for `offer` from its package unpacked in `dir`.
+fn bundle_from(
+    ctx: &Ctx,
+    offer: &IndexedOffer,
+    dir: &Path,
+    url: String,
+) -> Result<Bundle, SourceError> {
+    let inf = shared::pick_inf_by_prefix(dir, &offer.hardware_ids)?.ok_or_else(|| {
         SourceError::BadData(
             "no INF in Intel's package lists any of the offer's hardware ids".into(),
         )
@@ -650,10 +696,9 @@ fn fetch_offer(
         &offer.offer_id,
         UpstreamKind::Intel,
         Provenance {
-            source: loc.url,
-            // Intel publishes SHA-1, which matched; this is the SHA-256 of
-            // the same bytes.
-            upstream_sha256: Some(sha256),
+            source: url,
+            // Intel publishes SHA-1 (checked above), not SHA-256.
+            upstream_sha256: None,
             fetched_at: shared::now_rfc3339(),
         },
     )
@@ -948,5 +993,39 @@ mod tests {
             eprintln!("  {name} {size}");
         }
         assert_eq!(std::fs::read_dir(&ctx.temp_dir).unwrap().count(), 0);
+    }
+
+    /// Slices a Wi-Fi package downloaded beforehand (for hosts whose route to
+    /// Intel's mirror fails): `DETENT_LIVE_INTEL_EXE=<path to
+    /// WiFi-24.20.2-Driver64-Win10-Win11.exe>`.
+    #[test]
+    #[ignore = "live: needs DETENT_LIVE_INTEL_EXE and Intel's catalog"]
+    fn live_slice_downloaded_wifi() {
+        use futures::executor::block_on;
+        let exe = std::path::PathBuf::from(std::env::var_os("DETENT_LIVE_INTEL_EXE").unwrap());
+        let (_root, ctx) = shared::live_ctx();
+        let batch = block_on(IntelUpstream::new(true).refresh(&ctx)).unwrap();
+        let name = exe.file_name().unwrap().to_str().unwrap().to_owned();
+        let offer = batch
+            .offers
+            .iter()
+            .find(|o| {
+                o.payload.locator["url"]
+                    .as_str()
+                    .is_some_and(|u| u.ends_with(&name))
+            })
+            .unwrap();
+        let (_, sha1) = shared::hash_file(&exe).unwrap();
+        assert_eq!(offer.payload.locator["sha1"].as_str(), Some(sha1.as_str()));
+        let work = tempfile::tempdir().unwrap();
+        let dir = unpack(&exe, work.path(), &AtomicBool::new(false)).unwrap();
+        let b = bundle_from(&ctx, offer, &dir, "local".into()).unwrap();
+        eprintln!(
+            "{} -> bundle {} of {} bytes",
+            offer.offer_id, b.sha256, b.size_bytes
+        );
+        for (name, size) in super::super::catalog::tests::bundle_entries(&b) {
+            eprintln!("  {name} {size}");
+        }
     }
 }
