@@ -1,0 +1,1461 @@
+//! What the app shows and what a click does: modes, the drivers on the ring,
+//! the shared skip set, the install queue as the batch runner reports it, and
+//! the words for the knob, the slot and screen readers (SPEC §5.5, §5.6, §6,
+//! §8, §12). No GPUI types: the view renders this and runs the [`Effect`]s it
+//! returns against the backend.
+//!
+//! Driver indices are stable for the whole scan (the order drivers were found
+//! in); the ring shows them grouped by device class ([`Category::ALL`]).
+
+use std::collections::HashMap;
+
+use detent_core::{
+    Category, SkipSet,
+    batch::{self, BatchPlan, Selection},
+    eta::Eta,
+    ids::CandidateId,
+    pipeline::{FailureAction, ItemState, ItemView},
+    policy::{OfferedUpdate, Tier},
+    runner::{BatchEvent, Control},
+};
+
+use crate::geom::{Key, Ring};
+
+/// What the whole window is doing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Mode {
+    Idle,
+    Scanning,
+    Results,
+    Working,
+    Done,
+    UpToDate,
+    Restart,
+    Error,
+    Undoing,
+}
+
+/// A driver's install state as the ring shows it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum St {
+    /// Not installed (waiting, queued, downloading or installing).
+    Pend,
+    /// Installed this session.
+    Done,
+    /// The last attempt failed.
+    Failed,
+}
+
+/// One offered driver.
+#[derive(Debug, Clone)]
+pub(crate) struct Driver {
+    pub offer: OfferedUpdate,
+    /// Device name (sanitized third-party text).
+    pub name: String,
+    /// Installed version, `None` for a missing driver.
+    pub from: Option<String>,
+    /// Offered version (or its date when the source gives no version).
+    pub to: String,
+    /// `Windows Update` or `Driver pack`.
+    pub source: &'static str,
+    pub st: St,
+    /// Download fraction, 0..1.
+    pub dl: f32,
+    /// Install fraction, 0..1 (1 once installed).
+    pub fill: f32,
+    /// When its install started (model clock, seconds).
+    pub installing_since: Option<f64>,
+    /// Typical install time on this backend, seconds.
+    pub install_secs: f64,
+    /// Failed attempts so far.
+    pub failures: u8,
+    /// Retry, or Skip after the second failure.
+    pub failure_action: Option<FailureAction>,
+    /// Windows asked for a restart after installing it.
+    pub reboot_required: bool,
+    /// When to play the "just queued" pop (model clock).
+    pub pop_at: Option<f64>,
+}
+
+impl Driver {
+    fn new(offer: OfferedUpdate, install_scale: f64) -> Self {
+        let c = &offer.candidate;
+        let to = c
+            .version
+            .map(|v| crate::geom::short_ver(&v.to_string()))
+            .or_else(|| c.date.map(|d| d.to_string()))
+            .unwrap_or_else(|| "\u{2013}".to_owned());
+        Self {
+            name: offer.device_name.as_str().to_owned(),
+            from: offer.installed_version.map(|v| crate::geom::short_ver(&v.to_string())),
+            to,
+            source: match c.source.kind() {
+                detent_core::device::SourceKind::WindowsUpdate => "Windows Update",
+                detent_core::device::SourceKind::Pack => "Driver pack",
+            },
+            st: St::Pend,
+            dl: 0.0,
+            fill: 0.0,
+            installing_since: None,
+            install_secs: detent_core::eta::install_prior_secs(offer.category) * install_scale,
+            failures: 0,
+            failure_action: None,
+            reboot_required: false,
+            pop_at: None,
+            offer,
+        }
+    }
+
+    pub(crate) fn id(&self) -> &CandidateId {
+        &self.offer.candidate.id
+    }
+
+    pub(crate) fn category(&self) -> Category {
+        self.offer.category
+    }
+}
+
+/// Work for the view to run against the backend.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Effect {
+    /// No batch is open: start one with this plan.
+    Start(BatchPlan),
+    /// Send to the open batch.
+    Control(Control),
+    /// Say this to screen readers.
+    Announce(String),
+}
+
+/// What the knob shows (SPEC §5.5).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Face {
+    /// Nothing.
+    Blank,
+    /// Magnifier.
+    Scan,
+    /// A count; `down` adds the ↓ under it; `zero` greys it.
+    Count { text: String, down: bool, zero: bool },
+    /// Jade check.
+    Check,
+    /// ETA: prefix (`~`, `<`, `–`), number, unit.
+    Eta {
+        prefix: String,
+        num: String,
+        unit: String,
+    },
+    /// Power icon + `Restart`.
+    Restart,
+    /// Retry icon + `Retry`.
+    Retry,
+    /// Skip icon + `Skip`.
+    Skip,
+}
+
+/// How the knob looks and behaves.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Knob {
+    pub face: Face,
+    /// Shown on hover/focus instead of `face` (working: `+n ↓`; done: magnifier).
+    pub alt: Option<Face>,
+    /// Filled with ink ("go").
+    pub go: bool,
+    /// Fills with ink on hover (working: adds more).
+    pub add: bool,
+    /// Outline darkens on hover (done / up to date: scan again).
+    pub res: bool,
+    /// Does nothing when clicked.
+    pub disabled: bool,
+    /// Accessible name.
+    pub label: String,
+    /// Changes when the content changes (drives the swap animation).
+    pub key: String,
+}
+
+/// What a knob click asks the view to do (the rest the model does itself).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum KnobAction {
+    None,
+    Scan,
+    Restart,
+}
+
+/// Result of activating a key on the ring.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Activate {
+    Nothing,
+    /// Open this group (zoom).
+    Zoom(usize),
+    /// The group is too big to zoom: open the list at its category.
+    OpenList(Category),
+    /// Back out of the zoom.
+    Unzoom,
+}
+
+/// The app's state.
+#[derive(Debug, Clone)]
+pub(crate) struct Model {
+    pub mode: Mode,
+    pub drivers: Vec<Driver>,
+    /// Drivers by device class, in ring order.
+    pub ring: Ring,
+    /// Category of each ring group.
+    pub group_cats: Vec<Category>,
+    /// The one skip set, shared by dial and list. Only `candidates` is used.
+    pub skipped: SkipSet,
+    /// Drivers in the batch that have not finished, in install order.
+    pub queue: Vec<usize>,
+    /// The driver installing now.
+    pub active: Option<usize>,
+    /// Drivers installed this session, in install order (the undo bead).
+    pub session: Vec<usize>,
+    pub needs_restart: bool,
+    /// The pending restart comes from an undo (after it, back to results).
+    pub undo_restart: bool,
+    /// The batch was "install all" (no queue numbers).
+    pub all_mode: bool,
+    /// The open group (group level).
+    pub zoom: Option<usize>,
+    /// Drivers sent to the open batch and not taken out.
+    sent: Vec<usize>,
+    /// A batch is open.
+    pub batch_open: bool,
+    /// Latest estimate from the runner.
+    pub eta: Eta,
+    /// The device being checked during a scan, or `Windows Update`.
+    pub scan_name: String,
+    /// Typical-install-time scale of the backend (fakes run faster).
+    install_scale: f64,
+    by_id: HashMap<CandidateId, usize>,
+    /// Ring order cache is stale.
+    pub ring_dirty: bool,
+}
+
+impl Model {
+    /// An idle model.
+    pub(crate) fn new(install_scale: f64) -> Self {
+        Self {
+            mode: Mode::Idle,
+            drivers: Vec::new(),
+            ring: Ring::default(),
+            group_cats: Vec::new(),
+            skipped: SkipSet::default(),
+            queue: Vec::new(),
+            active: None,
+            session: Vec::new(),
+            needs_restart: false,
+            undo_restart: false,
+            all_mode: false,
+            zoom: None,
+            sent: Vec::new(),
+            batch_open: false,
+            eta: Eta::Measuring,
+            scan_name: String::new(),
+            install_scale,
+            by_id: HashMap::new(),
+            ring_dirty: false,
+        }
+    }
+
+    /// Marks `i` as sent to the open batch (`--state` stills only).
+    pub(crate) fn stage_sent(&mut self, i: usize) {
+        if !self.sent.contains(&i) {
+            self.sent.push(i);
+        }
+    }
+
+    // ---------- queries ----------
+
+    /// Number of drivers.
+    pub(crate) fn n(&self) -> usize {
+        self.drivers.len()
+    }
+
+    /// Whether driver `i` is skipped (and still pending).
+    pub(crate) fn is_skip(&self, i: usize) -> bool {
+        self.drivers
+            .get(i)
+            .is_some_and(|d| d.st == St::Pend && self.skipped.candidates.contains(d.id()))
+    }
+
+    /// Whether `i` waits in the queue (queued, not installing).
+    pub(crate) fn is_waiting(&self, i: usize) -> bool {
+        self.active != Some(i) && self.queue.contains(&i)
+    }
+
+    /// Drivers that failed.
+    pub(crate) fn failed(&self) -> Vec<usize> {
+        self.ring
+            .order()
+            .filter(|&i| self.drivers[i].st == St::Failed)
+            .collect()
+    }
+
+    /// The drivers in scope: the open group, or all.
+    pub(crate) fn scope(&self) -> Vec<usize> {
+        match self.zoom.and_then(|z| self.ring.groups.get(z)) {
+            Some(g) => g.clone(),
+            None => self.ring.order().collect(),
+        }
+    }
+
+    /// How many of `ids` a bulk install would add.
+    pub(crate) fn pend_in(&self, ids: &[usize]) -> usize {
+        ids.iter().filter(|&&i| self.bulk_ok(i)).count()
+    }
+
+    fn bulk_ok(&self, i: usize) -> bool {
+        let d = &self.drivers[i];
+        d.st == St::Pend
+            && !self.queue.contains(&i)
+            && !self.skipped.candidates.contains(d.id())
+            && d.offer.tier != Tier::Firmware
+    }
+
+    /// How many of `ids` are skipped.
+    pub(crate) fn skip_in(&self, ids: &[usize]) -> usize {
+        ids.iter().filter(|&&i| self.is_skip(i)).count()
+    }
+
+    /// Whether `i` can be skipped or included now (SPEC §6).
+    pub(crate) fn skippable(&self, i: usize) -> bool {
+        self.drivers.get(i).is_some_and(|d| d.st == St::Pend)
+            && self.active != Some(i)
+            && matches!(
+                self.mode,
+                Mode::Results | Mode::Working | Mode::Error | Mode::Done
+            )
+    }
+
+    /// Whether clicking `i` does something.
+    pub(crate) fn actionable(&self, i: usize) -> bool {
+        let Some(d) = self.drivers.get(i) else {
+            return false;
+        };
+        if self.is_skip(i) {
+            return matches!(
+                self.mode,
+                Mode::Results | Mode::Working | Mode::Error | Mode::Done
+            );
+        }
+        matches!(self.mode, Mode::Results | Mode::Working | Mode::Error)
+            && self.active != Some(i)
+            && d.st != St::Done
+    }
+
+    /// Driver ids under a ring key.
+    pub(crate) fn ids_of(&self, k: Key) -> Vec<usize> {
+        match k {
+            Key::Driver(i) => vec![i],
+            Key::Group(g) => self.ring.groups.get(g).cloned().unwrap_or_default(),
+            Key::Back | Key::More(_) => Vec::new(),
+        }
+    }
+
+    /// Position of `i` among the waiting drivers (0-based), for queue numbers.
+    pub(crate) fn wait_pos(&self, i: usize) -> Option<usize> {
+        self.queue
+            .iter()
+            .filter(|&&q| Some(q) != self.active)
+            .position(|&q| q == i)
+    }
+
+    /// Ring group of category `c`.
+    pub(crate) fn group_of_cat(&self, c: Category) -> Option<usize> {
+        self.group_cats.iter().position(|&g| g == c)
+    }
+
+    /// Display name of group `g`.
+    pub(crate) fn group_name(&self, g: usize) -> &'static str {
+        self.group_cats.get(g).map_or("", |c| c.label())
+    }
+
+    /// Whether every driver is installed and nothing is skipped (the ring seals).
+    pub(crate) fn sealable(&self) -> bool {
+        !self.drivers.is_empty()
+            && self.drivers.iter().all(|d| d.st == St::Done)
+            && self.skip_in(&self.ring.order().collect::<Vec<_>>()) == 0
+    }
+
+    /// Whether a restart mark shows on driver `i`.
+    pub(crate) fn restart_mark(&self, i: usize) -> bool {
+        self.needs_restart
+            && self.drivers[i].reboot_required
+            && matches!(self.mode, Mode::Restart | Mode::Error)
+    }
+
+    // ---------- words ----------
+
+    /// The knob (SPEC §5.5). `eta` is the text the view decided to show.
+    pub(crate) fn knob(&self, eta: &str, found: usize) -> Knob {
+        let scope = self.scope();
+        let n = self.pend_in(&scope);
+        let sk = self.skip_in(&scope);
+        let sks = if sk > 0 {
+            format!(", {sk} skipped")
+        } else {
+            String::new()
+        };
+        let drivers = |n: usize| if n == 1 { "driver" } else { "drivers" };
+        let count = |n: usize| Face::Count {
+            text: n.to_string(),
+            down: true,
+            zero: false,
+        };
+        let plain = |face: Face, label: String, key: String| Knob {
+            face,
+            alt: None,
+            go: false,
+            add: false,
+            res: false,
+            disabled: true,
+            label,
+            key,
+        };
+        match self.mode {
+            Mode::Idle => Knob {
+                go: true,
+                disabled: false,
+                ..plain(Face::Scan, "Scan".into(), "scan".into())
+            },
+            Mode::Scanning => plain(
+                if found > 0 {
+                    Face::Count {
+                        text: found.to_string(),
+                        down: false,
+                        zero: false,
+                    }
+                } else {
+                    Face::Blank
+                },
+                "Scanning".into(),
+                format!("f{found}"),
+            ),
+            Mode::Results => {
+                let key = format!("r{n}.{sk}.{:?}", self.zoom);
+                if n == 0 {
+                    return if sk > 0 {
+                        plain(
+                            Face::Count {
+                                text: "0".into(),
+                                down: false,
+                                zero: true,
+                            },
+                            format!("Nothing to install{sks}"),
+                            key,
+                        )
+                    } else {
+                        plain(Face::Check, "Nothing left here".into(), key)
+                    };
+                }
+                let label = if let Some(z) = self.zoom {
+                    format!("Install {}, {n} {}{sks}", self.group_name(z), drivers(n))
+                } else if self.n() == 1 {
+                    format!("Install {}", self.drivers[0].name)
+                } else {
+                    let what = if sk > 0 { n.to_string() } else { "all".into() };
+                    format!("Install {what}, {n} {}{sks}", drivers(n))
+                };
+                Knob {
+                    go: true,
+                    disabled: false,
+                    ..plain(count(n), label, key)
+                }
+            }
+            Mode::Working => {
+                let (face, spoken) = eta_face(eta);
+                let key = format!("w{eta}{n}.{:?}", self.zoom);
+                if n > 0 {
+                    Knob {
+                        alt: Some(Face::Count {
+                            text: format!("+{n}"),
+                            down: true,
+                            zero: false,
+                        }),
+                        add: true,
+                        disabled: false,
+                        ..plain(face, format!("{spoken}. Add {n} more"), key)
+                    }
+                } else {
+                    plain(face, spoken, key)
+                }
+            }
+            Mode::Undoing => plain(Face::Blank, "Undoing".into(), "u".into()),
+            Mode::Done | Mode::UpToDate => Knob {
+                alt: Some(Face::Scan),
+                res: true,
+                disabled: false,
+                ..plain(
+                    Face::Check,
+                    if self.mode == Mode::Done {
+                        "Done. Scan again".into()
+                    } else {
+                        "Up to date. Scan again".into()
+                    },
+                    "ok".into(),
+                )
+            },
+            Mode::Restart => Knob {
+                go: true,
+                disabled: false,
+                ..plain(Face::Restart, "Restart now".into(), "rs".into())
+            },
+            Mode::Error => {
+                let f = self.failed();
+                let skip = !f.is_empty()
+                    && f.iter()
+                        .all(|&i| self.drivers[i].failure_action == Some(FailureAction::Skip));
+                let who = if f.len() == 1 {
+                    self.drivers[f[0]].name.clone()
+                } else {
+                    format!("{} drivers", f.len())
+                };
+                Knob {
+                    go: true,
+                    disabled: false,
+                    ..plain(
+                        if skip { Face::Skip } else { Face::Retry },
+                        format!("{} {who}", if skip { "Skip" } else { "Retry" }),
+                        format!("err{skip}"),
+                    )
+                }
+            }
+        }
+    }
+
+    /// The knob's caption: what one click on it does (SPEC §5.6).
+    pub(crate) fn caption(&self) -> String {
+        let scope = self.scope();
+        let n = self.pend_in(&scope);
+        let sk = self.skip_in(&scope) > 0;
+        match self.mode {
+            Mode::Idle | Mode::Done | Mode::UpToDate => "Scan".into(),
+            Mode::Results if n > 0 => match self.zoom {
+                _ if sk => format!("Install {n}"),
+                Some(z) => format!("Install {}", self.group_name(z)),
+                None if self.n() == 1 => "Install".into(),
+                None => "Install all".into(),
+            },
+            Mode::Working if n > 0 && sk => format!("Add {n}"),
+            Mode::Working if n > 0 => "Add all".into(),
+            _ => String::new(),
+        }
+    }
+
+    /// Words for a driver's state (screen readers).
+    pub(crate) fn state_words(&self, i: usize) -> String {
+        let d = &self.drivers[i];
+        if d.st == St::Failed {
+            return format!(
+                "failed, still on {}",
+                d.from.as_deref().unwrap_or("no driver")
+            );
+        }
+        if self.is_skip(i) {
+            return "skipped".into();
+        }
+        if d.st == St::Done {
+            return if self.needs_restart && d.reboot_required {
+                "installed, needs a restart".into()
+            } else {
+                "installed".into()
+            };
+        }
+        if self.active == Some(i) {
+            return "installing".into();
+        }
+        if let Some(w) = self.wait_pos(i) {
+            return format!(
+                "queued {}. Delete takes it out of the queue",
+                ordinal(w + 1)
+            );
+        }
+        String::new()
+    }
+
+    /// Accessible name of a ring key (SPEC §12).
+    pub(crate) fn key_label(&self, k: Key) -> String {
+        match k {
+            Key::Back => format!("All {} drivers", self.n()),
+            Key::More(_) => String::new(),
+            Key::Group(g) => {
+                let ids = self.ids_of(k);
+                let done = ids.iter().filter(|&&i| self.drivers[i].st == St::Done).count();
+                let sk = self.skip_in(&ids);
+                let mut t = format!("{}, {} drivers", self.group_name(g), ids.len());
+                if done > 0 {
+                    t += &format!(", {done} installed");
+                }
+                if sk > 0 {
+                    t += &format!(", {sk} skipped");
+                }
+                t + ". Open"
+            }
+            Key::Driver(i) => {
+                let d = &self.drivers[i];
+                let ver = match &d.from {
+                    Some(f) => format!("{f} to {}", d.to),
+                    None => format!("missing, {}", d.to),
+                };
+                let sw = self.state_words(i);
+                let mut t = format!("{}, {ver}, {}", d.name, d.source);
+                if !sw.is_empty() {
+                    t += ", ";
+                    t += &sw;
+                }
+                t
+            }
+        }
+    }
+
+    // ---------- scanning ----------
+
+    /// Starts a scan: the skip set and everything else is cleared.
+    pub(crate) fn scan_start(&mut self) {
+        *self = Self::new(self.install_scale);
+        self.mode = Mode::Scanning;
+    }
+
+    /// The evaluation so far (one offer per device). Adds new drivers and
+    /// replaces a device's offer when a better one arrived.
+    pub(crate) fn scan_offers(&mut self, offers: &[OfferedUpdate]) {
+        for o in offers {
+            if self.by_id.contains_key(&o.candidate.id) {
+                continue;
+            }
+            if let Some(i) = self
+                .drivers
+                .iter()
+                .position(|d| d.offer.candidate.device == o.candidate.device)
+            {
+                self.by_id.remove(self.drivers[i].id());
+                self.drivers[i] = Driver::new(o.clone(), self.install_scale);
+                self.by_id.insert(o.candidate.id.clone(), i);
+            } else {
+                self.by_id
+                    .insert(o.candidate.id.clone(), self.drivers.len());
+                self.drivers.push(Driver::new(o.clone(), self.install_scale));
+            }
+        }
+        self.rebuild_ring();
+    }
+
+    /// The scan finished.
+    pub(crate) fn scan_end(&mut self) -> Vec<Effect> {
+        self.scan_name.clear();
+        let n = self.n();
+        if n > 0 {
+            self.mode = Mode::Results;
+            vec![Effect::Announce(format!(
+                "{n} update{}",
+                if n == 1 { "" } else { "s" }
+            ))]
+        } else {
+            self.mode = Mode::UpToDate;
+            vec![Effect::Announce("Up to date".into())]
+        }
+    }
+
+    fn rebuild_ring(&mut self) {
+        let mut groups = Vec::new();
+        let mut cats = Vec::new();
+        for c in Category::ALL {
+            let ids: Vec<usize> = (0..self.drivers.len())
+                .filter(|&i| self.drivers[i].category() == c)
+                .collect();
+            if !ids.is_empty() {
+                groups.push(ids);
+                cats.push(c);
+            }
+        }
+        let zoom_cat = self.zoom.and_then(|z| self.group_cats.get(z).copied());
+        self.ring = Ring {
+            groups,
+            slots: self.drivers.len(),
+        };
+        self.group_cats = cats;
+        self.zoom = zoom_cat.and_then(|c| self.group_of_cat(c));
+        self.ring_dirty = true;
+    }
+
+    // ---------- installing ----------
+
+    /// Adds `ids` (those a bulk install takes) to the batch: the knob,
+    /// `Install all`, a category's `Install n`.
+    pub(crate) fn update_all(&mut self, ids: &[usize], now: f64) -> Vec<Effect> {
+        let add: Vec<usize> = ids.iter().copied().filter(|&i| self.bulk_ok(i)).collect();
+        if add.is_empty() {
+            return Vec::new();
+        }
+        let whole = ids.len() == self.n();
+        if add.len() <= 60 {
+            for (k, &i) in add.iter().enumerate() {
+                #[allow(clippy::cast_precision_loss, reason = "small counts")]
+                let delay = (k as f64 * 0.03).min(0.3);
+                self.drivers[i].pop_at = Some(now + delay);
+            }
+        }
+        let fx = self.send(&add, now);
+        let pend_total = self.pend_in(&self.ring.order().collect::<Vec<_>>());
+        self.begin_work(whole && pend_total == 0);
+        fx
+    }
+
+    /// Queues one driver explicitly (an arc or row click). Includes it first
+    /// if it was skipped; retries it if it failed.
+    pub(crate) fn enqueue(&mut self, i: usize, now: f64) -> Vec<Effect> {
+        let id = self.drivers[i].id().clone();
+        self.skipped.candidates.remove(&id);
+        self.drivers[i].pop_at = Some(now);
+        let fx = if self.drivers[i].st == St::Failed && self.sent.contains(&i) {
+            self.drivers[i].st = St::Pend;
+            self.queue_insert(i);
+            vec![Effect::Control(Control::Retry(id))]
+        } else {
+            self.send(&[i], now)
+        };
+        self.begin_work(false);
+        fx
+    }
+
+    fn send(&mut self, add: &[usize], _now: f64) -> Vec<Effect> {
+        for &i in add {
+            let d = &mut self.drivers[i];
+            d.st = St::Pend;
+            d.dl = 0.0;
+            d.fill = 0.0;
+            if !self.sent.contains(&i) {
+                self.sent.push(i);
+            }
+            self.queue_insert(i);
+        }
+        if self.batch_open {
+            add.iter()
+                .map(|&i| {
+                    Effect::Control(Control::Enqueue(Box::new(self.drivers[i].offer.clone())))
+                })
+                .collect()
+        } else {
+            self.batch_open = true;
+            let offers: Vec<OfferedUpdate> =
+                add.iter().map(|&i| self.drivers[i].offer.clone()).collect();
+            let ids = offers.iter().map(|o| o.candidate.id.clone()).collect();
+            vec![Effect::Start(batch::plan(
+                &offers,
+                &Selection::Only(ids),
+                &self.skipped,
+            ))]
+        }
+    }
+
+    /// Inserts `i` into the queue after the last item of the same or an
+    /// earlier tier (the scheduler's order).
+    fn queue_insert(&mut self, i: usize) {
+        if self.queue.contains(&i) {
+            return;
+        }
+        let tier = self.drivers[i].offer.tier;
+        let at = self
+            .queue
+            .iter()
+            .rposition(|&q| self.drivers[q].offer.tier <= tier)
+            .map_or(0, |p| p + 1);
+        self.queue.insert(at, i);
+    }
+
+    fn begin_work(&mut self, all: bool) {
+        if self.mode == Mode::Working {
+            if !all {
+                self.all_mode = false;
+            }
+        } else {
+            self.all_mode = all;
+            self.mode = Mode::Working;
+            self.eta = Eta::Measuring;
+        }
+    }
+
+    /// Takes a waiting driver out of the queue.
+    pub(crate) fn dequeue(&mut self, i: usize) -> Vec<Effect> {
+        if !self.is_waiting(i) {
+            return Vec::new();
+        }
+        self.queue.retain(|&q| q != i);
+        self.sent.retain(|&q| q != i);
+        self.drivers[i].dl = 0.0;
+        let mut fx = vec![Effect::Control(Control::Dequeue(
+            self.drivers[i].id().clone(),
+        ))];
+        if self.queue.is_empty() && self.active.is_none() {
+            fx.extend(self.finish_work());
+        }
+        fx
+    }
+
+    /// Skips (`on`) or includes `ids` (SPEC §6).
+    pub(crate) fn set_skip(&mut self, ids: &[usize], on: bool) -> Vec<Effect> {
+        let can: Vec<usize> = ids.iter().copied().filter(|&i| self.skippable(i)).collect();
+        if can.is_empty() {
+            return Vec::new();
+        }
+        let mut fx = Vec::new();
+        for &i in &can {
+            let id = self.drivers[i].id().clone();
+            if on {
+                self.skipped.candidates.insert(id.clone());
+                if self.queue.contains(&i) {
+                    self.queue.retain(|&q| q != i);
+                    self.sent.retain(|&q| q != i);
+                    self.drivers[i].dl = 0.0;
+                    fx.push(Effect::Control(Control::Dequeue(id)));
+                }
+            } else {
+                self.skipped.candidates.remove(&id);
+            }
+        }
+        let who = if can.len() == 1 {
+            self.drivers[can[0]].name.clone()
+        } else {
+            format!("{} drivers", can.len())
+        };
+        fx.push(Effect::Announce(format!(
+            "{who} {}",
+            if on { "skipped" } else { "included" }
+        )));
+        if self.mode == Mode::Done && !on {
+            self.mode = Mode::Results;
+        }
+        if self.mode == Mode::Working && self.queue.is_empty() && self.active.is_none() {
+            fx.extend(self.finish_work());
+        }
+        fx
+    }
+
+    /// Skips them all unless every skippable one is skipped; then includes them.
+    pub(crate) fn toggle_skip(&mut self, ids: &[usize]) -> Vec<Effect> {
+        let can: Vec<usize> = ids.iter().copied().filter(|&i| self.skippable(i)).collect();
+        if can.is_empty() {
+            return Vec::new();
+        }
+        let all = can.iter().all(|&i| self.is_skip(i));
+        self.set_skip(&can, !all)
+    }
+
+    /// A click (or Enter) on a ring key (SPEC §9).
+    pub(crate) fn activate(&mut self, k: Key, max_zoom: usize, now: f64) -> (Activate, Vec<Effect>) {
+        if !matches!(
+            self.mode,
+            Mode::Results | Mode::Working | Mode::Error | Mode::Done
+        ) {
+            return (Activate::Nothing, Vec::new());
+        }
+        match k {
+            Key::Back => (Activate::Unzoom, Vec::new()),
+            Key::More(_) => (Activate::Nothing, Vec::new()),
+            Key::Group(g) => {
+                let len = self.ring.groups.get(g).map_or(0, Vec::len);
+                if len > max_zoom {
+                    let cat = self.group_cats.get(g).copied().unwrap_or(Category::Other);
+                    (Activate::OpenList(cat), Vec::new())
+                } else {
+                    (Activate::Zoom(g), Vec::new())
+                }
+            }
+            Key::Driver(i) => (Activate::Nothing, self.act_on(i, now)),
+        }
+    }
+
+    /// A driver's one action: include if skipped, take out if waiting, else queue.
+    pub(crate) fn act_on(&mut self, i: usize, now: f64) -> Vec<Effect> {
+        if !self.actionable(i) {
+            return Vec::new();
+        }
+        if self.is_skip(i) {
+            return self.set_skip(&[i], false);
+        }
+        if self.is_waiting(i) {
+            return self.dequeue(i);
+        }
+        self.enqueue(i, now)
+    }
+
+    /// A knob click.
+    pub(crate) fn knob_click(&mut self, now: f64) -> (KnobAction, Vec<Effect>) {
+        match self.mode {
+            Mode::Idle | Mode::Done | Mode::UpToDate => (KnobAction::Scan, Vec::new()),
+            Mode::Results | Mode::Working => {
+                let scope = self.scope();
+                (KnobAction::None, self.update_all(&scope, now))
+            }
+            Mode::Error => {
+                let f = self.failed();
+                if f.is_empty() {
+                    return (KnobAction::None, Vec::new());
+                }
+                let skip = f
+                    .iter()
+                    .all(|&i| self.drivers[i].failure_action == Some(FailureAction::Skip));
+                if skip {
+                    (KnobAction::None, self.skip_failed())
+                } else {
+                    let mut fx = Vec::new();
+                    for i in f {
+                        if self.drivers[i].failure_action == Some(FailureAction::Retry) {
+                            fx.extend(self.enqueue(i, now));
+                        }
+                    }
+                    (KnobAction::None, fx)
+                }
+            }
+            Mode::Restart => (KnobAction::Restart, Vec::new()),
+            Mode::Scanning | Mode::Undoing => (KnobAction::None, Vec::new()),
+        }
+    }
+
+    /// After a second failure: the failed drivers become ordinary skips and
+    /// the batch carries on (SPEC §6 "Failure Skip").
+    fn skip_failed(&mut self) -> Vec<Effect> {
+        let f = self.failed();
+        let mut fx = Vec::new();
+        for &i in &f {
+            let id = self.drivers[i].id().clone();
+            let d = &mut self.drivers[i];
+            d.st = St::Pend;
+            d.dl = 0.0;
+            d.fill = 0.0;
+            self.skipped.candidates.insert(id.clone());
+            self.sent.retain(|&q| q != i);
+            fx.push(Effect::Control(Control::Dequeue(id)));
+        }
+        let who = if f.len() == 1 {
+            self.drivers[f[0]].name.clone()
+        } else {
+            format!("{} drivers", f.len())
+        };
+        fx.push(Effect::Announce(format!("{who} skipped")));
+        fx.extend(self.finish_work());
+        fx
+    }
+
+    /// Work has run out: decide where to land (SPEC §8).
+    pub(crate) fn finish_work(&mut self) -> Vec<Effect> {
+        self.active = None;
+        self.zoom = None;
+        let mut fx = Vec::new();
+        if !self.failed().is_empty() {
+            self.mode = Mode::Error;
+            return fx;
+        }
+        if self.pend_in(&self.ring.order().collect::<Vec<_>>()) > 0 {
+            self.mode = Mode::Results;
+            return fx;
+        }
+        if self.drivers.is_empty() {
+            self.mode = Mode::Idle;
+            return fx;
+        }
+        if self.batch_open {
+            fx.push(Effect::Control(Control::Close));
+        }
+        if self.needs_restart {
+            self.mode = Mode::Restart;
+            fx.push(Effect::Announce("Restart needed".into()));
+        } else {
+            self.mode = Mode::Done;
+            fx.push(Effect::Announce("Done".into()));
+        }
+        fx
+    }
+
+    /// Applies one batch event.
+    pub(crate) fn on_batch(&mut self, ev: &BatchEvent, now: f64) -> Vec<Effect> {
+        match ev {
+            BatchEvent::Started { items } => {
+                for it in items {
+                    self.apply_item(it, now);
+                }
+                Vec::new()
+            }
+            BatchEvent::Item(it) => self.apply_item(it, now),
+            BatchEvent::Progress { eta, downloads, .. } => {
+                self.eta = *eta;
+                for p in downloads {
+                    if let Some(&i) = self.by_id.get(&p.id)
+                        && self.sent.contains(&i)
+                        && p.total > 0
+                    {
+                        #[allow(
+                            clippy::cast_precision_loss,
+                            clippy::cast_possible_truncation,
+                            reason = "a 0..=1 fraction"
+                        )]
+                        let f = (p.done as f64 / p.total as f64) as f32;
+                        self.drivers[i].dl = f.clamp(0.0, 1.0);
+                    }
+                }
+                Vec::new()
+            }
+            BatchEvent::Idle(report) => {
+                for it in &report.items {
+                    self.apply_item(it, now);
+                }
+                if self.mode == Mode::Working && self.queue.is_empty() && self.active.is_none() {
+                    self.finish_work()
+                } else {
+                    Vec::new()
+                }
+            }
+            BatchEvent::Finished(report) => {
+                for it in &report.items {
+                    self.apply_item(it, now);
+                }
+                self.batch_open = false;
+                self.sent.clear();
+                Vec::new()
+            }
+            BatchEvent::Rejected { action, error } => {
+                // The runner refused (e.g. a dequeue raced its install start):
+                // its next item event or report puts things right.
+                if let Control::Dequeue(id) = action
+                    && let Some(&i) = self.by_id.get(id)
+                    && matches!(error, detent_core::pipeline::ActionError::AlreadyInstalling)
+                {
+                    self.skipped.candidates.remove(id);
+                    if !self.sent.contains(&i) {
+                        self.sent.push(i);
+                    }
+                    self.queue_insert(i);
+                }
+                Vec::new()
+            }
+            BatchEvent::RestorePoint(_) => Vec::new(),
+        }
+    }
+
+    fn apply_item(&mut self, it: &ItemView, now: f64) -> Vec<Effect> {
+        let Some(&i) = self.by_id.get(&it.id) else {
+            return Vec::new();
+        };
+        if !self.sent.contains(&i) {
+            return Vec::new();
+        }
+        let mut fx = Vec::new();
+        let d = &mut self.drivers[i];
+        match &it.state {
+            ItemState::Queued => {}
+            ItemState::Downloading { done, total } => {
+                if *total > 0 {
+                    #[allow(
+                        clippy::cast_precision_loss,
+                        clippy::cast_possible_truncation,
+                        reason = "a 0..=1 fraction"
+                    )]
+                    let f = (*done as f64 / *total as f64) as f32;
+                    d.dl = f.clamp(0.0, 1.0);
+                }
+            }
+            ItemState::Verifying | ItemState::Ready => d.dl = 1.0,
+            ItemState::Installing => {
+                d.dl = 1.0;
+                if self.active != Some(i) {
+                    d.installing_since = Some(now);
+                    fx.push(Effect::Announce(format!("Installing {}", d.name)));
+                }
+                self.active = Some(i);
+            }
+            ItemState::Done { reboot_required } => {
+                d.st = St::Done;
+                d.dl = 1.0;
+                d.fill = 1.0;
+                d.installing_since = None;
+                d.reboot_required = *reboot_required;
+                if *reboot_required {
+                    self.needs_restart = true;
+                }
+                if !self.session.contains(&i) {
+                    self.session.push(i);
+                }
+                self.queue.retain(|&q| q != i);
+                if self.active == Some(i) {
+                    self.active = None;
+                }
+            }
+            ItemState::Failed { .. } => {
+                let was = d.st;
+                d.st = St::Failed;
+                d.dl = 0.0;
+                d.fill = 0.0;
+                d.installing_since = None;
+                d.failures = it.failures;
+                d.failure_action = it.failure_action;
+                if was != St::Failed {
+                    fx.push(Effect::Announce(format!("{} failed", d.name)));
+                }
+                self.queue.retain(|&q| q != i);
+                if self.active == Some(i) {
+                    self.active = None;
+                }
+            }
+            ItemState::Cancelled => {
+                d.st = St::Pend;
+                d.dl = 0.0;
+                d.fill = 0.0;
+                d.installing_since = None;
+                self.queue.retain(|&q| q != i);
+                self.sent.retain(|&q| q != i);
+                if self.active == Some(i) {
+                    self.active = None;
+                }
+            }
+        }
+        if !it.state.is_terminal() && !matches!(it.state, ItemState::Cancelled) {
+            self.queue_insert(i);
+        }
+        fx
+    }
+
+    /// Install fill of the active driver, from elapsed time over its typical
+    /// install time (never reaching the end before Windows says it is done).
+    pub(crate) fn tick_install(&mut self, now: f64) {
+        if let Some(i) = self.active {
+            let d = &mut self.drivers[i];
+            if let Some(t0) = d.installing_since {
+                #[allow(clippy::cast_possible_truncation, reason = "fraction")]
+                let f = ((now - t0) / d.install_secs.max(0.1)) as f32;
+                d.fill = f.clamp(0.0, 0.92);
+            }
+        }
+    }
+
+    // ---------- undo ----------
+
+    /// Starts undoing the session: returns the drivers to roll back, in
+    /// reverse install order.
+    pub(crate) fn undo_start(&mut self) -> Vec<usize> {
+        let items: Vec<usize> = self.session.iter().rev().copied().collect();
+        if items.is_empty() {
+            return items;
+        }
+        self.mode = Mode::Undoing;
+        self.zoom = None;
+        self.queue.clear();
+        self.active = None;
+        items
+    }
+
+    /// One driver was rolled back (or the rollback failed).
+    pub(crate) fn undo_one(&mut self, i: usize, ok: bool) {
+        if ok {
+            let d = &mut self.drivers[i];
+            d.st = St::Pend;
+            d.dl = 0.0;
+            d.fill = 0.0;
+            d.reboot_required = false;
+            self.session.retain(|&s| s != i);
+        }
+    }
+
+    /// Undo finished; `restart` if Windows asked for one (a display driver).
+    pub(crate) fn undo_end(&mut self, restart: bool) -> Vec<Effect> {
+        for d in &mut self.drivers {
+            if d.st == St::Failed {
+                d.st = St::Pend;
+            }
+            d.failures = 0;
+            d.failure_action = None;
+        }
+        self.needs_restart = restart;
+        self.undo_restart = restart;
+        self.mode = if restart {
+            Mode::Restart
+        } else {
+            Mode::Results
+        };
+        vec![Effect::Announce("Undone".into())]
+    }
+
+    /// The PC restarted (simulated in fake mode) or the restart was handled.
+    pub(crate) fn restarted(&mut self) {
+        self.needs_restart = false;
+        if self.undo_restart {
+            self.undo_restart = false;
+            self.mode = Mode::Results;
+        } else {
+            self.mode = Mode::Done;
+        }
+    }
+}
+
+/// The ETA face and its spoken form.
+fn eta_face(eta: &str) -> (Face, String) {
+    let parsed = eta
+        .strip_prefix('~')
+        .map(|r| ("~", r))
+        .or_else(|| eta.strip_prefix('<').map(|r| ("<", r)))
+        .and_then(|(p, rest)| {
+            let (num, unit) = rest.split_once(' ')?;
+            Some((p, num.to_owned(), unit.to_owned()))
+        });
+    match parsed {
+        Some((p, num, unit)) => {
+            let spoken = format!(
+                "{} {num} {}{} left",
+                if p == "<" { "Under" } else { "About" },
+                if unit == "h" { "hour" } else { "minute" },
+                if num == "1" { "" } else { "s" }
+            );
+            (
+                Face::Eta {
+                    prefix: p.into(),
+                    num,
+                    unit,
+                },
+                spoken,
+            )
+        }
+        None => (
+            Face::Eta {
+                prefix: "\u{2013}".into(),
+                num: String::new(),
+                unit: "min".into(),
+            },
+            "Estimating".into(),
+        ),
+    }
+}
+
+/// 1st, 2nd, 3rd, 4th…
+pub(crate) fn ordinal(n: usize) -> String {
+    let suffix = match (n % 10, n % 100) {
+        (1, r) if r != 11 => "st",
+        (2, r) if r != 12 => "nd",
+        (3, r) if r != 13 => "rd",
+        _ => "th",
+    };
+    format!("{n}{suffix}")
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use detent_core::{
+        fake::FakeScenario,
+        policy::{Blocklist, PolicyOptions, evaluate_all},
+        runner::BatchReport,
+    };
+
+    use super::*;
+
+    fn model() -> Model {
+        let s = FakeScenario::prototype();
+        let ev = evaluate_all(
+            &s.devices,
+            s.candidates.clone(),
+            &Blocklist::default(),
+            PolicyOptions::default(),
+        );
+        let mut m = Model::new(1.0);
+        m.scan_start();
+        m.scan_offers(&ev.offered);
+        m.scan_end();
+        m
+    }
+
+    fn view(m: &Model, i: usize, state: ItemState) -> ItemView {
+        ItemView {
+            id: m.drivers[i].id().clone(),
+            tier: m.drivers[i].offer.tier,
+            size_bytes: 0,
+            state,
+            failures: 0,
+            failure_action: None,
+        }
+    }
+
+    #[test]
+    fn scan_groups_drivers_by_class() {
+        let m = model();
+        assert_eq!(m.mode, Mode::Results);
+        assert_eq!(m.n(), 5);
+        assert_eq!(m.group_cats.first(), Some(&Category::Display));
+        assert_eq!(m.ring.len(), 5);
+        assert_eq!(m.caption(), "Install all");
+        let k = m.knob("", 0);
+        assert!(k.go);
+        assert_eq!(k.label, "Install all, 5 drivers");
+    }
+
+    #[test]
+    fn skipping_changes_the_count_and_caption() {
+        let mut m = model();
+        let fx = m.set_skip(&[2], true);
+        assert!(fx.contains(&Effect::Announce(format!("{} skipped", m.drivers[2].name))));
+        assert!(m.is_skip(2));
+        assert_eq!(m.caption(), "Install 4");
+        assert_eq!(m.knob("", 0).label, "Install 4, 4 drivers, 1 skipped");
+        // Toggling all skips them all; toggling again includes them.
+        let all: Vec<usize> = (0..5).collect();
+        m.toggle_skip(&all);
+        assert_eq!(m.skip_in(&all), 5);
+        let k = m.knob("", 0);
+        assert!(!k.go && k.disabled);
+        assert_eq!(k.label, "Nothing to install, 5 skipped");
+        m.toggle_skip(&all);
+        assert_eq!(m.skip_in(&all), 0);
+    }
+
+    #[test]
+    fn install_all_starts_a_batch_without_skipped_drivers() {
+        let mut m = model();
+        m.set_skip(&[4], true);
+        let (a, fx) = m.knob_click(0.0);
+        assert_eq!(a, KnobAction::None);
+        let Some(Effect::Start(plan)) = fx.first() else {
+            panic!("expected a new batch: {fx:?}");
+        };
+        assert_eq!(plan.items.len(), 4);
+        assert!(!plan.items.iter().any(|o| &o.candidate.id == m.drivers[4].id()));
+        assert_eq!(m.mode, Mode::Working);
+        assert!(m.batch_open);
+        // More work goes to the open batch.
+        m.set_skip(&[4], false);
+        let fx = m.act_on(4, 0.0);
+        assert!(matches!(fx.first(), Some(Effect::Control(Control::Enqueue(_)))));
+    }
+
+    #[test]
+    fn skipping_a_queued_driver_dequeues_it() {
+        let mut m = model();
+        m.knob_click(0.0);
+        let fx = m.set_skip(&[1], true);
+        assert!(fx.contains(&Effect::Control(Control::Dequeue(m.drivers[1].id().clone()))));
+        assert!(!m.queue.contains(&1));
+    }
+
+    #[test]
+    fn events_drive_progress_install_and_done() {
+        let mut m = model();
+        m.knob_click(0.0);
+        m.on_batch(&BatchEvent::Item(view(&m, 0, ItemState::Downloading { done: 50, total: 100 })), 0.0);
+        assert!((m.drivers[0].dl - 0.5).abs() < 1e-6);
+        m.on_batch(&BatchEvent::Item(view(&m, 0, ItemState::Installing)), 1.0);
+        assert_eq!(m.active, Some(0));
+        m.tick_install(1.0 + m.drivers[0].install_secs * 10.0);
+        assert!(m.drivers[0].fill <= 0.92);
+        for i in 0..5 {
+            m.on_batch(
+                &BatchEvent::Item(view(&m, i, ItemState::Done { reboot_required: i == 0 })),
+                2.0,
+            );
+        }
+        let fx = m.on_batch(
+            &BatchEvent::Idle(BatchReport {
+                summary: Default::default(),
+                items: vec![],
+                installed: vec![],
+                restore_point: None,
+            }),
+            3.0,
+        );
+        assert_eq!(m.mode, Mode::Restart);
+        assert!(fx.contains(&Effect::Control(Control::Close)));
+        assert_eq!(m.session.len(), 5);
+        assert!(m.restart_mark(0));
+        m.restarted();
+        assert_eq!(m.mode, Mode::Done);
+    }
+
+    #[test]
+    fn failure_offers_retry_then_skip() {
+        let mut m = model();
+        m.knob_click(0.0);
+        for i in [0, 1, 3, 4] {
+            m.on_batch(&BatchEvent::Item(view(&m, i, ItemState::Done { reboot_required: false })), 1.0);
+        }
+        let mut fail = view(
+            &m,
+            2,
+            ItemState::Failed {
+                stage: detent_core::pipeline::Stage::Install,
+                retryable: true,
+                message: "x".into(),
+            },
+        );
+        fail.failures = 1;
+        fail.failure_action = Some(FailureAction::Retry);
+        m.on_batch(&BatchEvent::Item(fail.clone()), 1.0);
+        m.finish_work();
+        assert_eq!(m.mode, Mode::Error);
+        assert_eq!(m.knob("", 0).face, Face::Retry);
+        let (_, fx) = m.knob_click(2.0);
+        assert!(fx.contains(&Effect::Control(Control::Retry(m.drivers[2].id().clone()))));
+        fail.failures = 2;
+        fail.failure_action = Some(FailureAction::Skip);
+        m.on_batch(&BatchEvent::Item(fail), 3.0);
+        m.finish_work();
+        assert_eq!(m.knob("", 0).face, Face::Skip);
+        m.knob_click(4.0);
+        assert!(m.is_skip(2));
+        assert_eq!(m.mode, Mode::Done);
+        assert!(!m.sealable());
+    }
+
+    #[test]
+    fn including_in_done_returns_to_results() {
+        let mut m = model();
+        m.set_skip(&[3], true);
+        m.knob_click(0.0);
+        for i in [0, 1, 2, 4] {
+            m.on_batch(&BatchEvent::Item(view(&m, i, ItemState::Done { reboot_required: false })), 1.0);
+        }
+        m.finish_work();
+        assert_eq!(m.mode, Mode::Done);
+        m.set_skip(&[3], false);
+        assert_eq!(m.mode, Mode::Results);
+    }
+
+    #[test]
+    fn undo_reverses_the_session() {
+        let mut m = model();
+        m.knob_click(0.0);
+        for i in 0..5 {
+            m.on_batch(&BatchEvent::Item(view(&m, i, ItemState::Done { reboot_required: false })), 1.0);
+        }
+        m.finish_work();
+        let order = m.undo_start();
+        assert_eq!(order, vec![4, 3, 2, 1, 0]);
+        for i in order {
+            m.undo_one(i, true);
+        }
+        m.undo_end(false);
+        assert_eq!(m.mode, Mode::Results);
+        assert!(m.session.is_empty());
+        assert_eq!(m.pend_in(&(0..5).collect::<Vec<_>>()), 5);
+    }
+
+    #[test]
+    fn eta_faces() {
+        assert_eq!(
+            eta_face("~3 min"),
+            (
+                Face::Eta {
+                    prefix: "~".into(),
+                    num: "3".into(),
+                    unit: "min".into()
+                },
+                "About 3 minutes left".into()
+            )
+        );
+        assert_eq!(eta_face("<1 min").1, "Under 1 minute left");
+        assert_eq!(eta_face("~2 h").1, "About 2 hours left");
+        assert_eq!(eta_face("").1, "Estimating");
+    }
+
+    #[test]
+    fn ordinals() {
+        assert_eq!(ordinal(1), "1st");
+        assert_eq!(ordinal(2), "2nd");
+        assert_eq!(ordinal(3), "3rd");
+        assert_eq!(ordinal(11), "11th");
+        assert_eq!(ordinal(22), "22nd");
+    }
+}
