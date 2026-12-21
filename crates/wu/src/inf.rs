@@ -59,7 +59,14 @@ pub struct Line {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Inf {
     sections: Vec<(String, Vec<Line>)>,
+    /// `[Strings]` (then `[Strings.<lang>]`) keys, lowercased → first value:
+    /// one lookup per `%key%`, not a scan of every line.
+    strings: std::collections::HashMap<String, String>,
 }
+
+/// Longest text [`Inf::substitute`] returns: `%a%%a%…` with a long `a` must
+/// not turn an 8 MiB INF into gigabytes.
+pub const MAX_SUBSTITUTED: usize = 32 * 1024;
 
 /// Splits on `sep` outside double quotes, dropping a `;` comment outside quotes.
 fn split_unquoted(s: &str, sep: char) -> Vec<String> {
@@ -136,7 +143,28 @@ impl Inf {
                 values: split_unquoted(value, ','),
             });
         }
-        Self { sections }
+        let mut strings = std::collections::HashMap::new();
+        for exact in [true, false] {
+            for (n, lines) in &sections {
+                let n = n.to_ascii_lowercase();
+                let wanted = if exact {
+                    n == "strings"
+                } else {
+                    n.starts_with("strings.")
+                };
+                if !wanted {
+                    continue;
+                }
+                for l in lines {
+                    if let (Some(k), Some(v)) = (l.key.as_deref(), l.values.first()) {
+                        strings
+                            .entry(k.to_ascii_lowercase())
+                            .or_insert_with(|| v.clone());
+                    }
+                }
+            }
+        }
+        Self { sections, strings }
     }
 
     /// The lines of every section named `name` (case-insensitive; INF
@@ -175,12 +203,16 @@ impl Inf {
 
     /// Replaces `%key%` tokens with their `[Strings]` value (any
     /// `[Strings.<lang>]` too, the undecorated section first). `%%` is a
-    /// literal `%`. Unknown keys stay as they are.
+    /// literal `%`. Unknown keys stay as they are. The result is cut at
+    /// [`MAX_SUBSTITUTED`] bytes.
     #[must_use]
     pub fn substitute(&self, s: &str) -> String {
         let mut out = String::new();
         let mut rest = s;
         while let Some(start) = rest.find('%') {
+            if out.len() > MAX_SUBSTITUTED {
+                return truncated(out);
+            }
             out.push_str(&rest[..start]);
             let after = &rest[start + 1..];
             let Some(end) = after.find('%') else {
@@ -191,7 +223,7 @@ impl Inf {
             if key.is_empty() {
                 out.push('%');
             } else if let Some(v) = self.string(key) {
-                out.push_str(&v);
+                out.push_str(v);
             } else {
                 out.push('%');
                 out.push_str(key);
@@ -200,31 +232,26 @@ impl Inf {
             rest = &after[end + 1..];
         }
         out.push_str(rest);
-        out
+        truncated(out)
     }
 
-    fn string(&self, key: &str) -> Option<String> {
-        let find = |exact: bool| {
-            self.sections
-                .iter()
-                .filter(|(n, _)| {
-                    let n = n.to_ascii_lowercase();
-                    if exact {
-                        n == "strings"
-                    } else {
-                        n.starts_with("strings.")
-                    }
-                })
-                .flat_map(|(_, l)| l.iter())
-                .find(|l| {
-                    l.key
-                        .as_deref()
-                        .is_some_and(|k| k.eq_ignore_ascii_case(key))
-                })
-                .and_then(|l| l.values.first().cloned())
-        };
-        find(true).or_else(|| find(false))
+    fn string(&self, key: &str) -> Option<&str> {
+        self.strings
+            .get(&key.to_ascii_lowercase())
+            .map(String::as_str)
     }
+}
+
+/// `s` cut to at most [`MAX_SUBSTITUTED`] bytes, on a character boundary.
+fn truncated(mut s: String) -> String {
+    if s.len() > MAX_SUBSTITUTED {
+        let mut end = MAX_SUBSTITUTED;
+        while !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        s.truncate(end);
+    }
+    s
 }
 
 /// What `[Version]` says.
@@ -305,20 +332,22 @@ fn safe_components(s: &str) -> Option<Vec<String>> {
 /// that would leave the package are an error (`Err(name)`): a signed
 /// package never needs them.
 pub fn source_files(inf: &Inf) -> Result<Vec<Vec<String>>, String> {
-    let disk_path = |id: &str| -> Option<String> {
-        ["SourceDisksNames.amd64", "SourceDisksNames"]
-            .iter()
-            .find_map(|sec| {
-                inf.section(sec)
-                    .find(|l| l.key.as_deref().is_some_and(|k| k.trim() == id))
-                    .map(|l| {
-                        l.values
-                            .get(3)
-                            .map(|p| inf.substitute(p))
-                            .unwrap_or_default()
-                    })
-            })
-    };
+    // Disk id → folder, `.amd64` first; the first line for an id wins.
+    let mut disks: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    for sec in ["SourceDisksNames.amd64", "SourceDisksNames"] {
+        for l in inf.section(sec) {
+            if let Some(k) = l.key.as_deref() {
+                disks.entry(k.trim().to_owned()).or_insert_with(|| {
+                    l.values
+                        .get(3)
+                        .map(|p| inf.substitute(p))
+                        .unwrap_or_default()
+                });
+            }
+        }
+    }
+    let disk_path = |id: &str| disks.get(id).cloned();
+    let mut seen = std::collections::HashSet::new();
     let mut out: Vec<Vec<String>> = Vec::new();
     for sec in ["SourceDisksFiles", "SourceDisksFiles.amd64"] {
         for l in inf.section(sec) {
@@ -339,9 +368,7 @@ pub fn source_files(inf: &Inf) -> Result<Vec<Vec<String>>, String> {
                 continue;
             }
             path.extend(file);
-            if !out.iter().any(|p| {
-                p.len() == path.len() && p.iter().zip(&path).all(|(a, b)| a.eq_ignore_ascii_case(b))
-            }) {
+            if seen.insert(path.join("\\").to_ascii_lowercase()) {
                 out.push(path);
             }
             if out.len() >= MAX_SOURCE_FILES {
@@ -554,9 +581,41 @@ DiskName = "SteelSeries ""Disk"""
     }
 
     #[test]
+    fn substitution_is_capped_and_indexed() {
+        // 200k `%a%` tokens over a 1 KB string: capped, and fast (one map
+        // lookup per token, not a scan of [Strings]).
+        let mut text = String::from("[Version]\nProvider=");
+        text.push_str(&"%a%".repeat(200_000));
+        text.push_str("\n[Strings]\n");
+        for i in 0..20_000 {
+            text.push_str(&format!("k{i}=v\n"));
+        }
+        text.push_str(&format!("a=\"{}\"\n", "x".repeat(1000)));
+        let inf = Inf::parse(&text);
+        let started = std::time::Instant::now();
+        let p = inf.value("Version", "Provider").unwrap();
+        assert!(p.len() <= MAX_SUBSTITUTED);
+        assert!(p.starts_with("xxx"));
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        // Case-insensitive keys; the undecorated [Strings] wins.
+        let inf = Inf::parse("[Strings.0409]\nK=lang\n[Strings]\nk=plain\n");
+        assert_eq!(inf.substitute("%K%"), "plain");
+        let inf = Inf::parse("[Strings.0409]\nK=lang\n");
+        assert_eq!(inf.substitute("<%k%>"), "<lang>");
+    }
+
+    #[test]
     fn package_members_lists_inf_and_files() {
+        /// Removes the folder even when an assertion fails.
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
         let dir = std::env::temp_dir().join(format!("detent-wu-inf-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
+        let _cleanup = Cleanup(dir.clone());
         std::fs::create_dir_all(dir.join("x64")).unwrap();
         std::fs::create_dir_all(dir.join("docs")).unwrap();
         std::fs::write(dir.join("ext.inf"), EXT).unwrap();
