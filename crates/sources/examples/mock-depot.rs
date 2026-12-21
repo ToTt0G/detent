@@ -11,9 +11,9 @@
 
 #![allow(clippy::print_stdout, reason = "prints the pairing link")]
 
+use detent_core::device::Device;
 #[cfg(windows)]
 use detent_core::source::Inventory as _;
-use detent_core::device::Device;
 use detent_depot_proto::{Offer, Payload, UpstreamKind};
 use detent_sources::depot::mock::{MockDepot, MockState};
 
