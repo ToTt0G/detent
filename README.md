@@ -31,7 +31,7 @@ changes nothing until you click. Every change is written to a journal so it
 can be rolled back. No ads, no paid tier, no telemetry.
 
 > **Status: pre-release.** Detent already scans real PCs, and its first real
-> installs are being tested now. [Download the 0.2.1 preview](https://github.com/ToTt0G/detent/releases/latest)
+> installs are being tested now. [Download the 0.2.2 preview](https://github.com/ToTt0G/detent/releases/tag/v0.2.2)
 > (`Detent-win.msi`). It is not code-signed yet, so Windows SmartScreen asks
 > first: **More info → Run anyway**. See [Status](#status) for exactly what works.
 
@@ -355,7 +355,7 @@ A detent is the small click that holds a dial in place.
 
 ## Status
 
-Detent is pre-release software. 0.2.1 is a preview for testing.
+Detent is pre-release software. 0.2.2 is a preview for testing.
 
 - **Works today:** scanning a real Windows 11 PC and finding updates (the
   light screenshots on this page are from one), the app, the CLI and MCP
@@ -368,8 +368,12 @@ Detent is pre-release software. 0.2.1 is a preview for testing.
   Cancel window that Windows kept hidden.
 - **Being tested now:** the first real installs and rollbacks through the
   elevated helper, one driver at a time, on real hardware.
+- **New in 0.2.2:** Detent updates itself from its GitHub releases when you
+  click "Update to …", after checking the download against GitHub's own
+  record of the file. There is no signing key yet, so the project's GitHub
+  account is what vouches for an update ([threat model](docs/THREAT_MODEL.md), T5).
 - **Not there yet:** code signing, winget, the signed
-  blocklist, in-app updates (they stay off until signing exists), and ARM64.
+  blocklist, and ARM64.
 
 If you try a build before the first beta, make sure System Protection is on
 so that a restore point can be made.
