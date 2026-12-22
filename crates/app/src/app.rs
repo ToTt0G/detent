@@ -22,6 +22,7 @@ use detent_core::{
     journal::{BatchItem, ItemOutcome, Timestamp, UndoTarget},
     pipeline::ItemState,
     runner::{BatchEvent, Control},
+    source::FailureKind,
 };
 use detent_sources::{
     ScanEvent, Settings,
@@ -51,6 +52,8 @@ pub(crate) struct Options {
     /// A `detent://pair` link Windows opened the app with: Settings opens
     /// with it ready for Pair.
     pub pair_link: Option<String>,
+    /// Detent quit for an update that then failed: say so.
+    pub update_failed: bool,
 }
 
 /// The panels the plate morphs into.
@@ -97,7 +100,8 @@ pub(crate) enum Timer {
     /// The real app's background update check (at start, then hourly; the
     /// updater itself limits real checks to one a day).
     UpdateCheck,
-    /// "Up to date" / "Couldn't check" on the update button has been seen.
+    /// "Up to date", "Couldn't check" or "Couldn't update" on the update
+    /// button has been seen.
     UpdateEcho,
     /// A history "Roll back n drivers?" ask times out.
     AskExpire,
@@ -132,7 +136,7 @@ impl AppUpdate {
     }
 }
 
-/// A "Check for updates" click's progress.
+/// A "Check for updates" click's progress, or a failed update.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum UpdateCheck {
     Idle,
@@ -141,10 +145,17 @@ pub(crate) enum UpdateCheck {
     UpToDate,
     /// Shown for [`UPDATE_ECHO_S`], then back to idle.
     Failed,
+    /// The update was refused or failed; the old version is still there.
+    /// Shown for [`UPDATE_ECHO_S`], then Detent looks for it again.
+    NotUpdated,
 }
 
-/// How long "Up to date" / "Couldn't check" stay on the button.
+/// How long "Up to date", "Couldn't check" and "Couldn't update" stay on the
+/// button.
 pub(crate) const UPDATE_ECHO_S: f64 = 4.0;
+/// The same for an update that failed after Detent had quit for it: it is
+/// the first thing the new window says.
+const UPDATE_FAILED_ECHO_S: f64 = 8.0;
 
 /// What the update button in Settings shows and does.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -153,6 +164,7 @@ pub(crate) enum UpdateButton {
     Checking,
     UpToDate,
     Failed,
+    NotUpdated,
     /// Open the release page.
     Get(String),
     /// Apply the downloaded update.
@@ -169,6 +181,7 @@ impl UpdateButton {
             (_, UpdateCheck::Checking) => Self::Checking,
             (_, UpdateCheck::UpToDate) => Self::UpToDate,
             (_, UpdateCheck::Failed) => Self::Failed,
+            (_, UpdateCheck::NotUpdated) => Self::NotUpdated,
         }
     }
 
@@ -178,6 +191,7 @@ impl UpdateButton {
             Self::Checking => "Checking\u{2026}".into(),
             Self::UpToDate => "Up to date".into(),
             Self::Failed => "Couldn't check".into(),
+            Self::NotUpdated => "Couldn't update".into(),
             Self::Get(v) => format!("Get {v}"),
             Self::Update(v) => format!("Update to {v}"),
         }
@@ -190,8 +204,8 @@ impl UpdateButton {
 }
 
 /// Where a check's result leaves the update state: (button progress, new
-/// update if any). A manual check echoes its outcome; the daily one is quiet
-/// and only ever adds an update.
+/// update if any). A manual check echoes its outcome; the others are quiet
+/// and only ever add an update.
 pub(crate) fn after_check(
     kind: CheckKind,
     found: Result<UpdateFound, String>,
@@ -204,7 +218,8 @@ pub(crate) fn after_check(
         }
         Ok(UpdateFound::Nothing) if manual => (UpdateCheck::UpToDate, None),
         Err(_) if manual => (UpdateCheck::Failed, None),
-        Ok(UpdateFound::Nothing) | Err(_) => (UpdateCheck::Idle, None),
+        // Not due: nobody looked, so nothing is up to date.
+        Ok(UpdateFound::Nothing | UpdateFound::NotDue) | Err(_) => (UpdateCheck::Idle, None),
     }
 }
 
@@ -627,6 +642,11 @@ impl DetentApp {
             // A pairing link: Settings, with it ready for Pair.
             app.open_panel(Some(Panel::Settings), None);
         }
+        if opts.update_failed && opts.state.is_none() {
+            // Detent quit to update and came back as the old version.
+            app.open_panel(Some(Panel::Settings), None);
+            app.not_updated(UPDATE_FAILED_ECHO_S);
+        }
         if real && opts.state.is_none() {
             // Out of the first scan's way.
             app.at(20.0, Timer::UpdateCheck);
@@ -737,6 +757,9 @@ impl DetentApp {
                     UpdateCheck::UpToDate | UpdateCheck::Failed
                 ) {
                     self.update_check = UpdateCheck::Idle;
+                } else if self.update_check == UpdateCheck::NotUpdated {
+                    self.update_check = UpdateCheck::Idle;
+                    self.check_app_update(CheckKind::Again, cx);
                 }
             }
             Timer::AskExpire => self.hist_ask = None,
@@ -888,7 +911,16 @@ impl DetentApp {
         self.hold(0.3);
     }
 
-    /// Checks for an app update: the quiet daily check (SPEC §8.11: never
+    /// The update was refused or failed. The button says so for `echo`
+    /// seconds; what was downloaded is no longer offered.
+    fn not_updated(&mut self, echo: f64) {
+        self.app_update = AppUpdate::None;
+        self.update_check = UpdateCheck::NotUpdated;
+        self.say("Couldn't update Detent".into());
+        self.at(echo, Timer::UpdateEcho);
+    }
+
+    /// Checks for an app update: a quiet check (SPEC §8.11: never
     /// interrupts) or a "Check for updates" click, which ignores the
     /// schedule and the switch and says how it went.
     pub(crate) fn check_app_update(&mut self, kind: CheckKind, cx: &mut Context<'_, Self>) {
@@ -909,12 +941,17 @@ impl DetentApp {
             let _ = this.update(cx, |app, cx| {
                 app.sync();
                 app.update_busy = false;
-                // A click while the daily check ran waits for its result.
+                // A click while a quiet check ran waits for its result.
                 let kind = if app.update_check == UpdateCheck::Checking {
                     CheckKind::Manual
                 } else {
                     kind
                 };
+                if kind == CheckKind::Manual && found == Ok(UpdateFound::NotDue) {
+                    // That one never looked: look now, for the click.
+                    app.check_app_update(kind, cx);
+                    return;
+                }
                 let (check, update) = after_check(kind, found);
                 if kind == CheckKind::Manual {
                     app.update_check = check;
@@ -2381,9 +2418,14 @@ impl DetentApp {
                 app.sync();
                 app.veil = Some((app.now, false));
                 app.hold(0.4);
-                if r.is_ok() {
-                    app.version.clone_from(&v);
-                    app.app_update = AppUpdate::Applied(v);
+                match r {
+                    Ok(_) => {
+                        app.version.clone_from(&v);
+                        app.app_update = AppUpdate::Applied(v);
+                    }
+                    // The person said no: the update stays on offer.
+                    Err(e) if e.kind == FailureKind::Cancelled => {}
+                    Err(_) => app.not_updated(UPDATE_ECHO_S),
                 }
                 cx.notify();
             });
@@ -2850,6 +2892,9 @@ mod tests {
         );
         assert_eq!(UpdateButton::of(&none, C::UpToDate).label(), "Up to date");
         assert_eq!(UpdateButton::of(&none, C::Failed).label(), "Couldn't check");
+        let not_updated = UpdateButton::of(&none, C::NotUpdated);
+        assert_eq!(not_updated.label(), "Couldn't update");
+        assert!(!not_updated.strong());
         let ready = AppUpdate::Ready("0.2.2".into());
         let get = AppUpdate::Get {
             version: "0.2.2".into(),
@@ -2887,7 +2932,12 @@ mod tests {
             after_check(daily, Err("offline".into())),
             (UpdateCheck::Idle, None)
         );
-        for kind in [manual, daily] {
+        for kind in [manual, daily, CheckKind::Again] {
+            // Only a check that looked may say "Up to date".
+            assert_eq!(
+                after_check(kind, Ok(UpdateFound::NotDue)),
+                (UpdateCheck::Idle, None)
+            );
             assert_eq!(
                 after_check(kind, Ok(UpdateFound::Ready("0.2.2".into()))),
                 (UpdateCheck::Idle, Some(AppUpdate::Ready("0.2.2".into())))

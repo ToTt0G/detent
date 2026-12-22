@@ -417,7 +417,7 @@ Hash states (prototype contract): `#idle` `#scanning` `#results` `#detail` `#ins
     - `Back up drivers` (✓ flash for 1.8 s) and `Restore backup` (opens the backup in History).
     - Version line: `Detent 1.4.2` on the left; on the right one pill button (32 px high, radius 16, 12 px semibold, at least 136 px wide so a new label never moves the row):
         - `Check for updates` (quiet: `wash` fill, `ink` text) checks now, whatever the once-a-day schedule and the `Auto-update app` switch say. It turns into `Checking…` (50 % opacity, not clickable), then `Up to date` or `Couldn't check` for 4 s, then back.
-        - `Update to 1.5.0` (filled: `ink`, `onink` text) when a newer release is downloaded and verified. Applying it asks for administrator rights once and shows the veil while the helper checks the update; the app then closes and the new version starts. If the helper refuses (or GitHub can't be reached), the veil lifts and nothing has changed. It waits (50 % opacity) while drivers are installing.
+        - `Update to 1.5.0` (filled: `ink`, `onink` text) when a newer release is downloaded and verified. Applying it asks for administrator rights once and shows the veil while the helper checks the update; the app then closes and the new version starts. If the helper refuses (or GitHub can't be reached), the veil lifts, nothing has changed, and the button says `Couldn't update` (quiet) for 4 s; then Detent quietly looks for the update again. Saying no at the administrator prompt keeps `Update to 1.5.0` and says nothing. If the update fails after the app has closed, the old version starts again with Settings open and `Couldn't update` for 8 s. It waits (50 % opacity) while drivers are installing.
         - `Get 1.5.0` (filled) only when a newer release exists that this copy can't install itself: it isn't installed in Program Files (a portable or development run), or the release has no package for it. Opens the release page in the browser. An installed copy normally gets `Update to 1.5.0`.
     - The daily check is quiet: no `Checking…`, no `Couldn't check`; it only ever brings the dot and `Update to` / `Get`. `Auto-update app` explains: "Updates Detent itself, never your drivers."
 
@@ -476,7 +476,7 @@ Driver names, versions, sources, dates and sizes are data.
 - **Groups / categories:** `Display`, `Network`, `Audio`, `System`, `Storage`, `USB`, `Bluetooth`, `Input`, `Printers`, `Sensors`.
 - **List:** `Install all`, `Install n`, `Add all`, `Add n`, `N MB`, `N.N GB`, `<1 MB`.
 - **Undo bead (touch):** `Undo`.
-- **Settings:** `Restore point`, `Driver packs`, `Driver server`, `Pair`, `Pairing…`, `Unpair`, `Notify me about new drivers`, `Copy the pairing link, then press Pair.`, `Ignored`, `Back up drivers`, `Restore backup`, `Auto-update app`, `Detent {version}`, `Check for updates`, `Checking…`, `Up to date`, `Couldn't check`, `Update to {version}`, `Get {version}`.
+- **Settings:** `Restore point`, `Driver packs`, `Driver server`, `Pair`, `Pairing…`, `Unpair`, `Notify me about new drivers`, `Copy the pairing link, then press Pair.`, `Ignored`, `Back up drivers`, `Restore backup`, `Auto-update app`, `Detent {version}`, `Check for updates`, `Checking…`, `Up to date`, `Couldn't check`, `Couldn't update`, `Update to {version}`, `Get {version}`.
 - **History:** `Today`, `{d Mon}`, `Full backup`, `{n} drivers`, `Back to {date}`, `Roll back`, `Roll back n driver(s)?`, `Restore`, `Restore every driver?`, `Undo`, `after restart` (§14).
 
 Accessible-only strings (not visible):
@@ -488,6 +488,7 @@ Accessible-only strings (not visible):
 - `{name} skipped` / `{name} included`, `Installing {name}`, `{name} failed`, `Undoing`, `Undone`, `Restart needed`, `Restarting`, `Rolled back to {date}`, `Rollback undone`
 - Settings with an update ready: `Settings, app update ready`.
 - After `Check for updates`: `Detent is up to date`, `Couldn't check for updates`, `Update to {version}`, `Get {version}`.
+- After an update that was refused or failed: `Couldn't update Detent`.
 
 ## 13. App icon
 

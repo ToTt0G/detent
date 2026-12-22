@@ -14,7 +14,8 @@
 //!   `--real` is given (the prototype's hash states: idle, scanning,
 //!   results, detail, installing, queue, done, restart, error, uptodate,
 //!   settings, history, appupdate, list, group, skip; and Settings' update
-//!   button: settings-uptodate, settings-get, settings-update).
+//!   button: settings-uptodate, settings-get, settings-update,
+//!   settings-not-updated).
 //! - `--real`: this PC even with `--state`.
 //! - `--reduced-motion`: behave as if Windows asked for reduced motion.
 //! - `--theme=light|dark`: use that scheme instead of following the OS.
@@ -86,13 +87,14 @@ detent-app [options]: Detent's desktop app (this PC by default on Windows)
                                error, uptodate, settings, history,
                                appupdate, list, group, skip,
                                settings-uptodate, settings-get,
-                               settings-update
+                               settings-update, settings-not-updated
   --real                       this PC even with --state
   --reduced-motion             behave as if Windows asked for less motion
   --theme=light|dark           instead of following Windows
   --size WxH                   initial window size in logical px
   --notify                     check the driver server, notify, exit
   --url <detent://…>           open a link (pairing opens Settings)
+  --update-failed              after an update that failed: say so
   -h, --help                   this text";
 
 fn parse_args() -> Result<Args, String> {
@@ -103,6 +105,7 @@ fn parse_args() -> Result<Args, String> {
             reduced_motion: false,
             scheme: None,
             pair_link: None,
+            update_failed: false,
         },
         size: (960.0, 640.0),
         notify: false,
@@ -144,6 +147,11 @@ fn parse_args() -> Result<Args, String> {
             out.opts.pair_link = detent_sources::depot::PairLink::parse(&v)
                 .is_ok()
                 .then_some(v);
+        } else if a == detent_update::APP_FAILED_FLAG {
+            out.opts.update_failed = true;
+            if let Some(why) = detent_update::Updater::last_apply_error() {
+                eprintln!("detent-app: the update failed: {why}");
+            }
         } else if a == "--reduced-motion" {
             out.opts.reduced_motion = true;
         } else if let Some(v) = a.strip_prefix("--theme=") {

@@ -163,14 +163,16 @@ pub(crate) enum CheckKind {
     Daily { enabled: bool },
     /// "Check for updates": now, whatever the schedule and the switch say.
     Manual,
+    /// Quietly, now: the update just offered could not be installed.
+    Again,
 }
 
 impl CheckKind {
     /// Does this check go ahead? `due(enabled)` is the updater's once-a-day
-    /// schedule; a click never asks it.
+    /// schedule; only the daily check asks it.
     pub(crate) fn goes_ahead(self, due: impl FnOnce(bool) -> bool) -> bool {
         match self {
-            Self::Manual => true,
+            Self::Manual | Self::Again => true,
             Self::Daily { enabled } => due(enabled),
         }
     }
@@ -179,8 +181,10 @@ impl CheckKind {
 /// What an app-update check found.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum UpdateFound {
-    /// Nothing newer (or the daily check wasn't due).
+    /// Nothing newer.
     Nothing,
+    /// The daily check isn't due (or is off): nobody looked.
+    NotDue,
     /// Downloaded and verified: "Update to {version}".
     Ready(String),
     /// Newer, but this copy can't install it itself (not installed in
@@ -906,8 +910,8 @@ impl Backend {
     }
 
     /// Checks for a newer Detent: the daily check (only when due and
-    /// `enabled`, the user's "Auto-update app") or a person's "Check for
-    /// updates" click (always). A newer release this build can install is
+    /// `enabled`, the user's "Auto-update app"), a person's "Check for
+    /// updates" click or the check after a failed update (always). A newer release this build can install is
     /// downloaded and verified quietly first. The fake finds nothing (its
     /// update comes from [`Backend::app_update_after`]). Errors are logged;
     /// only the click shows them ("Couldn't check").
@@ -934,7 +938,7 @@ impl Backend {
         on_thread("detent-app-update", move || {
             let updater = detent_update::Updater::new(detent_update::Config::installed());
             if !kind.goes_ahead(|enabled| updater.due(enabled)) {
-                return Ok(UpdateFound::Nothing);
+                return Ok(UpdateFound::NotDue);
             }
             let found = match updater.check() {
                 Ok(detent_update::Check::UpToDate) => return Ok(UpdateFound::Nothing),
@@ -969,7 +973,9 @@ impl Backend {
 
     /// Applies the ready app update. The real helper swaps the files (one
     /// UAC prompt) after this app exits, then starts the new version:
-    /// `Ok(true)` means quit now. The fake only waits.
+    /// `Ok(true)` means quit now. A refused update is no longer ready, in
+    /// case its download is what's wrong; one the person cancelled is. The
+    /// fake only waits.
     pub(crate) fn apply_app_update(&self) -> BoxFuture<'static, Result<bool, Failure>> {
         let Imp::Real(r) = &self.imp else {
             return async move {
@@ -978,7 +984,8 @@ impl Backend {
             }
             .boxed();
         };
-        let Some(ready) = r.update.lock().ok().and_then(|s| s.clone()) else {
+        let slot = r.update.clone();
+        let Some(ready) = slot.lock().ok().and_then(|s| s.clone()) else {
             return futures::future::ready(Err(unsupported())).boxed();
         };
         on_thread("detent-app-apply", move || {
@@ -991,6 +998,11 @@ impl Backend {
                     detent_update::UpdateError::ElevationCancelled => FailureKind::Cancelled,
                     _ => FailureKind::Other,
                 };
+                if kind != FailureKind::Cancelled
+                    && let Ok(mut s) = slot.lock()
+                {
+                    *s = None;
+                }
                 Failure::new(kind, e.to_string(), true)
             })
         })
@@ -1172,6 +1184,7 @@ mod tests {
     fn a_click_ignores_the_schedule_and_the_switch() {
         let never_due = |_: bool| false;
         assert!(CheckKind::Manual.goes_ahead(never_due));
+        assert!(CheckKind::Again.goes_ahead(never_due));
         assert!(!CheckKind::Daily { enabled: true }.goes_ahead(never_due));
         // The switch reaches the schedule, which says no when it is off.
         assert!(!CheckKind::Daily { enabled: false }.goes_ahead(|on| on));

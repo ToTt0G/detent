@@ -42,11 +42,13 @@ pub(crate) enum DevState {
     SettingsGet,
     /// Settings with an update ready to apply.
     SettingsUpdate,
+    /// Settings after an update that failed.
+    SettingsNotUpdated,
 }
 
 impl DevState {
     /// Every state, in the prototype's order.
-    pub(crate) const ALL: [Self; 19] = [
+    pub(crate) const ALL: [Self; 20] = [
         Self::Idle,
         Self::Scanning,
         Self::Results,
@@ -66,6 +68,7 @@ impl DevState {
         Self::SettingsUpToDate,
         Self::SettingsGet,
         Self::SettingsUpdate,
+        Self::SettingsNotUpdated,
     ];
 
     /// The prototype's hash name.
@@ -90,6 +93,7 @@ impl DevState {
             Self::SettingsUpToDate => "settings-uptodate",
             Self::SettingsGet => "settings-get",
             Self::SettingsUpdate => "settings-update",
+            Self::SettingsNotUpdated => "settings-not-updated",
         }
     }
 
@@ -170,7 +174,10 @@ impl DetentApp {
                 }
             }
             DevState::Settings => self.open_panel(Some(Panel::Settings), None),
-            DevState::SettingsUpToDate | DevState::SettingsGet | DevState::SettingsUpdate => {
+            DevState::SettingsUpToDate
+            | DevState::SettingsGet
+            | DevState::SettingsUpdate
+            | DevState::SettingsNotUpdated => {
                 self.set_update_still(s);
                 self.open_panel(Some(Panel::Settings), None);
             }
@@ -295,6 +302,7 @@ impl DetentApp {
                 self.app_update = AppUpdate::Get { version: v, page };
             }
             DevState::SettingsUpdate => self.app_update = AppUpdate::Ready(v),
+            DevState::SettingsNotUpdated => self.update_check = UpdateCheck::NotUpdated,
             _ => self.update_check = UpdateCheck::UpToDate,
         }
         self.update_dot_at = -10.0;

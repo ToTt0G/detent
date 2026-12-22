@@ -524,7 +524,8 @@ impl DetentApp {
                                 UpdateButton::Checking => {}
                                 UpdateButton::Check
                                 | UpdateButton::UpToDate
-                                | UpdateButton::Failed => {
+                                | UpdateButton::Failed
+                                | UpdateButton::NotUpdated => {
                                     this.check_app_update(CheckKind::Manual, cx);
                                 }
                             }
