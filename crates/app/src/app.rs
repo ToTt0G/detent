@@ -407,6 +407,8 @@ pub(crate) struct DetentApp {
     pub server_note: Option<String>,
     pub app_update: AppUpdate,
     pub update_check: UpdateCheck,
+    /// A check (daily or clicked) is running; never two at once.
+    update_busy: bool,
     pub update_dot_at: f64,
     pub version: String,
     pub tip: Option<(usize, f64)>,
@@ -593,6 +595,7 @@ impl DetentApp {
             server_note: None,
             app_update: AppUpdate::None,
             update_check: UpdateCheck::Idle,
+            update_busy: false,
             update_dot_at: -10.0,
             version: env!("CARGO_PKG_VERSION").to_owned(),
             tip: None,
@@ -887,17 +890,29 @@ impl DetentApp {
     /// interrupts) or a "Check for updates" click, which ignores the
     /// schedule and the switch and says how it went.
     pub(crate) fn check_app_update(&mut self, kind: CheckKind, cx: &mut Context<'_, Self>) {
-        if self.app_update.waiting() || self.update_check == UpdateCheck::Checking {
+        if self.app_update.waiting() {
             return;
         }
         if kind == CheckKind::Manual {
             self.update_check = UpdateCheck::Checking;
         }
+        if self.update_busy {
+            // The check already running answers the click too.
+            return;
+        }
+        self.update_busy = true;
         let f = self.backend.check_app_update(kind);
         cx.spawn(async move |this, cx| {
             let found = f.await;
             let _ = this.update(cx, |app, cx| {
                 app.sync();
+                app.update_busy = false;
+                // A click while the daily check ran waits for its result.
+                let kind = if app.update_check == UpdateCheck::Checking {
+                    CheckKind::Manual
+                } else {
+                    kind
+                };
                 let (check, update) = after_check(kind, found);
                 if kind == CheckKind::Manual {
                     app.update_check = check;
