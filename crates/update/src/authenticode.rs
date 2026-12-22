@@ -4,6 +4,26 @@
 //! The pin is an identity (subject CN, optional O, issuing CA name prefix),
 //! not a certificate, because Artifact Signing certificates rotate every few
 //! days. A list of leaf thumbprints can pin long-lived certificates too.
+//!
+//! ## The trust rule for an update (the only place it is decided)
+//!
+//! An update is installed only when **all** of these hold, in the app's
+//! pre-check and again in the elevated helper:
+//!
+//! 1. the release feed carries a valid minisign signature from a key compiled
+//!    into this binary ([`crate::feed::verify_feed`]; no key compiled in means
+//!    [`crate::UpdateError::NoFeedKey`]: nothing installs, the app only
+//!    offers the release page);
+//! 2. the package matches the size and SHA-256 in that signed feed;
+//! 3. **if this build pins a publisher** (`trust.rs`), every executable in
+//!    the package carries a valid Authenticode signature from it.
+//!
+//! While no publisher is pinned (no code-signing certificate exists yet),
+//! step 3 is not required: [`PublisherPolicy::requires_authenticode`] is
+//! false and [`PublisherPolicy::check`] accepts the file. The feed key alone
+//! then decides what the helper runs as administrator (THREAT_MODEL T5).
+//! Pinning a publisher makes Authenticode mandatory again, with no other
+//! change.
 
 use crate::{
     UpdateError,
@@ -84,6 +104,14 @@ impl PublisherPolicy {
         self.skip
     }
 
+    /// Must every executable of an update carry our Authenticode signature?
+    /// Yes as soon as a publisher identity or thumbprint is pinned; no while
+    /// none is (the feed signature and the signed hash then decide alone, see
+    /// the module docs), and never with the debug-only skip.
+    pub fn requires_authenticode(&self) -> bool {
+        !self.skip && !(self.identities.is_empty() && self.thumbprints_sha256.is_empty())
+    }
+
     /// Does `signer` match a pinned identity or thumbprint?
     pub fn matches(&self, s: &Signer) -> bool {
         let by_identity = self.identities.iter().any(|id| {
@@ -101,14 +129,12 @@ impl PublisherPolicy {
         by_identity || by_thumb
     }
 
-    /// Checks `path` (shown as `name` in errors): Windows must trust its
-    /// Authenticode signature and the signer must match this policy.
+    /// Checks `path` (shown as `name` in errors): when
+    /// [`Self::requires_authenticode`], Windows must trust its Authenticode
+    /// signature and the signer must match this policy; otherwise it passes.
     pub fn check(&self, path: &std::path::Path, name: &str) -> Result<(), UpdateError> {
-        if self.skip {
+        if !self.requires_authenticode() {
             return Ok(());
-        }
-        if self.identities.is_empty() && self.thumbprints_sha256.is_empty() {
-            return Err(UpdateError::NoPublisherPinned);
         }
         let signer = verified_signer(path).map_err(|reason| UpdateError::Publisher {
             file: name.to_owned(),
@@ -355,12 +381,28 @@ mod tests {
     }
 
     #[test]
-    fn release_policy_fails_closed_until_pinned() {
+    fn authenticode_required_exactly_when_a_publisher_is_pinned() {
         let p = PublisherPolicy::release();
         assert!(!p.skips());
-        if RELEASE_PUBLISHERS.is_empty() && RELEASE_THUMBPRINTS_SHA256.is_empty() {
-            let r = p.check(std::path::Path::new("x.exe"), "x.exe");
-            assert!(matches!(r, Err(UpdateError::NoPublisherPinned)));
+        let pinned = !(RELEASE_PUBLISHERS.is_empty() && RELEASE_THUMBPRINTS_SHA256.is_empty());
+        assert_eq!(p.requires_authenticode(), pinned);
+
+        // Nothing pinned: the file is not looked at (feed signature + hash decide).
+        let none = PublisherPolicy::pinned(vec![], vec![]);
+        assert!(!none.requires_authenticode());
+        assert!(
+            none.check(std::path::Path::new("missing.exe"), "x.exe")
+                .is_ok()
+        );
+
+        // Pinned: Authenticode is required; off Windows nothing can pass it.
+        for p in [
+            policy(),
+            PublisherPolicy::pinned(vec![], vec!["aa".repeat(32)]),
+        ] {
+            assert!(p.requires_authenticode());
+            let r = p.check(std::path::Path::new("missing.exe"), "x.exe");
+            assert!(matches!(r, Err(UpdateError::Publisher { .. })), "{r:?}");
         }
     }
 

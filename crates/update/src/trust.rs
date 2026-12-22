@@ -32,8 +32,10 @@ pub struct PublisherIdentity {
 /// Publisher identities accepted for release builds.
 ///
 /// EMPTY until a signing certificate exists (Artifact Signing or SignPath
-/// Foundation, see docs/RELEASING.md): release builds then refuse to apply
-/// any update ([`crate::UpdateError::NoPublisherPinned`]).
+/// Foundation, see docs/RELEASING.md). While it and
+/// [`RELEASE_THUMBPRINTS_SHA256`] are both empty, updates are trusted on the
+/// signed feed alone; once either lists something, Authenticode from that
+/// publisher is required (the rule is in [`crate::authenticode`]).
 ///
 /// Example for Azure Artifact Signing (fill in the validated name exactly as
 /// it appears in the certificate subject):

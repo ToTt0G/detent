@@ -201,13 +201,26 @@ pub fn releases(feed: &[u8], package_id: &str) -> Result<Vec<Release>, UpdateErr
     Ok(out)
 }
 
-/// The newest release strictly newer than `current`, if any. A stable
+/// Is `candidate` an update for `current`? Strictly newer, and a stable
 /// install never moves to a pre-release.
+///
+/// A CI test build (`0.2.1-ci.57`, built after the 0.2.1 release) counts as
+/// the release it follows: semver puts it *before* 0.2.1, but 0.2.1 is not
+/// an update for it, while 0.2.2 is.
+pub fn is_newer(candidate: &Version, current: &Version) -> bool {
+    let mut cur = current.clone();
+    if cur.pre.as_str().starts_with("ci.") {
+        cur.pre = semver::Prerelease::EMPTY;
+        cur.build = semver::BuildMetadata::EMPTY;
+    }
+    *candidate > cur && (candidate.pre.is_empty() || !cur.pre.is_empty())
+}
+
+/// The newest release that [`is_newer`] than `current`, if any.
 pub fn newest_after(releases: &[Release], current: &Version) -> Option<Release> {
     releases
         .iter()
-        .filter(|r| r.version > *current)
-        .filter(|r| r.version.pre.is_empty() || !current.pre.is_empty())
+        .filter(|r| is_newer(&r.version, current))
         .max_by(|a, b| a.version.cmp(&b.version))
         .cloned()
 }
@@ -248,6 +261,18 @@ mod tests {
         let rel = releases(sample_feed("1.3.0-beta.1", &sha).as_bytes(), "Detent").unwrap();
         assert!(newest_after(&rel, &Version::parse("1.2.0").unwrap()).is_none());
         assert!(newest_after(&rel, &Version::parse("1.2.0-beta.1").unwrap()).is_some());
+    }
+
+    #[test]
+    fn ci_builds_count_as_the_release_they_follow() {
+        let v = |s: &str| Version::parse(s).unwrap();
+        assert!(!is_newer(&v("0.2.1"), &v("0.2.1-ci.57")));
+        assert!(!is_newer(&v("0.2.0"), &v("0.2.1-ci.57")));
+        assert!(is_newer(&v("0.2.2"), &v("0.2.1-ci.57")));
+        assert!(!is_newer(&v("0.3.0-beta.1"), &v("0.2.1-ci.57")));
+        // Other pre-releases keep semver's order.
+        assert!(is_newer(&v("0.2.1"), &v("0.2.1-beta.1")));
+        assert!(is_newer(&v("0.2.1-beta.2"), &v("0.2.1-beta.1")));
     }
 
     #[test]

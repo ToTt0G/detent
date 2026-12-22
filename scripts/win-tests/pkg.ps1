@@ -125,7 +125,7 @@ if (Test-Path $st) {
             $env:DETENT_DEV_PUBLISHER = "Microsoft Corporation|Microsoft"
             SelfTest "package with unsigned exes rejected by publisher pin" $false @("package", $pkg.FullName, $feed, $sig, "--current", "0.0.1") "publisher check failed"
             Remove-Item Env:\DETENT_DEV_PUBLISHER
-            SelfTest "package with no publisher pinned rejected (fail closed)" $false @("package", $pkg.FullName, $feed, $sig, "--current", "0.0.1") "pins no publisher"
+            SelfTest "package with no publisher pinned accepted on the signed feed alone" $true @("package", $pkg.FullName, $feed, $sig, "--current", "0.0.1") "authenticode required: false"
             $env:DETENT_DEV_SKIP_AUTHENTICODE = "1"
             SelfTest "package not newer than current rejected" $false @("package", $pkg.FullName, $feed, $sig, "--current", "99.0.0") "no newer release"
             $badPkg = Join-Path $env:TEMP "detent-tampered-full.nupkg"

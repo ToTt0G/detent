@@ -9,11 +9,15 @@ pub enum UpdateError {
     /// The network request failed (offline, DNS, TLS, HTTP status).
     #[error("network: {0}")]
     Network(String),
+    /// GitHub's release list could not be read as one.
+    #[error("the release list is not valid: {0}")]
+    BadReleaseList(String),
     /// A response was larger than the cap for its kind.
     #[error("{what} is larger than {limit} bytes")]
     TooLarge { what: &'static str, limit: u64 },
-    /// No feed key is compiled in for this build (release key not created yet).
-    #[error("this build has no update-feed key; updates are disabled")]
+    /// No feed key is compiled in for this build (release key not created
+    /// yet): nothing can be verified, so nothing is installed.
+    #[error("this build has no update-feed key; it cannot install updates")]
     NoFeedKey,
     /// The minisign signature over the feed is missing, malformed or wrong.
     #[error("the update feed signature is not valid: {0}")]
@@ -33,9 +37,6 @@ pub enum UpdateError {
     /// A file in the package is not Authenticode-signed by our publisher.
     #[error("{file}: publisher check failed: {reason}")]
     Publisher { file: String, reason: String },
-    /// No publisher identity is pinned in this build (no signing certificate yet).
-    #[error("this build pins no publisher identity; updates cannot be verified")]
-    NoPublisherPinned,
     /// The package could not be read as a Velopack package.
     #[error("the package is not a valid Velopack package: {0}")]
     BadPackage(String),

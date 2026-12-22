@@ -4,21 +4,26 @@
 //! packaging and the file swap; everything that decides *whether* to trust an
 //! update is ours (REVIEW C5, THREAT_MODEL T5):
 //!
-//! 1. the release feed (`releases.win.json`) must carry a valid **minisign
+//! 0. GitHub's public release list names the newest version
+//!    ([`latest`]); that is only a hint of which release's feed to read;
+//! 1. that release's feed (`releases.win.json`) must carry a valid **minisign
 //!    signature** from a key compiled into this binary (`keys/release.pub`;
 //!    debug builds also trust `keys/dev.pub`), with a signed trusted comment
-//!    naming the channel and a timestamp that never goes backwards;
+//!    naming the channel and a timestamp that never goes backwards. With no
+//!    key compiled in, nothing installs: [`Check::Manual`] names the release
+//!    for the person to download by hand;
 //! 2. the package must match the **size and SHA-256** in that signed feed;
-//! 3. every executable in the package must carry an **Authenticode signature
-//!    from the pinned publisher identity** (`trust.rs`; skippable only in debug
-//!    builds via `DETENT_DEV_SKIP_AUTHENTICODE=1`);
+//! 3. once a publisher is pinned (`trust.rs`), every executable in the
+//!    package must carry an **Authenticode signature from it**; until then
+//!    the signed feed alone decides. The rule lives in one place,
+//!    [`authenticode`]'s module docs and [`PublisherPolicy::check`];
 //! 4. checks 1–3 run **again in the elevated helper** on copies in an
 //!    admin-only folder, which then hands the package to Velopack's
 //!    `Update.exe` from Program Files (see [`apply`]).
 //!
-//! The only network traffic is a plain GET of the feed (and, when there is an
-//! update, of its signature and package). No ids, no query strings, no
-//! telemetry.
+//! The only network traffic is a GET of the release list and, when there is
+//! a newer release, of its feed, signature and package, all from pinned
+//! GitHub hosts ([`fetch::ALLOWED_HOSTS`]). No ids, no token, no telemetry.
 //!
 //! ## API for the app (engineer 3)
 //!
@@ -31,10 +36,15 @@
 //! // 2. On a background thread (GPUI: cx.background_executor().spawn),
 //! //    once at start-up and then hourly; `due` limits it to once a day.
 //! let settings_check_enabled = true; // the user's "Check for updates" setting
+//! //    A "Check for updates" click skips `due`.
 //! let updater = detent_update::Updater::new(detent_update::Config::installed());
 //! if updater.due(settings_check_enabled) {
 //!     match updater.check()? {
 //!         detent_update::Check::UpToDate => {}
+//!         detent_update::Check::Manual(latest) => {
+//!             // This build can't verify it: offer `latest.page_url()`.
+//!             let _ = latest.page_url();
+//!         }
 //!         detent_update::Check::Available(offer) => {
 //!             // Download quietly; show the update bead when it's ready.
 //!             let ready = updater.download(&offer, &mut |done, total| {
@@ -75,6 +85,7 @@ pub mod authenticode;
 mod error;
 pub mod feed;
 pub mod fetch;
+pub mod latest;
 pub mod package;
 pub mod schedule;
 #[cfg(test)]
@@ -97,11 +108,9 @@ pub use schedule::State;
 pub const PACKAGE_ID: &str = "Detent";
 /// Velopack channel (`vpk` default on Windows).
 pub const CHANNEL: &str = "win";
-/// Where the newest feed is (GitHub serves the latest release's asset).
-pub const FEED_URL: &str =
-    "https://github.com/ToTt0G/detent/releases/latest/download/releases.win.json";
-/// Packages are fetched from their own release, so a release published
-/// between the feed GET and the package GET can't mix them up.
+/// Feeds and packages are fetched from the release the release list named
+/// (`<base>/v<version>/<file>`), so a release published in between can't
+/// mix them up.
 pub const RELEASE_DOWNLOAD_BASE: &str = "https://github.com/ToTt0G/detent/releases/download";
 
 /// The AppUserModelID Velopack gives the Start-menu shortcut
@@ -161,7 +170,8 @@ pub fn is_velopack_hook(arg: Option<&std::ffi::OsStr>) -> bool {
 /// Where things are and what we are.
 #[derive(Debug, Clone)]
 pub struct Config {
-    pub feed_url: String,
+    /// GitHub's release list ([`latest::RELEASES_API_URL`]).
+    pub releases_api_url: String,
     pub release_download_base: String,
     pub channel: String,
     pub package_id: String,
@@ -177,7 +187,7 @@ impl Config {
             .map(PathBuf::from)
             .unwrap_or_else(std::env::temp_dir);
         Config {
-            feed_url: FEED_URL.into(),
+            releases_api_url: latest::RELEASES_API_URL.into(),
             release_download_base: RELEASE_DOWNLOAD_BASE.into(),
             channel: CHANNEL.into(),
             package_id: PACKAGE_ID.into(),
@@ -189,13 +199,38 @@ impl Config {
     fn state_path(&self) -> PathBuf {
         self.dir.join("update-state.json")
     }
+
+    /// The signed feed of release `version`.
+    fn feed_url(&self, version: &semver::Version) -> String {
+        format!(
+            "{}/v{version}/releases.{}.json",
+            self.release_download_base, self.channel
+        )
+    }
 }
 
 /// The result of a check.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Check {
     UpToDate,
+    /// A verified, newer release this build can download and install.
     Available(Offer),
+    /// A newer release exists, but this build has no feed key, so it can't
+    /// verify (and never installs) it: offer its page instead.
+    Manual(Latest),
+}
+
+/// A newer release named by the release list, not verified.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Latest {
+    pub version: semver::Version,
+}
+
+impl Latest {
+    /// Its GitHub release page.
+    pub fn page_url(&self) -> String {
+        latest::release_page(&self.version)
+    }
 }
 
 /// A verified offer: the feed and its signature, kept as received, plus the
@@ -275,18 +310,33 @@ impl Updater {
         State::load(&self.cfg.state_path()).due(enabled, SystemTime::now())
     }
 
-    /// GETs the feed and its signature, verifies them, records the check, and
-    /// says whether a newer release exists.
+    /// Can this build install updates at all (is a feed key compiled in)?
+    pub fn can_install(&self) -> bool {
+        !self.keys.is_empty()
+    }
+
+    /// Records the check, asks the release list for the newest version, and,
+    /// when it is newer, GETs **that release's** feed and signature and
+    /// verifies them: the signed feed, not the list, decides what is offered.
+    /// Works whether or not a check is [`Self::due`] (a person's click).
     pub fn check(&self) -> Result<Check, UpdateError> {
         let state_path = self.cfg.state_path();
         let mut state = State::load(&state_path);
         state.last_check = schedule::unix(SystemTime::now());
         let _ = state.save(&state_path);
 
-        let feed_bytes = self
+        let list = self
             .fetch
-            .get_bytes(&self.cfg.feed_url, feed::MAX_FEED_BYTES)?;
-        let sig_url = format!("{}.minisig", self.cfg.feed_url);
+            .get_bytes(&self.cfg.releases_api_url, latest::MAX_LIST_BYTES)?;
+        let Some(version) = latest::newest_release(&list, &self.cfg.current_version)? else {
+            return Ok(Check::UpToDate);
+        };
+        if !self.can_install() {
+            return Ok(Check::Manual(Latest { version }));
+        }
+        let feed_url = self.cfg.feed_url(&version);
+        let feed_bytes = self.fetch.get_bytes(&feed_url, feed::MAX_FEED_BYTES)?;
+        let sig_url = format!("{feed_url}.minisig");
         let sig = self.fetch.get_bytes(&sig_url, feed::MAX_SIGNATURE_BYTES)?;
         let sig = String::from_utf8(sig).map_err(|e| UpdateError::BadSignature(e.to_string()))?;
         let facts = feed::verify_feed(

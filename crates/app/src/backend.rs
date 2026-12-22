@@ -893,7 +893,9 @@ impl Backend {
             }
             let offer = match updater.check() {
                 Ok(detent_update::Check::Available(o)) => o,
-                Ok(detent_update::Check::UpToDate) => return None,
+                Ok(detent_update::Check::UpToDate | detent_update::Check::Manual(_)) => {
+                    return None;
+                }
                 Err(e) => {
                     eprintln!("detent-app: update check: {e}");
                     return None;

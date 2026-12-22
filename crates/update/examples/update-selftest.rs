@@ -90,10 +90,10 @@ fn main() -> ExitCode {
                 let _ = std::fs::remove_dir_all(&scratch);
                 out.map(|r| {
                     format!(
-                        "{} {} verified (skip authenticode: {})",
+                        "{} {} verified (authenticode required: {})",
                         r.file_name,
                         r.version,
-                        policy.skips()
+                        policy.requires_authenticode()
                     )
                 })
                 .map_err(|e| e.to_string())
