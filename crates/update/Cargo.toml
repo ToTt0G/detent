@@ -1,6 +1,6 @@
 [package]
 name = "detent-update"
-description = "Detent app self-update: signed feed, pinned Authenticode publisher, Velopack apply"
+description = "Detent app self-update: verified releases, replaced files, nothing lost"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -33,6 +33,7 @@ windows = { version = "0.101", features = [
     "Win32_Security_Cryptography_Sip",
     "Win32_Security_WinTrust",
     "Win32_Storage_FileSystem",
+    "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_LibraryLoader",
     "Win32_System_Registry",
     "Win32_System_Com",

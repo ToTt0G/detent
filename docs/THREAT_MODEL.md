@@ -121,7 +121,7 @@ install its own malicious or vulnerable driver.
 
 ### T5. Malicious Detent update
 
-- App updates (Velopack) are applied only after **our own checks**, by one
+- App updates are applied only after **our own checks**, by one
   rule in `crates/update/src/policy.rs`, used by the app and the helper:
   - **With a feed key compiled in** (`crates/update/keys/release.pub`): a
     minisign signature over the release feed from that key (kept offline,
@@ -134,8 +134,8 @@ install its own malicious or vulnerable driver.
     `digest` GitHub's API reports for the file (GitHub computes it on
     upload). A missing digest refuses the update.
   - In both cases: strictly newer than the installed version, and, **once a
-    publisher is pinned**, its Authenticode identity on every executable and
-    on `Update.exe` (pinned by identity, not by certificate, since Artifact
+    publisher is pinned**, its Authenticode identity on every executable in
+    the package (pinned by identity, not by certificate, since Artifact
     Signing certificates rotate every few days).
 - **Today the GitHub account that publishes Detent's releases is the trust
   anchor** (the maintainer's decision for now). Whoever controls that
@@ -171,13 +171,35 @@ install its own malicious or vulnerable driver.
   feed key it is only a hint (the signed feed decides); with GitHub trust it
   is GitHub's word, checked again by the helper. A forged list can at worst
   hide a release for a while.
-- The elevated helper copies the files the app names into a fresh,
-  admin-only folder under `<install>\update-staging` (Users may read only
-  `last-error.txt` there) and checks the copies, so it never hands an
-  unverified copy of an admin-only file to a standard user. What
-  `Update.exe` applies is that admin-only copy, re-checked against what was
-  verified (kept in the same folder) right before; the file the app
-  downloaded is never opened again.
+- The elevated helper copies the files the app names into a fresh folder
+  below `%ProgramData%\Detent\update` (administrators only, made by the
+  helper itself, never a folder or link that was there before under another
+  owner) and checks the copies, so it never hands an unverified copy of an
+  admin-only file to a standard user. The file the app downloaded is never
+  opened again.
+- **The helper replaces the files itself** (`crates/update/src/apply.rs`).
+  Velopack's `Update.exe` is never run: it can lose the installed app when a
+  file is in use, and elevated it writes a log and shortcuts in folders the
+  user controls. The verified package is unpacked (no links, no `..`, no
+  absolute or odd names, size limits, only the known layout) into
+  `<install>\update-swap`, where files inherit exactly the permissions the
+  MSI's files have; owner, permissions and version are checked before
+  anything is replaced. The one thing it writes that everyone can read is
+  `%ProgramData%\Detent\update-error.txt`, in a folder only administrators
+  can write.
+- **An update can't leave Detent broken.** Files are replaced one at a time,
+  each in one step, and `detent-app.exe` last, so every program is there,
+  old or new, whenever the power goes. A journal, written first, lets the
+  next start of the elevated helper put the old files back (or finish, if
+  all were new). A file that can't be replaced, or a new version that
+  doesn't start, means the old version comes back. The one gap: putting
+  back a program that is itself running takes two renames, and losing power
+  between those (a second power cut, during the repair of the first) leaves
+  that program missing until Detent is installed again.
+- An update and a driver install never overlap: the update holds the
+  PC-wide batch lock from before its checks until the new version is
+  confirmed, and refuses if someone has it. Only then does it stop Detent's
+  own programs (by their path in the install folder).
 - CI: pinned action SHAs, `cargo-deny`, provenance attestations, protected
   release environment, OIDC signing with no stored secrets.
 - Release binaries are built from a clean checkout **without a build

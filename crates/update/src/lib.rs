@@ -1,8 +1,8 @@
 //! # detent-update: Detent's own self-update
 //!
-//! Updates **the Detent app only, never drivers**. Velopack does the
-//! packaging and the file swap; everything that decides *whether* to trust an
-//! update is ours (REVIEW C5, THREAT_MODEL T5), in one place: [`policy`].
+//! Updates **the Detent app only, never drivers**. Velopack makes the package
+//! and the MSI; everything that decides *whether* to trust an update, and
+//! the replacing of the installed files ([`apply`]), is ours (REVIEW C5, THREAT_MODEL T5), in one place: [`policy`].
 //!
 //! 0. GitHub's public release list names the newest version ([`latest`]);
 //! 1. with a **feed key** compiled in (`keys/release.pub`; debug builds also
@@ -16,8 +16,8 @@
 //!    package must carry an **Authenticode signature from it**;
 //! 4. the **elevated helper** checks all of this again itself, on its own
 //!    copy in an admin-only folder, and with GitHub trust it asks GitHub
-//!    itself; then it hands the package to Velopack's `Update.exe` from
-//!    Program Files (see [`apply`]).
+//!    itself; then it replaces the installed files, or leaves them as they
+//!    were.
 //!
 //! A copy that can't update itself (not installed in Program Files, or a
 //! release without a package for it) gets [`Check::Manual`]: the release
@@ -69,13 +69,8 @@
 //!
 //! ## API for the helper (engineer 2)
 //!
-//! First thing in `detent-helper`'s `main`:
-//!
-//! ```no_run
-//! if let Some(code) = detent_update::helper_entry(std::env::args_os().skip(1)) {
-//!     std::process::exit(code);
-//! }
-//! ```
+//! [`helper_entry`] first thing in `detent-helper`'s `main`, and
+//! [`apply::recover_at_start`] before it serves.
 
 // WinVerifyTrust, ShellExecuteEx, COM (unelevated relaunch): Windows only.
 #![allow(
@@ -97,12 +92,9 @@ pub mod schedule;
 mod tests;
 pub mod trust;
 
-use std::{
-    path::{Path, PathBuf},
-    time::SystemTime,
-};
+use std::{path::PathBuf, time::SystemTime};
 
-pub use apply::{ApplyRequest, FeedFiles, helper_entry};
+pub use apply::{APP_FAILED_FLAG, ApplyRequest, FeedFiles, HelperHost, helper_entry};
 pub use authenticode::PublisherPolicy;
 pub use error::UpdateError;
 pub use feed::Release;
@@ -123,6 +115,11 @@ pub const RELEASE_DOWNLOAD_BASE: &str = "https://github.com/ToTt0G/detent/releas
 /// (`velopack.<packId>`); the app must use the same one so the taskbar and
 /// notifications group with the shortcut.
 pub const APP_USER_MODEL_ID: &str = "velopack.Detent";
+
+/// Why the last update failed, in `%ProgramData%\Detent` (everyone can read
+/// it, only the elevated helper writes it).
+#[cfg(windows)]
+pub(crate) const ERROR_FILE: &str = "update-error.txt";
 
 /// Arguments Velopack's Setup/Update.exe start the main exe with during
 /// install, update and uninstall; the app must exit at once (within 30 s).
@@ -402,19 +399,22 @@ impl Updater {
 
     /// Downloads the offered package and checks it as the helper will:
     /// size and SHA-256 against the verified release, and the publisher of
-    /// every executable in it. Feed-key builds keep the feed and signature
-    /// next to it for the helper.
+    /// every executable in it. A package that is already there and is the
+    /// right one is not downloaded again. Feed-key builds keep the feed and
+    /// signature next to it for the helper.
     pub fn download(
         &self,
         offer: &Offer,
         progress: &mut dyn FnMut(u64, u64),
     ) -> Result<Ready, UpdateError> {
-        use std::io::Write;
         let r = &offer.release;
         let dir = self.cfg.dir.join(r.version.to_string());
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).map_err(|e| UpdateError::io(&dir, e))?;
         let package = dir.join(&r.file_name);
+        let have = package::check_hash(&package, r).is_ok();
+        if !have {
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).map_err(|e| UpdateError::io(&dir, e))?;
+        }
         let feed_files = match &offer.signed {
             None => None,
             Some(signed) => {
@@ -430,21 +430,11 @@ impl Updater {
             }
         };
 
-        let url = format!(
-            "{}/v{}/{}",
-            self.cfg.release_download_base, r.version, r.file_name
-        );
-        let mut out = std::fs::File::create(&package).map_err(|e| UpdateError::io(&package, e))?;
-        let mut done = 0u64;
-        self.fetch.get_to(&url, r.size, &mut |chunk| {
-            out.write_all(chunk)
-                .map_err(|e| UpdateError::io(&package, e))?;
-            done += chunk.len() as u64;
-            progress(done, r.size);
-            Ok(())
-        })?;
-        out.sync_all().map_err(|e| UpdateError::io(&package, e))?;
-        drop(out);
+        if have {
+            progress(r.size, r.size);
+        } else {
+            self.fetch_package(r, &package, progress)?;
+        }
 
         // Same checks the helper repeats elevated, so a bad package is
         // caught before the UAC prompt. A feed is the one `check` verified
@@ -484,6 +474,28 @@ impl Updater {
         })
     }
 
+    fn fetch_package(
+        &self,
+        r: &Release,
+        to: &std::path::Path,
+        progress: &mut dyn FnMut(u64, u64),
+    ) -> Result<(), UpdateError> {
+        use std::io::Write;
+        let url = format!(
+            "{}/v{}/{}",
+            self.cfg.release_download_base, r.version, r.file_name
+        );
+        let mut out = std::fs::File::create(to).map_err(|e| UpdateError::io(to, e))?;
+        let mut done = 0u64;
+        self.fetch.get_to(&url, r.size, &mut |chunk| {
+            out.write_all(chunk).map_err(|e| UpdateError::io(to, e))?;
+            done += chunk.len() as u64;
+            progress(done, r.size);
+            Ok(())
+        })?;
+        out.sync_all().map_err(|e| UpdateError::io(to, e))
+    }
+
     /// Starts the elevated helper to apply `ready` (one UAC prompt) and
     /// waits for it to verify the update. On `Ok`, save state and exit the
     /// app promptly; on `Err` nothing changed. With `restart`, the new
@@ -498,12 +510,14 @@ impl Updater {
         })
     }
 
-    /// The error the helper left behind on its last failed apply, if any
-    /// (`<install root>\update-staging\last-error.txt`).
-    pub fn last_apply_error(install_root: &Path) -> Option<String> {
-        std::fs::read_to_string(install_root.join(apply::STAGING_DIR).join("last-error.txt"))
-            .ok()
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty())
+    /// Why the helper's last update failed, if it did
+    /// (`%ProgramData%\Detent\update-error.txt`; the next try removes it).
+    pub fn last_apply_error() -> Option<String> {
+        #[cfg(windows)]
+        let text =
+            apply::data_dir().and_then(|dir| std::fs::read_to_string(dir.join(ERROR_FILE)).ok());
+        #[cfg(not(windows))]
+        let text: Option<String> = None;
+        text.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
     }
 }

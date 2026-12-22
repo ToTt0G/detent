@@ -53,7 +53,10 @@ pub enum UpdateError {
     /// The package could not be read as a Velopack package.
     #[error("the package is not a valid Velopack package: {0}")]
     BadPackage(String),
-    /// The operation needs Windows (Authenticode, UAC, Velopack apply).
+    /// A driver install, or another update, has the PC-wide batch lock.
+    #[error("Detent is installing something, so the update was not started.")]
+    Busy,
+    /// The operation needs Windows (Authenticode, UAC, replacing files).
     #[error("not supported on this platform")]
     Unsupported,
     /// Detent is not installed per-machine (portable or dev run): nothing to apply to.
@@ -69,7 +72,7 @@ pub enum UpdateError {
         #[source]
         source: std::io::Error,
     },
-    /// Velopack's Update.exe failed or a Win32 call failed.
+    /// Replacing the files failed, or a Win32 call did.
     #[error("{0}")]
     Apply(String),
 }

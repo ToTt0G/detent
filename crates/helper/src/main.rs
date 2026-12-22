@@ -8,7 +8,8 @@
 //! failed (see the log), 5 another helper already serves this session.
 //! Started with `detent-update`'s arguments it applies an app update
 //! instead (`detent_update::helper_entry`: 0 done, 1 failed, 2 bad
-//! arguments).
+//! arguments); with any others it first puts right an update that was cut
+//! short (`detent_update::apply::recover_at_start`).
 
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
@@ -22,7 +23,11 @@ fn main() {
     // Applying an app update is a different job of this binary
     // (`detent-update`'s own arguments); it must run before our own
     // argument parsing, which would reject them.
-    if let Some(code) = detent_update::helper_entry(std::env::args_os().skip(1)) {
+    #[cfg(windows)]
+    if let Some(code) = detent_update::helper_entry(
+        std::env::args_os().skip(1),
+        detent_helper::sys::prepare_update,
+    ) {
         std::process::exit(code);
     }
     let args = match detent_helper::args::parse(std::env::args().skip(1)) {

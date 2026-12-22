@@ -3,13 +3,14 @@
 //!
 //! | Path | Owner | DACL (protected, not inherited) |
 //! |---|---|---|
-//! | `%ProgramData%\Detent` (journal, log) | Administrators | SYSTEM, Administrators: full; Users: read |
+//! | `%ProgramData%\Detent` (journal, log, why an update failed) | Administrators | SYSTEM, Administrators: full; Users: read |
 //! | `…\Detent\staging` | Administrators | SYSTEM, Administrators: full; nobody else |
+//! | `…\Detent\update` (an app update's package and the helper that applies it) | Administrators | SYSTEM, Administrators: full; nobody else |
 //! | `…\Detent\depot.json` (the driver server's token) | Administrators | SYSTEM, Administrators: full; nobody else ([`write_private`]) |
 //! | `…\Detent\intake` (bundles Detent prepared, unelevated) | Administrators | SYSTEM, Administrators: full; Users: add files only (not list, read or delete others'); each file's creator: full on that file |
 //!
 //! `%ProgramData%` lets every user create folders, so a user could create
-//! `Detent` first and keep control of it as its owner. If either folder
+//! `Detent` first and keep control of it as its owner. If one of these folders
 //! exists as a link/junction or is owned by anyone but SYSTEM,
 //! Administrators or TrustedInstaller, it is renamed aside
 //! (`Detent.untrusted-<time>`) and created afresh. The path comes from
@@ -51,13 +52,15 @@ const WRITE_DAC: u32 = 0x0004_0000;
 const WRITE_OWNER: u32 = 0x0008_0000;
 const GENERIC_WRITE: u32 = 0x4000_0000;
 
-/// The Detent data folder and its staging folder.
+/// The Detent data folder and its staging folders.
 #[derive(Debug, Clone)]
 pub struct DataDirs {
     /// `%ProgramData%\Detent`.
     pub root: PathBuf,
     /// `%ProgramData%\Detent\staging`.
     pub staging: PathBuf,
+    /// `%ProgramData%\Detent\update`.
+    pub update: PathBuf,
 }
 
 const ROOT_SDDL: &str = "O:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)";
@@ -290,18 +293,24 @@ pub fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
 }
 
 /// Creates (or checks and re-locks) `%ProgramData%\Detent`, its staging
-/// folder and its intake folder.
+/// folders and its intake folder.
 pub fn prepare() -> io::Result<DataDirs> {
     let root = program_data()?.join("Detent");
     secure_dir(&root, ROOT_SDDL)?;
     let staging = root.join("staging");
     secure_dir(&staging, STAGING_SDDL)?;
+    let update = root.join("update");
+    secure_dir(&update, STAGING_SDDL)?;
     secure_dir(&root.join(detent_ipc::files::INTAKE_DIR), INTAKE_SDDL)?;
     let backups = root.join(detent_ipc::files::BACKUPS_DIR);
     if std::fs::symlink_metadata(&backups).is_ok() {
         secure_dir(&backups, ROOT_SDDL)?;
     }
-    Ok(DataDirs { root, staging })
+    Ok(DataDirs {
+        root,
+        staging,
+        update,
+    })
 }
 
 #[cfg(test)]

@@ -1,6 +1,7 @@
-//! The downloaded Velopack package (`.nupkg`, a zip): hash check against the
-//! signed feed, and extracting every executable in it so its Authenticode
-//! signature can be checked before anything is applied.
+//! The downloaded Velopack package (`.nupkg`, a zip): hash check against its
+//! release, extracting every executable in it so its Authenticode signature
+//! can be checked before anything is applied, and unpacking the files it
+//! installs.
 
 use std::{
     fs::File,
@@ -129,29 +130,23 @@ fn is_pe_name(name: &str) -> bool {
         .is_some_and(|e| PE_EXTENSIONS.iter().any(|p| e.eq_ignore_ascii_case(p)))
 }
 
-/// Extracts every executable in the package at `pkg` into `scratch` (which
-/// should be empty and private) and calls `verify(path, name_in_package)` on
-/// each. Fails on the first file that `verify` rejects, if a required file is
-/// missing, or if the zip is malformed, contains unsafe/duplicate/script
-/// entries, or is too large. Returns how many files were verified.
-pub fn verify_executables(
-    pkg: &Path,
-    scratch: &Path,
-    verify: &mut dyn FnMut(&Path, &str) -> Result<(), UpdateError>,
-) -> Result<usize, UpdateError> {
+/// `(index, name, contents, size)` of one file in a package.
+type OnFile<'a> = dyn FnMut(usize, &str, &mut dyn Read, u64) -> Result<(), UpdateError> + 'a;
+
+/// Calls `f(index, name, contents, size)` for every file in the package at
+/// `pkg`, in order. Refuses the package when it has too many entries, is too
+/// large unpacked, or has a link or an unsafe, repeated or script name: no
+/// name that reaches `f` can lead out of a folder it is joined to.
+fn each_file(pkg: &Path, f: &mut OnFile<'_>) -> Result<(), UpdateError> {
     use std::collections::HashSet;
     let bad = |e: &dyn std::fmt::Display| UpdateError::BadPackage(e.to_string());
-    let f = File::open(pkg).map_err(|e| UpdateError::io(pkg, e))?;
-    let mut zip = zip::ZipArchive::new(BufReader::new(f)).map_err(|e| bad(&e))?;
+    let file = File::open(pkg).map_err(|e| UpdateError::io(pkg, e))?;
+    let mut zip = zip::ZipArchive::new(BufReader::new(file)).map_err(|e| bad(&e))?;
     if zip.len() > MAX_ENTRIES {
         return Err(bad(&format!("{} entries", zip.len())));
     }
-    std::fs::create_dir_all(scratch).map_err(|e| UpdateError::io(scratch, e))?;
-    let mut declared_total = 0u64;
-    let mut actual_total = 0u64;
-    let mut verified = 0usize;
-    let mut seen_required = vec![false; REQUIRED_FILES.len()];
-    let mut seen_names: HashSet<String> = HashSet::new();
+    let mut total = 0u64;
+    let mut seen: HashSet<String> = HashSet::new();
     for i in 0..zip.len() {
         let mut entry = zip.by_index(i).map_err(|e| bad(&e))?;
         if entry.is_symlink() {
@@ -168,34 +163,87 @@ pub fn verify_executables(
         if !valid_zip_entry_name(&name) {
             return Err(bad(&format!("unsafe file name {name:?}")));
         }
-        if !seen_names.insert(name.to_ascii_lowercase()) {
+        if !seen.insert(name.to_ascii_lowercase()) {
             return Err(bad(&format!("duplicate entry {name:?}")));
         }
         if is_forbidden_name(&name) {
             return Err(bad(&format!("unexpected script or loader file {name:?}")));
         }
-        let declared_size = entry.size();
-        declared_total = declared_total.saturating_add(declared_size);
-        if declared_total > MAX_UNCOMPRESSED {
+        // What is written is held to the declared size ([`write_exact`]),
+        // so this bounds it too.
+        let size = entry.size();
+        total = total.saturating_add(size);
+        if total > MAX_UNCOMPRESSED {
             return Err(bad(&"uncompressed size too large"));
         }
+        f(i, &name, &mut entry, size)?;
+    }
+    Ok(())
+}
+
+/// Writes `contents` to the new file `path` and flushes it to disk. It must
+/// be exactly `size` bytes; reading to its end also checks its CRC-32.
+/// Returns its SHA-256 (lowercase hex).
+fn write_exact(
+    path: &Path,
+    name: &str,
+    contents: &mut dyn Read,
+    size: u64,
+) -> Result<String, UpdateError> {
+    let mut out = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map_err(|e| UpdateError::io(path, e))?;
+    let mut contents = contents.take(size.saturating_add(1));
+    let mut hash = Sha256::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut written = 0u64;
+    loop {
+        let n = contents
+            .read(&mut buf)
+            .map_err(|e| UpdateError::BadPackage(format!("{name}: {e}")))?;
+        if n == 0 {
+            break;
+        }
+        written += n as u64;
+        hash.update(&buf[..n]);
+        out.write_all(&buf[..n])
+            .map_err(|e| UpdateError::io(path, e))?;
+    }
+    if written != size {
+        return Err(UpdateError::BadPackage(format!(
+            "{name}: decompressed size does not match header"
+        )));
+    }
+    out.sync_all().map_err(|e| UpdateError::io(path, e))?;
+    Ok(hex(&hash.finalize()))
+}
+
+/// Extracts every executable in the package at `pkg` into `scratch` (which
+/// should be empty and private) and calls `verify(path, name_in_package)` on
+/// each. Fails on the first file that `verify` rejects, if a required file is
+/// missing, or if the zip is malformed, contains unsafe/duplicate/script
+/// entries, or is too large. Returns how many files were verified.
+pub fn verify_executables(
+    pkg: &Path,
+    scratch: &Path,
+    verify: &mut dyn FnMut(&Path, &str) -> Result<(), UpdateError>,
+) -> Result<usize, UpdateError> {
+    std::fs::create_dir_all(scratch).map_err(|e| UpdateError::io(scratch, e))?;
+    let mut verified = 0usize;
+    let mut seen_required = vec![false; REQUIRED_FILES.len()];
+    each_file(pkg, &mut |i, name, contents, size| {
         // Read the first bytes to catch executables with innocent names.
         let mut head = [0u8; 2];
-        let got = read_up_to(&mut entry, &mut head).map_err(|e| bad(&e))?;
-        let is_pe = is_pe_name(&name) || (got == 2 && head == *b"MZ");
-        if !is_pe {
-            actual_total = actual_total.saturating_add(got as u64);
-            if actual_total > MAX_UNCOMPRESSED {
-                return Err(bad(&"uncompressed size too large"));
-            }
-            continue;
+        let got = read_up_to(contents, &mut head)
+            .map_err(|e| UpdateError::BadPackage(format!("{name}: {e}")))?;
+        if !is_pe_name(name) && !(got == 2 && head == *b"MZ") {
+            return Ok(());
         }
-        let expected_rest = declared_size
-            .checked_sub(got as u64)
-            .ok_or_else(|| bad(&format!("{name}: decompressed data exceeds declared size")))?;
         // Our own file name: nothing from the zip reaches the path.
-        let ext = if is_pe_name(&name) {
-            Path::new(&name)
+        let ext = if is_pe_name(name) {
+            Path::new(name)
                 .extension()
                 .and_then(|e| e.to_str())
                 .unwrap_or("bin")
@@ -203,51 +251,88 @@ pub fn verify_executables(
             "bin"
         };
         let out_path: PathBuf = scratch.join(format!("pe-{i}.{}", ext.to_ascii_lowercase()));
-        let mut out = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&out_path)
-            .map_err(|e| UpdateError::io(&out_path, e))?;
-        out.write_all(&head[..got])
-            .map_err(|e| UpdateError::io(&out_path, e))?;
-        let budget = MAX_UNCOMPRESSED.saturating_sub(actual_total.saturating_add(got as u64));
-        let cap = expected_rest.min(budget);
-        let copied = std::io::copy(&mut (&mut entry).take(cap.saturating_add(1)), &mut out)
-            .map_err(|e| UpdateError::io(&out_path, e))?;
-        actual_total = actual_total
-            .saturating_add(got as u64)
-            .saturating_add(copied);
-        if actual_total > MAX_UNCOMPRESSED {
-            return Err(bad(&"uncompressed size too large"));
-        }
-        if copied != expected_rest {
-            return Err(bad(&format!(
-                "{name}: decompressed size does not match header"
-            )));
-        }
-        // Confirm EOF so the zip reader always finishes CRC-32 verification.
-        let mut extra = [0u8; 1];
-        if entry.read(&mut extra).map_err(|e| bad(&e))? != 0 {
-            return Err(bad(&format!("{name}: trailing decompressed bytes")));
-        }
-        out.sync_all().map_err(|e| UpdateError::io(&out_path, e))?;
-        drop(out);
-        verify(&out_path, &name)?;
+        write_exact(&out_path, name, &mut (&head[..got]).chain(contents), size)?;
+        verify(&out_path, name)?;
         verified += 1;
         if let Some(k) = REQUIRED_FILES
             .iter()
-            .position(|r| r.eq_ignore_ascii_case(&name))
+            .position(|r| r.eq_ignore_ascii_case(name))
         {
             seen_required[k] = true;
         }
-    }
+        Ok(())
+    })?;
     if let Some(k) = seen_required.iter().position(|s| !s) {
-        return Err(bad(&format!("{} is missing", REQUIRED_FILES[k])));
+        return Err(UpdateError::BadPackage(format!(
+            "{} is missing",
+            REQUIRED_FILES[k]
+        )));
     }
     Ok(verified)
 }
 
-fn read_up_to(r: &mut impl Read, buf: &mut [u8]) -> std::io::Result<usize> {
+/// Where the app's files are in a package.
+const APP_PREFIX: &str = "lib/app/";
+/// Velopack's own two programs, and where its MSI puts them: next to
+/// `current`, not in it. Everything else goes into `current`.
+const ROOT_FILES: &[(&str, &str)] = &[
+    ("Squirrel.exe", "Update.exe"),
+    ("Detent_ExecutionStub.exe", "Detent.exe"),
+];
+/// Installed files a package must bring (paths below the install root).
+pub(crate) const INSTALLED_FILES: &[&str] = &[
+    "current/detent-app.exe",
+    "current/detent-helper.exe",
+    "current/detent.exe",
+    "current/sq.version",
+    "Update.exe",
+    "Detent.exe",
+];
+
+/// Where the package's file `name` is installed, below the install root;
+/// `None` for the package's own metadata.
+fn installed_path(name: &str) -> Result<Option<String>, UpdateError> {
+    let Some(rel) = name.strip_prefix(APP_PREFIX) else {
+        return Ok(None);
+    };
+    if let Some((_, to)) = ROOT_FILES.iter().find(|(from, _)| *from == rel) {
+        return Ok(Some((*to).to_owned()));
+    }
+    // Velopack would install any other stub next to `current` as well.
+    if rel.to_ascii_lowercase().ends_with("_executionstub.exe") {
+        return Err(UpdateError::BadPackage(format!("unexpected stub {name:?}")));
+    }
+    Ok(Some(format!("current/{rel}")))
+}
+
+/// Unpacks the files the package installs into the empty folder `dest`, laid
+/// out as Velopack's MSI lays them out below the install root. Every file is
+/// flushed to disk. Returns each one's path (with `/`) and SHA-256. Refuses
+/// what [`verify_executables`] refuses, and a package without all of
+/// [`INSTALLED_FILES`].
+pub(crate) fn unpack(pkg: &Path, dest: &Path) -> Result<Vec<(String, String)>, UpdateError> {
+    let mut files: Vec<(String, String)> = Vec::new();
+    each_file(pkg, &mut |_, name, contents, size| {
+        let Some(rel) = installed_path(name)? else {
+            return Ok(());
+        };
+        let to = dest.join(&rel);
+        if let Some(dir) = to.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| UpdateError::io(dir, e))?;
+        }
+        let sha256 = write_exact(&to, name, contents, size)?;
+        files.push((rel, sha256));
+        Ok(())
+    })?;
+    for want in INSTALLED_FILES {
+        if !files.iter().any(|(p, _)| p == want) {
+            return Err(UpdateError::BadPackage(format!("no file for {want}")));
+        }
+    }
+    Ok(files)
+}
+
+fn read_up_to(r: &mut dyn Read, buf: &mut [u8]) -> std::io::Result<usize> {
     let mut n = 0;
     while n < buf.len() {
         match r.read(&mut buf[n..])? {
@@ -263,6 +348,112 @@ pub(crate) mod tests {
     #![allow(clippy::unwrap_used, reason = "tests")]
     use super::*;
     use zip::write::SimpleFileOptions;
+
+    /// A package with these files.
+    pub(crate) fn zip_of(path: &Path, files: &[(&str, &[u8])]) {
+        let mut z = zip::ZipWriter::new(File::create(path).unwrap());
+        for (name, contents) in files {
+            z.start_file(*name, SimpleFileOptions::default()).unwrap();
+            z.write_all(contents).unwrap();
+        }
+        z.finish().unwrap();
+    }
+
+    /// The files of a package as vpk lays them out, each saying `version`.
+    pub(crate) fn detent_files(version: &str) -> Vec<(String, Vec<u8>)> {
+        let mut files: Vec<(String, Vec<u8>)> = [
+            "Detent.nuspec",
+            "setup.ico",
+            "lib/app/Detent_ExecutionStub.exe",
+            "lib/app/detent-app.exe",
+            "lib/app/detent-helper.exe",
+            "lib/app/detent.exe",
+            "lib/app/sq.version",
+        ]
+        .iter()
+        .map(|n| ((*n).to_owned(), format!("MZ {n} {version}").into_bytes()))
+        .collect();
+        // The same in every version.
+        files.push(("lib/app/LICENSE.txt".into(), b"GPL".to_vec()));
+        files.push(("lib/app/licenses/OFL.txt".into(), b"OFL".to_vec()));
+        files.push(("lib/app/Squirrel.exe".into(), b"MZ updater".to_vec()));
+        files
+    }
+
+    pub(crate) fn detent_pkg(path: &Path, files: &[(String, Vec<u8>)]) {
+        let files: Vec<(&str, &[u8])> = files
+            .iter()
+            .map(|(n, c)| (n.as_str(), c.as_slice()))
+            .collect();
+        zip_of(path, &files);
+    }
+
+    #[test]
+    fn unpacks_as_the_msi_lays_files_out() {
+        let d = tmp("unpack");
+        let pkg = d.join("p.nupkg");
+        detent_pkg(&pkg, &detent_files("1"));
+        let mut files = unpack(&pkg, &d.join("x")).unwrap();
+        files.sort();
+        let names: Vec<&str> = files.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "Detent.exe",
+                "Update.exe",
+                "current/LICENSE.txt",
+                "current/detent-app.exe",
+                "current/detent-helper.exe",
+                "current/detent.exe",
+                "current/licenses/OFL.txt",
+                "current/sq.version",
+            ]
+        );
+        for (name, sha) in &files {
+            assert_eq!(sha256_file(&d.join("x").join(name)).unwrap().0, *sha);
+        }
+        assert_eq!(
+            std::fs::read(d.join("x/Update.exe")).unwrap(),
+            b"MZ updater"
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn unpack_refuses_other_layouts() {
+        let d = tmp("layout");
+        let pkg = d.join("p.nupkg");
+        // Anything missing.
+        for skip in 0..detent_files("1").len() {
+            let mut files = detent_files("1");
+            let (gone, _) = files.remove(skip);
+            detent_pkg(&pkg, &files);
+            let dest = d.join(format!("x{skip}"));
+            let needed = gone.starts_with(APP_PREFIX)
+                && !gone.contains("icense")
+                && !gone.contains("LICENSE");
+            assert_eq!(unpack(&pkg, &dest).is_err(), needed, "{gone}");
+        }
+        for extra in [
+            "lib/app/../../../evil.dll",
+            "lib/app/x.dll:ads",
+            "lib/app/Other_ExecutionStub.exe",
+            "lib/app/DETENT.EXE",
+            "C:/evil.dll",
+        ] {
+            let mut files = detent_files("1");
+            files.push((extra.to_owned(), b"MZ".to_vec()));
+            detent_pkg(&pkg, &files);
+            let r = unpack(&pkg, &d.join("bad"));
+            assert!(
+                matches!(r, Err(UpdateError::BadPackage(_))),
+                "{extra}: {r:?}"
+            );
+            assert!(!d.join("evil.dll").exists());
+            let _ = std::fs::remove_dir_all(d.join("bad"));
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
 
     /// A fake package: the required exes, a dll, an MZ file with a text name
     /// and a plain file.

@@ -9,7 +9,7 @@
 //!
 //! The rule for an update as a whole is in [`crate::policy`]. This module
 //! decides only its last step: **if this build pins a publisher**
-//! (`trust.rs`), every executable in the package, and `Update.exe`, must
+//! (`trust.rs`), every executable in the package must
 //! carry a valid Authenticode signature from it, whatever else vouches for
 //! the release. While no publisher is pinned (no code-signing certificate
 //! exists yet), [`PublisherPolicy::requires_authenticode`] is false and

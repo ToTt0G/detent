@@ -9,8 +9,8 @@
 //!
 //! In both cases the update must be **strictly newer** than the installed
 //! version ([`crate::feed::is_newer`]), and **once a publisher is pinned**
-//! (`trust.rs`) every executable in the package, and `Update.exe`, must
-//! carry its Authenticode signature ([`PublisherPolicy`]).
+//! (`trust.rs`) every executable in the package must carry its Authenticode
+//! signature ([`PublisherPolicy`]).
 //!
 //! The elevated helper never takes these facts from the app: with GitHub
 //! trust it gets only a version and a package path, asks GitHub itself, and

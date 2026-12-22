@@ -269,9 +269,6 @@ fn check_download_and_stage() {
     let staged = w.helper(&req, &trust, "1.0.0", "staging").unwrap();
     assert_eq!(staged.release.version.to_string(), "1.1.0");
     assert_eq!(staged.feed_timestamp, Some(100));
-    let (pkg, ts) =
-        apply::recheck_staged(&w.dir.join("staging"), &trust, &v("1.0.0"), 100).unwrap();
-    assert_eq!((pkg, ts), (staged.package, Some(100)));
     // A newer timestamp watermark refuses the older feed.
     let staging = w.dir.join("staging-old");
     assert!(matches!(
@@ -488,7 +485,7 @@ fn github_trust_check_download_and_helper() {
     assert!(ready.feed.is_none(), "no feed or signature is kept");
 
     // The helper gets a version and a path, asks GitHub itself, and checks
-    // its own copy; the staged step re-checks that copy.
+    // its own copy.
     let req = request(&ready);
     assert_eq!(
         req.to_args().len(),
@@ -501,19 +498,33 @@ fn github_trust_check_download_and_helper() {
     assert_eq!(staged.release.version.to_string(), "1.1.0");
     assert!(staged.package.starts_with(w.dir.join("staging")));
     assert_eq!(staged.feed_timestamp, None);
-    let dir = w.dir.join("staging");
-    assert_eq!(
-        apply::recheck_staged(&dir, &trust, &v("1.0.0"), 0).unwrap(),
-        (staged.package.clone(), None)
-    );
-    // The staged copy changed after the check: refused.
-    let mut bytes = std::fs::read(&staged.package).unwrap();
-    bytes[0] ^= 1;
-    std::fs::write(&staged.package, bytes).unwrap();
-    assert!(matches!(
-        apply::recheck_staged(&dir, &trust, &v("1.0.0"), 0),
-        Err(UpdateError::PackageMismatch(_))
-    ));
+}
+
+/// After a refused update Detent checks again: a good package that is still
+/// there is used, a damaged one is downloaded again.
+#[test]
+fn only_a_missing_or_damaged_package_is_downloaded() {
+    let mut w = World::new("again");
+    w.publish("1.1.0", &feed::trusted_comment("win", 100));
+    let u = w.github_updater();
+    let Check::Available(offer) = u.check().unwrap() else {
+        panic!("expected an installable update")
+    };
+    let ready = u.download(&offer, &mut |_, _| {}).unwrap();
+    let good = std::fs::read(&ready.package).unwrap();
+
+    std::fs::write(&ready.package, b"damaged").unwrap();
+    assert_eq!(u.download(&offer, &mut |_, _| {}).unwrap(), ready);
+    assert_eq!(std::fs::read(&ready.package).unwrap(), good);
+
+    // GitHub no longer has it: only the copy that is there will do.
+    w.files.retain(|url, _| !url.ends_with(".nupkg"));
+    let offline = w.github_updater();
+    let mut last = 0;
+    let again = offline.download(&offer, &mut |done, _| last = done);
+    assert_eq!((again.unwrap(), last), (ready.clone(), offer.release.size));
+    std::fs::write(&ready.package, b"damaged").unwrap();
+    assert!(offline.download(&offer, &mut |_, _| {}).is_err());
 }
 
 #[test]
