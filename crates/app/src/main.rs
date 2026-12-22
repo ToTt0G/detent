@@ -13,7 +13,8 @@
 //! - `--state <name>`: open on a still of one screen, with fake data unless
 //!   `--real` is given (the prototype's hash states: idle, scanning,
 //!   results, detail, installing, queue, done, restart, error, uptodate,
-//!   settings, history, appupdate, list, group, skip).
+//!   settings, history, appupdate, list, group, skip; and Settings' update
+//!   button: settings-uptodate, settings-get, settings-update).
 //! - `--real`: this PC even with `--state`.
 //! - `--reduced-motion`: behave as if Windows asked for reduced motion.
 //! - `--theme=light|dark`: use that scheme instead of following the OS.
@@ -83,7 +84,9 @@ detent-app [options]: Detent's desktop app (this PC by default on Windows)
                                unless --real): idle, scanning, results,
                                detail, installing, queue, done, restart,
                                error, uptodate, settings, history,
-                               appupdate, list, group, skip
+                               appupdate, list, group, skip,
+                               settings-uptodate, settings-get,
+                               settings-update
   --real                       this PC even with --state
   --reduced-motion             behave as if Windows asked for less motion
   --theme=light|dark           instead of following Windows

@@ -9,7 +9,7 @@ use gpui::{
 };
 
 use crate::{
-    app::{AppUpdate, DetentApp, Panel, Timer},
+    app::{DetentApp, Panel, Timer},
     geom,
     icons::{Icon, icon},
     model::Mode,
@@ -131,7 +131,7 @@ impl DetentApp {
     ) -> impl IntoElement + use<> {
         let t = self.theme;
         let open = self.panel == Some(p);
-        let ready = p == Panel::Settings && matches!(self.app_update, AppUpdate::Ready(_));
+        let ready = p == Panel::Settings && self.app_update.waiting();
         let label = if open {
             "Back".to_owned()
         } else if ready {

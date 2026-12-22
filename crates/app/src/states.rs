@@ -12,7 +12,7 @@ use detent_core::{
 };
 
 use crate::{
-    app::{AppUpdate, DetentApp, Panel},
+    app::{AppUpdate, DetentApp, Panel, UpdateCheck},
     geom::{self, Key, Level},
     model::{Mode, St},
 };
@@ -36,11 +36,17 @@ pub(crate) enum DevState {
     List,
     Group,
     Skip,
+    /// Settings after "Check for updates" found nothing.
+    SettingsUpToDate,
+    /// Settings with a newer release this build can only link to.
+    SettingsGet,
+    /// Settings with an update ready to apply.
+    SettingsUpdate,
 }
 
 impl DevState {
     /// Every state, in the prototype's order.
-    pub(crate) const ALL: [Self; 16] = [
+    pub(crate) const ALL: [Self; 19] = [
         Self::Idle,
         Self::Scanning,
         Self::Results,
@@ -57,6 +63,9 @@ impl DevState {
         Self::List,
         Self::Group,
         Self::Skip,
+        Self::SettingsUpToDate,
+        Self::SettingsGet,
+        Self::SettingsUpdate,
     ];
 
     /// The prototype's hash name.
@@ -78,6 +87,9 @@ impl DevState {
             Self::List => "list",
             Self::Group => "group",
             Self::Skip => "skip",
+            Self::SettingsUpToDate => "settings-uptodate",
+            Self::SettingsGet => "settings-get",
+            Self::SettingsUpdate => "settings-update",
         }
     }
 
@@ -158,6 +170,10 @@ impl DetentApp {
                 }
             }
             DevState::Settings => self.open_panel(Some(Panel::Settings), None),
+            DevState::SettingsUpToDate | DevState::SettingsGet | DevState::SettingsUpdate => {
+                self.set_update_still(s);
+                self.open_panel(Some(Panel::Settings), None);
+            }
             DevState::List => self.open_panel(Some(Panel::List), None),
             DevState::Installing => {
                 self.m.mode = Mode::Working;
@@ -264,6 +280,24 @@ impl DetentApp {
             | DevState::UpToDate
             | DevState::AppUpdate => {}
         }
+    }
+
+    /// Settings' update button as one of the `settings-*` stills shows it.
+    fn set_update_still(&mut self, s: DevState) {
+        let v = self
+            .backend
+            .app_update_after()
+            .map_or("0.2.2", |(_, v)| v)
+            .to_owned();
+        match s {
+            DevState::SettingsGet => {
+                let page = format!("{}/v{v}", detent_update::latest::RELEASE_PAGE_BASE);
+                self.app_update = AppUpdate::Get { version: v, page };
+            }
+            DevState::SettingsUpdate => self.app_update = AppUpdate::Ready(v),
+            _ => self.update_check = UpdateCheck::UpToDate,
+        }
+        self.update_dot_at = -10.0;
     }
 
     fn fill(&mut self, i: usize, dl: f32, fill: f32, st: St) {

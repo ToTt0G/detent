@@ -156,6 +156,38 @@ fn fake_config() -> FakeConfig {
 const DAY: u64 = 86_400;
 
 /// Runs blocking `f` on a thread of its own; the future resolves with its result.
+/// Which app-update check (SPEC §8.11).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CheckKind {
+    /// The quiet daily one: only when due and the switch is on.
+    Daily { enabled: bool },
+    /// "Check for updates": now, whatever the schedule and the switch say.
+    Manual,
+}
+
+impl CheckKind {
+    /// Does this check go ahead? `due(enabled)` is the updater's once-a-day
+    /// schedule; a click never asks it.
+    pub(crate) fn goes_ahead(self, due: impl FnOnce(bool) -> bool) -> bool {
+        match self {
+            Self::Manual => true,
+            Self::Daily { enabled } => due(enabled),
+        }
+    }
+}
+
+/// What an app-update check found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum UpdateFound {
+    /// Nothing newer (or the daily check wasn't due).
+    Nothing,
+    /// Downloaded and verified: "Update to {version}".
+    Ready(String),
+    /// Newer, but this build can't verify or install it: "Get {version}"
+    /// opens `page`.
+    Get { version: String, page: String },
+}
+
 fn on_thread<T: Send + 'static>(
     name: &str,
     f: impl FnOnce() -> T + Send + 'static,
@@ -867,55 +899,70 @@ impl Backend {
     /// the dot can be seen. `None` for the real PC (see [`Backend::check_app_update`]).
     pub(crate) fn app_update_after(&self) -> Option<(Duration, &'static str)> {
         match self.imp {
-            Imp::Fake(_) => Some((Duration::from_secs(9), "1.5.0")),
+            Imp::Fake(_) => Some((Duration::from_secs(9), "0.2.2")),
             Imp::Real(_) => None,
         }
     }
 
-    /// The real PC's daily app-update check: when due (and `enabled`), checks
-    /// the signed feed and downloads and verifies a newer release quietly.
-    /// Resolves to its version once it is ready to apply. Errors are logged
-    /// and never shown; the next check tries again.
-    pub(crate) fn check_app_update(&self, enabled: bool) -> BoxFuture<'static, Option<String>> {
+    /// Checks for a newer Detent: the daily check (only when due and
+    /// `enabled`, the user's "Auto-update app") or a person's "Check for
+    /// updates" click (always). A newer release this build can install is
+    /// downloaded and verified quietly first. The fake finds nothing (its
+    /// update comes from [`Backend::app_update_after`]). Errors are logged;
+    /// only the click shows them ("Couldn't check").
+    pub(crate) fn check_app_update(
+        &self,
+        kind: CheckKind,
+    ) -> BoxFuture<'static, Result<UpdateFound, String>> {
         let Imp::Real(r) = &self.imp else {
-            return futures::future::ready(None).boxed();
+            return async move {
+                if kind == CheckKind::Manual {
+                    futures_timer::Delay::new(Duration::from_millis(1200)).await;
+                }
+                Ok(UpdateFound::Nothing)
+            }
+            .boxed();
         };
         if let Ok(slot) = r.update.lock()
             && let Some(ready) = slot.as_ref()
         {
-            return futures::future::ready(Some(ready.release.version.to_string())).boxed();
+            let v = ready.release.version.to_string();
+            return futures::future::ready(Ok(UpdateFound::Ready(v))).boxed();
         }
         let slot = r.update.clone();
         on_thread("detent-app-update", move || {
             let updater = detent_update::Updater::new(detent_update::Config::installed());
-            if !updater.due(enabled) {
-                return None;
+            if !kind.goes_ahead(|enabled| updater.due(enabled)) {
+                return Ok(UpdateFound::Nothing);
             }
-            let offer = match updater.check() {
-                Ok(detent_update::Check::Available(o)) => o,
-                Ok(detent_update::Check::UpToDate | detent_update::Check::Manual(_)) => {
-                    return None;
+            let found = match updater.check() {
+                Ok(detent_update::Check::UpToDate) => return Ok(UpdateFound::Nothing),
+                Ok(detent_update::Check::Manual(latest)) => {
+                    return Ok(UpdateFound::Get {
+                        version: latest.version.to_string(),
+                        page: latest.page_url(),
+                    });
                 }
-                Err(e) => {
-                    eprintln!("detent-app: update check: {e}");
-                    return None;
-                }
+                Ok(detent_update::Check::Available(offer)) => updater
+                    .download(&offer, &mut |_, _| {})
+                    .map_err(|e| format!("update download: {e}")),
+                Err(e) => Err(format!("update check: {e}")),
             };
-            match updater.download(&offer, &mut |_, _| {}) {
+            match found {
                 Ok(ready) => {
                     let v = ready.release.version.to_string();
                     if let Ok(mut s) = slot.lock() {
                         *s = Some(ready);
                     }
-                    Some(v)
+                    Ok(UpdateFound::Ready(v))
                 }
                 Err(e) => {
-                    eprintln!("detent-app: update download: {e}");
-                    None
+                    eprintln!("detent-app: {e}");
+                    Err(e)
                 }
             }
         })
-        .map(Option::flatten)
+        .map(|r| r.unwrap_or_else(|| Err("update check: no thread".into())))
         .boxed()
     }
 
@@ -1115,6 +1162,23 @@ mod tests {
     #[test]
     fn notifications_use_the_shortcuts_app_id() {
         assert_eq!(desktop::APP_USER_MODEL_ID, detent_update::APP_USER_MODEL_ID);
+    }
+
+    #[test]
+    fn a_click_ignores_the_schedule_and_the_switch() {
+        let never_due = |_: bool| false;
+        assert!(CheckKind::Manual.goes_ahead(never_due));
+        assert!(!CheckKind::Daily { enabled: true }.goes_ahead(never_due));
+        // The switch reaches the schedule, which says no when it is off.
+        assert!(!CheckKind::Daily { enabled: false }.goes_ahead(|on| on));
+        assert!(CheckKind::Daily { enabled: true }.goes_ahead(|on| on));
+    }
+
+    #[test]
+    fn the_fakes_manual_check_finds_nothing() {
+        let b = Backend::new(BackendKind::Fake(FakeSet::Prototype));
+        let r = futures::executor::block_on(b.check_app_update(CheckKind::Manual));
+        assert_eq!(r, Ok(UpdateFound::Nothing));
     }
 
     #[test]

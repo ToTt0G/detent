@@ -25,7 +25,7 @@ Title-bar buttons:
 - Toolbar tooltip: a small plate, 12/16 px text weight 500, padding 4 × 9, radius 7, at (6, 36) relative to the button. Shows after 450 ms of hover, or at once on keyboard focus. Fades in over 100 ms with a 3 px upward slide. Hidden while its panel is open.
 - While a panel is open, its toolbar button swaps its icon for a back chevron, and its accessible name becomes "Back".
 - The List button is visible only when there are drivers and the mode is results, working, error, restart or done, or while the list is open.
-- Settings shows an amber 7 px dot (2 px `bg` ring) at its top-right when an app update is ready. The dot scales in over 300 ms using `ease`.
+- Settings shows an amber 7 px dot (2 px `bg` ring) at its top-right when an app update is ready, or when a newer release exists that this build can only link to (`Get {version}`). The dot scales in over 300 ms using `ease`.
 
 ## 2. Colour tokens (bone)
 
@@ -415,7 +415,11 @@ Hash states (prototype contract): `#idle` `#scanning` `#results` `#detail` `#ins
     - `Driver server` row (see §14, Driver server).
     - `Ignored` list with ×.
     - `Back up drivers` (✓ flash for 1.8 s) and `Restore backup` (opens the backup in History).
-    - Version line: `Detent 1.4.2` plus `Update to 1.5.0` when an update is ready. Applying it shows the veil for 900 ms.
+    - Version line: `Detent 1.4.2` on the left; on the right one pill button (32 px high, radius 16, 12 px semibold, at least 136 px wide so a new label never moves the row):
+        - `Check for updates` (quiet: `wash` fill, `ink` text) checks now, whatever the once-a-day schedule and the `Auto-update app` switch say. It turns into `Checking…` (50 % opacity, not clickable), then `Up to date` or `Couldn't check` for 4 s, then back.
+        - `Update to 1.5.0` (filled: `ink`, `onink` text) when a newer release is downloaded and verified. Applying it shows the veil for 900 ms; it waits (50 % opacity) while drivers are installing.
+        - `Get 1.5.0` (filled) when a newer release exists but this build can't install it (no update-feed key compiled in): opens the release page in the browser.
+    - The daily check is quiet: no `Checking…`, no `Couldn't check`; it only ever brings the dot and `Update to` / `Get`. `Auto-update app` explains: "Updates Detent itself, never your drivers."
 
 ## 9. Interactions summary
 
@@ -472,7 +476,7 @@ Driver names, versions, sources, dates and sizes are data.
 - **Groups / categories:** `Display`, `Network`, `Audio`, `System`, `Storage`, `USB`, `Bluetooth`, `Input`, `Printers`, `Sensors`.
 - **List:** `Install all`, `Install n`, `Add all`, `Add n`, `N MB`, `N.N GB`, `<1 MB`.
 - **Undo bead (touch):** `Undo`.
-- **Settings:** `Restore point`, `Driver packs`, `Driver server`, `Pair`, `Pairing…`, `Unpair`, `Notify me about new drivers`, `Copy the pairing link, then press Pair.`, `Ignored`, `Back up drivers`, `Restore backup`, `Auto-update app`, `Detent {version}`, `Update to {version}`.
+- **Settings:** `Restore point`, `Driver packs`, `Driver server`, `Pair`, `Pairing…`, `Unpair`, `Notify me about new drivers`, `Copy the pairing link, then press Pair.`, `Ignored`, `Back up drivers`, `Restore backup`, `Auto-update app`, `Detent {version}`, `Check for updates`, `Checking…`, `Up to date`, `Couldn't check`, `Update to {version}`, `Get {version}`.
 - **History:** `Today`, `{d Mon}`, `Full backup`, `{n} drivers`, `Back to {date}`, `Roll back`, `Roll back n driver(s)?`, `Restore`, `Restore every driver?`, `Undo`, `after restart` (§14).
 
 Accessible-only strings (not visible):
@@ -483,6 +487,7 @@ Accessible-only strings (not visible):
 - `Drivers. Enter installs, Space skips or includes`
 - `{name} skipped` / `{name} included`, `Installing {name}`, `{name} failed`, `Undoing`, `Undone`, `Restart needed`, `Restarting`, `Rolled back to {date}`, `Rollback undone`
 - Settings with an update ready: `Settings, app update ready`.
+- After `Check for updates`: `Detent is up to date`, `Couldn't check for updates`, `Update to {version}`, `Get {version}`.
 
 ## 13. App icon
 

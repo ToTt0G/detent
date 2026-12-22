@@ -32,7 +32,7 @@ use gpui::{App, Context, FocusHandle, Focusable, KeyDownEvent, ScrollHandle, Tas
 
 use crate::{
     anim::{ArcAnim, LabelAnim, Seeker, Settle, Tween},
-    backend::Backend,
+    backend::{Backend, CheckKind, UpdateFound},
     geom::{self, Columns, Dims, Key, LabelPos, Layout, LayoutParams, Level, Side},
     model::{Activate, Effect, KnobAction, Mode, Model, St},
     states::DevState,
@@ -97,6 +97,8 @@ pub(crate) enum Timer {
     /// The real app's background update check (at start, then hourly; the
     /// updater itself limits real checks to one a day).
     UpdateCheck,
+    /// "Up to date" / "Couldn't check" on the update button has been seen.
+    UpdateEcho,
     /// A history "Roll back n drivers?" ask times out.
     AskExpire,
     /// Next device name in the slot while scanning.
@@ -111,8 +113,97 @@ pub(crate) enum Timer {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum AppUpdate {
     None,
+    /// Downloaded and verified: "Update to {0}".
     Ready(String),
+    /// Newer, but this build can't install it: "Get {version}" opens `page`.
+    Get {
+        version: String,
+        page: String,
+    },
     Applied(String),
+}
+
+impl AppUpdate {
+    /// Is there something for the Settings dot to point at?
+    pub(crate) fn waiting(&self) -> bool {
+        matches!(self, Self::Ready(_) | Self::Get { .. })
+    }
+}
+
+/// A "Check for updates" click's progress.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UpdateCheck {
+    Idle,
+    Checking,
+    /// Shown for [`UPDATE_ECHO_S`], then back to idle.
+    UpToDate,
+    /// Shown for [`UPDATE_ECHO_S`], then back to idle.
+    Failed,
+}
+
+/// How long "Up to date" / "Couldn't check" stay on the button.
+pub(crate) const UPDATE_ECHO_S: f64 = 4.0;
+
+/// What the update button in Settings shows and does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum UpdateButton {
+    Check,
+    Checking,
+    UpToDate,
+    Failed,
+    /// Open the release page.
+    Get(String),
+    /// Apply the downloaded update.
+    Update(String),
+}
+
+impl UpdateButton {
+    /// The button for this state: a waiting update wins over a check's echo.
+    pub(crate) fn of(update: &AppUpdate, check: UpdateCheck) -> Self {
+        match (update, check) {
+            (AppUpdate::Ready(v), _) => Self::Update(v.clone()),
+            (AppUpdate::Get { version, .. }, _) => Self::Get(version.clone()),
+            (_, UpdateCheck::Idle) => Self::Check,
+            (_, UpdateCheck::Checking) => Self::Checking,
+            (_, UpdateCheck::UpToDate) => Self::UpToDate,
+            (_, UpdateCheck::Failed) => Self::Failed,
+        }
+    }
+
+    pub(crate) fn label(&self) -> String {
+        match self {
+            Self::Check => "Check for updates".into(),
+            Self::Checking => "Checking\u{2026}".into(),
+            Self::UpToDate => "Up to date".into(),
+            Self::Failed => "Couldn't check".into(),
+            Self::Get(v) => format!("Get {v}"),
+            Self::Update(v) => format!("Update to {v}"),
+        }
+    }
+
+    /// Filled (ink) for an action that leads somewhere new; quiet otherwise.
+    pub(crate) fn strong(&self) -> bool {
+        matches!(self, Self::Get(_) | Self::Update(_))
+    }
+}
+
+/// Where a check's result leaves the update state: (button progress, new
+/// update if any). A manual check echoes its outcome; the daily one is quiet
+/// and only ever adds an update.
+pub(crate) fn after_check(
+    kind: CheckKind,
+    found: Result<UpdateFound, String>,
+) -> (UpdateCheck, Option<AppUpdate>) {
+    let manual = kind == CheckKind::Manual;
+    match found {
+        Ok(UpdateFound::Ready(v)) => (UpdateCheck::Idle, Some(AppUpdate::Ready(v))),
+        Ok(UpdateFound::Get { version, page }) => {
+            (UpdateCheck::Idle, Some(AppUpdate::Get { version, page }))
+        }
+        Ok(UpdateFound::Nothing) if manual => (UpdateCheck::UpToDate, None),
+        Err(_) if manual => (UpdateCheck::Failed, None),
+        Ok(UpdateFound::Nothing) | Err(_) => (UpdateCheck::Idle, None),
+    }
 }
 
 /// Focus handles of the fixed controls.
@@ -315,6 +406,7 @@ pub(crate) struct DetentApp {
     /// Why the last driver-server action did not happen.
     pub server_note: Option<String>,
     pub app_update: AppUpdate,
+    pub update_check: UpdateCheck,
     pub update_dot_at: f64,
     pub version: String,
     pub tip: Option<(usize, f64)>,
@@ -500,6 +592,7 @@ impl DetentApp {
             server_busy: false,
             server_note: None,
             app_update: AppUpdate::None,
+            update_check: UpdateCheck::Idle,
             update_dot_at: -10.0,
             version: env!("CARGO_PKG_VERSION").to_owned(),
             tip: None,
@@ -626,7 +719,20 @@ impl DetentApp {
             }
             Timer::UpdateCheck => {
                 self.at(3600.0, Timer::UpdateCheck);
-                self.check_app_update(cx);
+                self.check_app_update(
+                    CheckKind::Daily {
+                        enabled: self.settings.auto_update,
+                    },
+                    cx,
+                );
+            }
+            Timer::UpdateEcho => {
+                if matches!(
+                    self.update_check,
+                    UpdateCheck::UpToDate | UpdateCheck::Failed
+                ) {
+                    self.update_check = UpdateCheck::Idle;
+                }
             }
             Timer::AskExpire => self.hist_ask = None,
             Timer::ScanName => self.next_scan_name(),
@@ -766,29 +872,61 @@ impl DetentApp {
 
     /// An app update is ready: the dot on Settings scales in.
     fn app_update_ready(&mut self, v: String) {
-        self.app_update = AppUpdate::Ready(v);
+        self.app_update_found(AppUpdate::Ready(v));
+    }
+
+    /// An update is ready, or one this build can only link to: the dot on
+    /// Settings scales in.
+    fn app_update_found(&mut self, u: AppUpdate) {
+        self.app_update = u;
         self.update_dot_at = self.now;
         self.hold(0.3);
     }
 
-    /// The real app's quiet update check (SPEC §8.11: never interrupts).
-    fn check_app_update(&mut self, cx: &mut Context<'_, Self>) {
-        if !matches!(self.app_update, AppUpdate::None) {
+    /// Checks for an app update: the quiet daily check (SPEC §8.11: never
+    /// interrupts) or a "Check for updates" click, which ignores the
+    /// schedule and the switch and says how it went.
+    pub(crate) fn check_app_update(&mut self, kind: CheckKind, cx: &mut Context<'_, Self>) {
+        if self.app_update.waiting() || self.update_check == UpdateCheck::Checking {
             return;
         }
-        let f = self.backend.check_app_update(self.settings.auto_update);
+        if kind == CheckKind::Manual {
+            self.update_check = UpdateCheck::Checking;
+        }
+        let f = self.backend.check_app_update(kind);
         cx.spawn(async move |this, cx| {
-            if let Some(v) = f.await {
-                let _ = this.update(cx, |app, cx| {
-                    app.sync();
-                    if app.app_update == AppUpdate::None {
-                        app.app_update_ready(v);
-                        cx.notify();
+            let found = f.await;
+            let _ = this.update(cx, |app, cx| {
+                app.sync();
+                let (check, update) = after_check(kind, found);
+                if kind == CheckKind::Manual {
+                    app.update_check = check;
+                    let said = match &update {
+                        Some(u) => UpdateButton::of(u, check).label(),
+                        None if check == UpdateCheck::UpToDate => "Detent is up to date".into(),
+                        None => "Couldn't check for updates".into(),
+                    };
+                    app.say(said);
+                    if update.is_none() {
+                        app.at(UPDATE_ECHO_S, Timer::UpdateEcho);
                     }
-                });
-            }
+                }
+                if let Some(u) = update
+                    && !app.app_update.waiting()
+                {
+                    app.app_update_found(u);
+                }
+                cx.notify();
+            });
         })
         .detach();
+    }
+
+    /// "Get {version}": this build can't install it, so open its page.
+    pub(crate) fn get_update(&self, cx: &App) {
+        if let AppUpdate::Get { page, .. } = &self.app_update {
+            cx.open_url(page);
+        }
     }
 
     /// The settings changed in the panel: keep them (the real app writes
@@ -2679,5 +2817,78 @@ mod tests {
         );
         // Drivers without a target never merge with each other.
         assert_eq!(undo_groups(vec![(1, None), (0, None)]).len(), 2);
+    }
+
+    #[test]
+    fn update_button_states() {
+        use UpdateCheck as C;
+        let none = AppUpdate::None;
+        assert_eq!(
+            UpdateButton::of(&none, C::Idle).label(),
+            "Check for updates"
+        );
+        assert_eq!(
+            UpdateButton::of(&none, C::Checking).label(),
+            "Checking\u{2026}"
+        );
+        assert_eq!(UpdateButton::of(&none, C::UpToDate).label(), "Up to date");
+        assert_eq!(UpdateButton::of(&none, C::Failed).label(), "Couldn't check");
+        let ready = AppUpdate::Ready("0.2.2".into());
+        let get = AppUpdate::Get {
+            version: "0.2.2".into(),
+            page: "https://github.com/ToTt0G/detent/releases/tag/v0.2.2".into(),
+        };
+        for c in [C::Idle, C::Checking, C::UpToDate, C::Failed] {
+            assert_eq!(UpdateButton::of(&ready, c).label(), "Update to 0.2.2");
+            assert_eq!(UpdateButton::of(&get, c).label(), "Get 0.2.2");
+        }
+        assert!(UpdateButton::of(&get, C::Idle).strong());
+        assert!(!UpdateButton::of(&none, C::Idle).strong());
+        // After applying (the fake), the button checks again.
+        let applied = AppUpdate::Applied("0.2.2".into());
+        assert_eq!(UpdateButton::of(&applied, C::Idle), UpdateButton::Check);
+        assert!(ready.waiting() && get.waiting() && !none.waiting() && !applied.waiting());
+    }
+
+    #[test]
+    fn a_manual_check_echoes_and_the_daily_one_stays_quiet() {
+        let manual = CheckKind::Manual;
+        let daily = CheckKind::Daily { enabled: true };
+        assert_eq!(
+            after_check(manual, Ok(UpdateFound::Nothing)),
+            (UpdateCheck::UpToDate, None)
+        );
+        assert_eq!(
+            after_check(manual, Err("offline".into())),
+            (UpdateCheck::Failed, None)
+        );
+        assert_eq!(
+            after_check(daily, Ok(UpdateFound::Nothing)),
+            (UpdateCheck::Idle, None)
+        );
+        assert_eq!(
+            after_check(daily, Err("offline".into())),
+            (UpdateCheck::Idle, None)
+        );
+        for kind in [manual, daily] {
+            assert_eq!(
+                after_check(kind, Ok(UpdateFound::Ready("0.2.2".into()))),
+                (UpdateCheck::Idle, Some(AppUpdate::Ready("0.2.2".into())))
+            );
+            let get = UpdateFound::Get {
+                version: "0.2.2".into(),
+                page: "p".into(),
+            };
+            assert_eq!(
+                after_check(kind, Ok(get)),
+                (
+                    UpdateCheck::Idle,
+                    Some(AppUpdate::Get {
+                        version: "0.2.2".into(),
+                        page: "p".into()
+                    })
+                )
+            );
+        }
     }
 }

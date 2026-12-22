@@ -12,7 +12,8 @@ use gpui::{
 };
 
 use crate::{
-    app::{DetentApp, HistKey, ListKey, Panel, Timer},
+    app::{DetentApp, HistKey, ListKey, Panel, Timer, UpdateButton},
+    backend::CheckKind,
     fonts, geom,
     icons::{Icon, chevron, icon},
     model::{Mode, St},
@@ -465,10 +466,15 @@ impl DetentApp {
         );
         col = col.child(sw(self, "Auto-update app", self.settings.auto_update, cx));
         let ver = format!("Detent {}", self.version);
-        let ready = match &self.app_update {
-            crate::app::AppUpdate::Ready(v) => Some(v.clone()),
-            _ => None,
+        let button = UpdateButton::of(&self.app_update, self.update_check);
+        let label: SharedString = button.label().into();
+        // Applying waits for the helper; checking waits for the check.
+        let waiting = match button {
+            UpdateButton::Update(_) => !self.helper_free(),
+            UpdateButton::Checking => true,
+            _ => false,
         };
+        let strong = button.strong();
         let fu = self.focusable("update", cx);
         col.child(
             div()
@@ -483,27 +489,48 @@ impl DetentApp {
                 .text_size(px(12.0))
                 .text_color(t.p_mute)
                 .child(ver)
-                .when_some(ready, |e, v| {
-                    e.child(
-                        div()
-                            .id("appupdate")
-                            .role(Role::Button)
-                            .aria_label(format!("Update to {v}"))
-                            .track_focus(&fu)
-                            .h(px(32.0))
-                            .px(px(14.0))
-                            .rounded(px(16.0))
-                            .bg(t.p_ink)
-                            .text_color(t.p_onink)
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .flex()
-                            .items_center()
-                            .cursor_pointer()
-                            .opacity(if self.helper_free() { 1.0 } else { 0.5 })
-                            .child(format!("Update to {v}"))
-                            .on_click(cx.listener(|this, _, _, cx| this.apply_update(cx))),
-                    )
-                }),
+                .child(
+                    div()
+                        .id("appupdate")
+                        .role(Role::Button)
+                        .aria_label(label.clone())
+                        .track_focus(&fu)
+                        .flex_none()
+                        // Wide enough for every label, so the row never jumps.
+                        .min_w(px(136.0))
+                        .h(px(32.0))
+                        .px(px(14.0))
+                        .rounded(px(16.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .map(|e| {
+                            if strong {
+                                e.bg(t.p_ink).text_color(t.p_onink)
+                            } else {
+                                e.bg(t.p_wash)
+                                    .text_color(t.p_ink)
+                                    .hover(|s| s.bg(gpui::hsla(0.0, 0.0, 0.5, 0.2)))
+                            }
+                        })
+                        .when(!waiting, gpui::Styled::cursor_pointer)
+                        .opacity(if waiting { 0.5 } else { 1.0 })
+                        .child(label)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            match &button {
+                                UpdateButton::Update(_) => this.apply_update(cx),
+                                UpdateButton::Get(_) => this.get_update(cx),
+                                UpdateButton::Checking => {}
+                                UpdateButton::Check
+                                | UpdateButton::UpToDate
+                                | UpdateButton::Failed => {
+                                    this.check_app_update(CheckKind::Manual, cx);
+                                }
+                            }
+                            cx.notify();
+                        })),
+                ),
         )
     }
 
@@ -1775,6 +1802,7 @@ fn explanation(name: &str) -> Option<&'static str> {
             "Checks your driver server at sign-in and every 4 hours, and tells you \
              when something is new. Never installs by itself."
         }
+        "Auto-update app" => "Updates Detent itself, never your drivers.",
         "Back up drivers" => "Saves a copy of the drivers installed now.",
         "Restore backup" => "Opens the newest backup in History.",
         _ => return None,
