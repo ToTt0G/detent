@@ -148,6 +148,10 @@ if (Test-Path $st) {
         } else { Check "nupkg present" $false "" }
     } else { Check "feed files present" $false "" }
     SelfTest "velopack hook recognised" $true @("hook", "--veloapp-install")
+    # The elevated helper's GitHub check (no feed key), with its own HTTPS
+    # (no proxy, compiled-in roots), against the real v0.2.1 release: needs
+    # the network, reads only.
+    SelfTest "github: v0.2.1 checks out through the helper's HTTPS" $true @("github", "0.2.1")
     # How the elevated helper opens the files the app names (apply.rs
     # open_input_file): a plain local file opens; a pipe, UNC, device, a
     # path with '..' or a stream does not. Nothing is written.

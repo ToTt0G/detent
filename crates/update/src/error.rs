@@ -31,8 +31,21 @@ pub enum UpdateError {
     /// The feed is signed but its content is not what we expect.
     #[error("the update feed is malformed: {0}")]
     BadFeed(String),
-    /// The package does not match the size or SHA-256 in the signed feed.
-    #[error("the downloaded package does not match the signed feed: {0}")]
+    /// GitHub's answer about a release doesn't vouch for it (no-key builds:
+    /// a draft, a digest missing or different, sizes that disagree, a file
+    /// from elsewhere, no package for this app).
+    #[error("the release on GitHub does not check out: {0}")]
+    GitHubRelease(String),
+    /// The helper could not ask GitHub about the release (offline, GitHub
+    /// down or rate-limited). The detail is for logs; the message is what a
+    /// person sees.
+    #[error("Couldn't check the update with GitHub, so nothing was changed.")]
+    GitHubUnreachable(String),
+    /// The update is not newer than the installed version.
+    #[error("{offered} is not newer than the installed {installed}")]
+    NotNewer { offered: String, installed: String },
+    /// The package does not match the size or SHA-256 its release names.
+    #[error("the downloaded package does not match its release: {0}")]
     PackageMismatch(String),
     /// A file in the package is not Authenticode-signed by our publisher.
     #[error("{file}: publisher check failed: {reason}")]

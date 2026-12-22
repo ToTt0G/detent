@@ -2,15 +2,15 @@
 //! token. Pre-releases count (Detent's releases are all marked pre-release
 //! for now), drafts never do.
 //!
-//! The answer is **only a hint** of where to look: it names a version, and
-//! the update itself comes from that release's signed feed, which decides
-//! (see [`crate::Updater::check`]). A forged or garbled list can at worst
-//! point at a feed that fails verification, or hide a release for a while.
+//! With a feed key, the answer is **only a hint** of where to look: it names
+//! a version, and that release's signed feed decides. With GitHub trust
+//! ([`crate::policy`]) the chosen entry is also GitHub's word on that
+//! release's files and their digests ([`crate::github::verify_release`]);
+//! the elevated helper asks GitHub again itself.
 
 use semver::Version;
-use serde::Deserialize;
 
-use crate::{UpdateError, feed::is_newer};
+use crate::{UpdateError, feed::is_newer, github::ApiRelease};
 
 /// The release list (newest first; ten is plenty to skip a few drafts).
 pub const RELEASES_API_URL: &str =
@@ -20,32 +20,36 @@ pub const RELEASE_PAGE_BASE: &str = "https://github.com/ToTt0G/detent/releases/t
 /// Ten releases are ~200 KiB of JSON; anything over this is refused.
 pub const MAX_LIST_BYTES: u64 = 1024 * 1024;
 
-#[derive(Debug, Deserialize)]
-struct RawRelease {
-    #[serde(default)]
-    tag_name: String,
-    #[serde(default)]
-    draft: bool,
+/// The release a list names as the update.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Listed {
+    pub version: Version,
+    pub release: ApiRelease,
 }
 
 /// The newest release in `list` (the API's JSON) that is an update for
 /// `current`: not a draft, tagged exactly `v<semver>`, and [`is_newer`].
 /// `None` when there is none; an error when `list` is not a release list.
-pub fn newest_release(list: &[u8], current: &Version) -> Result<Option<Version>, UpdateError> {
+pub fn newest_release(list: &[u8], current: &Version) -> Result<Option<Listed>, UpdateError> {
     if list.len() as u64 > MAX_LIST_BYTES {
         return Err(UpdateError::TooLarge {
             what: "release list",
             limit: MAX_LIST_BYTES,
         });
     }
-    let raw: Vec<RawRelease> =
+    let raw: Vec<ApiRelease> =
         serde_json::from_slice(list).map_err(|e| UpdateError::BadReleaseList(e.to_string()))?;
     Ok(raw
-        .iter()
+        .into_iter()
         .filter(|r| !r.draft)
-        .filter_map(|r| tag_version(&r.tag_name))
-        .filter(|v| is_newer(v, current))
-        .max())
+        .filter_map(|r| {
+            tag_version(&r.tag_name).map(|version| Listed {
+                version,
+                release: r,
+            })
+        })
+        .filter(|l| is_newer(&l.version, current))
+        .max_by(|a, b| a.version.cmp(&b.version)))
 }
 
 /// `v1.2.3` → 1.2.3. Only canonical tags: whatever we build URLs from must
@@ -67,6 +71,10 @@ mod tests {
 
     fn v(s: &str) -> Version {
         Version::parse(s).unwrap()
+    }
+
+    fn newest_release(list: &[u8], current: &Version) -> Result<Option<Version>, UpdateError> {
+        super::newest_release(list, current).map(|l| l.map(|l| l.version))
     }
 
     fn list(items: &[(&str, bool, bool)]) -> Vec<u8> {

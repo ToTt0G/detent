@@ -1,8 +1,10 @@
-# Detent release feed public key(s), minisign format. Every release feed
-# (releases.win.json) must carry a .minisig made with the matching secret key.
+# Detent release feed public key(s), minisign format. When a key is listed,
+# every release feed (releases.win.json) must carry a .minisig made with the
+# matching secret key.
 #
-# NOT GENERATED YET: until the key ceremony in docs/RELEASING.md is done,
-# release builds trust no key and install no update; they only point at the
-# release page. Pasting the public key line below turns self-update on.
+# OPTIONAL, and empty today: with no key here, release builds trust the
+# project's own GitHub releases (crates/update/src/policy.rs). Pasting the
+# public key line from the key ceremony in docs/RELEASING.md makes every
+# update need a feed signature from that key instead.
 # Paste the contents of the ceremony's detent-feed.pub below. Up to two keys
 # may be listed during a rotation (old and new).

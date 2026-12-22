@@ -7,6 +7,7 @@
 //! update-selftest pin     <file> <subject CN> <issuer CN prefix>
 //! update-selftest feed    <releases.win.json> <.minisig> # compiled-in keys
 //! update-selftest package <nupkg> <feed> <sig> [--current X.Y.Z]
+//! update-selftest github  <X.Y.Z> [<nupkg>]              # the helper's GitHub check (no key)
 //! update-selftest hook    <arg>                          # is it a Velopack hook?
 //! update-selftest input   <path>                         # would the helper open it as an input?
 //! ```
@@ -99,6 +100,38 @@ fn main() -> ExitCode {
                 .map_err(|e| e.to_string())
             })();
             verdict("package", r)
+        }
+        "github" => {
+            let r = (|| {
+                let version = semver::Version::parse(a(1)).map_err(|e| e.to_string())?;
+                // Exactly the elevated helper's agent and check.
+                let http =
+                    detent_update::fetch::Http::elevated(detent_update::fetch::SHORT_TIMEOUT);
+                let release = detent_update::github::fetch_release(
+                    &http,
+                    &version,
+                    detent_update::CHANNEL,
+                    detent_update::PACKAGE_ID,
+                )
+                .map_err(|e| format!("{e} ({e:?})"))?;
+                if !a(2).is_empty() {
+                    detent_update::package::check_hash(Path::new(a(2)), &release)
+                        .map_err(|e| e.to_string())?;
+                }
+                Ok(format!(
+                    "{} {} sha256 {} ({} bytes){}",
+                    release.file_name,
+                    release.version,
+                    release.sha256,
+                    release.size,
+                    if a(2).is_empty() {
+                        ""
+                    } else {
+                        "; the package matches"
+                    }
+                ))
+            })();
+            verdict("github", r)
         }
         "input" => verdict(
             "input",

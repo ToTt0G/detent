@@ -109,13 +109,13 @@ pub fn check_hash(path: &Path, release: &Release) -> Result<(), UpdateError> {
     let (sha, size) = sha256_file(path)?;
     if size != release.size {
         return Err(UpdateError::PackageMismatch(format!(
-            "size {size}, feed says {}",
+            "size {size}, the release says {}",
             release.size
         )));
     }
     if sha != release.sha256 {
         return Err(UpdateError::PackageMismatch(format!(
-            "SHA-256 {sha}, feed says {}",
+            "SHA-256 {sha}, the release says {}",
             release.sha256
         )));
     }

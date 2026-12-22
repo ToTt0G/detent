@@ -5,25 +5,16 @@
 //! not a certificate, because Artifact Signing certificates rotate every few
 //! days. A list of leaf thumbprints can pin long-lived certificates too.
 //!
-//! ## The trust rule for an update (the only place it is decided)
+//! ## Its part in the trust rule
 //!
-//! An update is installed only when **all** of these hold, in the app's
-//! pre-check and again in the elevated helper:
-//!
-//! 1. the release feed carries a valid minisign signature from a key compiled
-//!    into this binary ([`crate::feed::verify_feed`]; no key compiled in means
-//!    [`crate::UpdateError::NoFeedKey`]: nothing installs, the app only
-//!    offers the release page);
-//! 2. the package matches the size and SHA-256 in that signed feed;
-//! 3. **if this build pins a publisher** (`trust.rs`), every executable in
-//!    the package carries a valid Authenticode signature from it.
-//!
-//! While no publisher is pinned (no code-signing certificate exists yet),
-//! step 3 is not required: [`PublisherPolicy::requires_authenticode`] is
-//! false and [`PublisherPolicy::check`] accepts the file. The feed key alone
-//! then decides what the helper runs as administrator (THREAT_MODEL T5).
-//! Pinning a publisher makes Authenticode mandatory again, with no other
-//! change.
+//! The rule for an update as a whole is in [`crate::policy`]. This module
+//! decides only its last step: **if this build pins a publisher**
+//! (`trust.rs`), every executable in the package, and `Update.exe`, must
+//! carry a valid Authenticode signature from it, whatever else vouches for
+//! the release. While no publisher is pinned (no code-signing certificate
+//! exists yet), [`PublisherPolicy::requires_authenticode`] is false and
+//! [`PublisherPolicy::check`] accepts the file. Pinning a publisher makes
+//! Authenticode mandatory again, with no other change.
 
 use crate::{
     UpdateError,

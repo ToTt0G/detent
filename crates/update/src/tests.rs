@@ -1,9 +1,10 @@
-//! End to end on Linux: sign a feed with a fresh (test-only) minisign key,
-//! serve the release list, the feed and a fake package from memory, and run
-//! check → download → the helper's re-verification. With no publisher pinned
-//! Authenticode is not required (the trust rule in `authenticode.rs`); with
-//! one pinned it is, and off Windows nothing passes it (scripts/win-tests/
-//! pkg.ps1 checks real signatures on Windows).
+//! End to end on Linux: serve the release list, GitHub's view of each
+//! release (with digests), the feed (signed with a fresh, test-only minisign
+//! key) and a fake package from memory, and run check → download → the
+//! helper's verification and its staged re-check, under both anchors of
+//! the rule in `policy.rs`. With no publisher pinned Authenticode is not
+//! required; with one pinned it is, and off Windows nothing passes it
+//! (scripts/win-tests/pkg.ps1 checks real signatures on Windows).
 #![allow(clippy::unwrap_used, reason = "tests")]
 
 use std::{collections::HashMap, path::PathBuf, sync::Mutex};
@@ -47,10 +48,36 @@ struct World {
     dir: PathBuf,
     keypair: minisign::KeyPair,
     files: HashMap<String, Vec<u8>>,
+    /// GitHub's API view of each published version.
+    api: HashMap<String, String>,
 }
 
 const API: &str = "https://example.test/releases";
-const BASE: &str = "https://example.test/download";
+/// The real download base: GitHub trust checks that every file comes from
+/// this repository's release downloads (nothing here touches the network).
+const BASE: &str = RELEASE_DOWNLOAD_BASE;
+
+fn v(s: &str) -> semver::Version {
+    semver::Version::parse(s).unwrap()
+}
+
+/// GitHub's API JSON for release `v` with these files (digests included).
+fn api_json(v: &str, draft: bool, files: &[(&str, &[u8])]) -> String {
+    let assets: Vec<String> = files
+        .iter()
+        .map(|(name, bytes)| {
+            format!(
+                r#"{{"name":"{name}","size":{},"digest":"sha256:{}","browser_download_url":"{BASE}/v{v}/{name}"}}"#,
+                bytes.len(),
+                github::sha256_hex(bytes)
+            )
+        })
+        .collect();
+    format!(
+        r#"{{"tag_name":"v{v}","draft":{draft},"prerelease":true,"assets":[{}]}}"#,
+        assets.join(",")
+    )
+}
 
 fn feed_url(v: &str) -> String {
     format!("{BASE}/v{v}/releases.win.json")
@@ -69,6 +96,7 @@ impl World {
             dir,
             keypair,
             files: HashMap::new(),
+            api: HashMap::new(),
         }
     }
 
@@ -96,6 +124,14 @@ impl World {
         )
         .unwrap()
         .to_string();
+        self.set_api(
+            v,
+            api_json(
+                v,
+                false,
+                &[("releases.win.json", feed.as_bytes()), (&name, &bytes)],
+            ),
+        );
         self.files.insert(feed_url(v), feed.into_bytes());
         self.files
             .insert(format!("{}.minisig", feed_url(v)), sig.into_bytes());
@@ -103,22 +139,36 @@ impl World {
         self.list(&[v]);
     }
 
+    /// Sets GitHub's view of release `v` (the release-by-tag answer; the
+    /// list picks it up on the next [`World::list`]).
+    fn set_api(&mut self, v: &str, json: String) {
+        self.files.insert(
+            github::release_api_url(&self::v(v)),
+            json.clone().into_bytes(),
+        );
+        self.api.insert(v.to_owned(), json);
+    }
+
     /// Sets the release list to these tags (newest first), plus a draft.
     fn list(&mut self, versions: &[&str]) {
         let mut items = vec![r#"{"tag_name":"v9.9.9","draft":true,"prerelease":false}"#.to_owned()];
-        items.extend(
-            versions
-                .iter()
-                .map(|v| format!(r#"{{"tag_name":"v{v}","draft":false,"prerelease":true}}"#)),
-        );
+        items.extend(versions.iter().map(|v| {
+            self.api.get(*v).cloned().unwrap_or_else(|| {
+                format!(r#"{{"tag_name":"v{v}","draft":false,"prerelease":true,"assets":[]}}"#)
+            })
+        }));
         self.files
             .insert(API.into(), format!("[{}]", items.join(",")).into_bytes());
+    }
+
+    fn fetch(&self) -> MapFetch {
+        MapFetch(Mutex::new(self.files.clone()))
     }
 
     /// An updater for version 1.0.0 with no publisher pinned (today's
     /// release builds).
     fn updater(&self, keys: Vec<minisign_verify::PublicKey>) -> Updater {
-        self.updater_with(keys, PublisherPolicy::pinned(vec![], vec![]), "1.0.0")
+        self.updater_with(keys, no_pin(), "1.0.0")
     }
 
     fn updater_with(
@@ -127,20 +177,66 @@ impl World {
         policy: PublisherPolicy,
         current: &str,
     ) -> Updater {
+        self.updater_for(UpdateTrust::feed_key(keys, policy), current, true)
+    }
+
+    /// An updater for version 1.0.0 that trusts GitHub's releases (no feed
+    /// key: today's release builds), installed in Program Files.
+    fn github_updater(&self) -> Updater {
+        self.updater_for(UpdateTrust::github(no_pin()), "1.0.0", true)
+    }
+
+    fn updater_for(&self, trust: UpdateTrust, current: &str, can_apply: bool) -> Updater {
         let cfg = Config {
             releases_api_url: API.into(),
             release_download_base: BASE.into(),
             channel: "win".into(),
             package_id: "Detent".into(),
-            current_version: semver::Version::parse(current).unwrap(),
+            current_version: v(current),
             dir: self.dir.join("updates"),
+            can_apply,
         };
-        Updater::with_parts(
-            cfg,
-            Box::new(MapFetch(Mutex::new(self.files.clone()))),
-            keys,
-            policy,
-        )
+        Updater::with_parts(cfg, Box::new(self.fetch()), trust)
+    }
+
+    /// The elevated helper's step 2 for `req`, as `trust` and the
+    /// installed `current` decide, asking this world's GitHub.
+    fn helper(
+        &self,
+        req: &ApplyRequest,
+        trust: &UpdateTrust,
+        current: &str,
+        staging: &str,
+    ) -> Result<apply::Staged, UpdateError> {
+        let staging = self.dir.join(staging);
+        let _ = std::fs::remove_dir_all(&staging);
+        apply::stage_and_verify(req, &staging, trust, &self.fetch(), &v(current), 0)
+    }
+}
+
+fn no_pin() -> PublisherPolicy {
+    PublisherPolicy::pinned(vec![], vec![])
+}
+
+fn jane_doe() -> PublisherPolicy {
+    PublisherPolicy::pinned(
+        vec![trust::PublisherIdentity {
+            subject_cn: "Jane Doe",
+            subject_o: None,
+            issuer_cn_prefix: "Microsoft ID Verified CS",
+        }],
+        vec![],
+    )
+}
+
+/// What the app hands the helper for `ready`.
+fn request(ready: &Ready) -> ApplyRequest {
+    ApplyRequest {
+        version: ready.release.version.clone(),
+        package: ready.package.clone(),
+        feed: ready.feed.clone(),
+        wait_pid: 1,
+        restart: false,
     }
 }
 
@@ -164,44 +260,22 @@ fn check_download_and_stage() {
     let mut last = 0;
     let ready = u.download(&offer, &mut |d, _| last = d).unwrap();
     assert_eq!(last, ready.release.size);
-    assert!(ready.package.is_file() && ready.feed.is_file() && ready.signature.is_file());
+    let files = ready.feed.clone().unwrap();
+    assert!(ready.package.is_file() && files.feed.is_file() && files.signature.is_file());
 
     // What the elevated helper does with the copies (minus Windows).
-    let req = ApplyRequest {
-        package: ready.package.clone(),
-        feed: ready.feed.clone(),
-        signature: ready.signature.clone(),
-        wait_pid: 1,
-        restart: false,
-    };
-    let staging = w.dir.join("staging");
-    let keys = vec![w.verify_key()];
-    std::fs::copy(&req.package, staging.with_extension("pkg")).unwrap();
-    let r = apply::verify_bundle_with_keys(
-        &req.package,
-        &req.feed,
-        &req.signature,
-        &semver::Version::new(1, 0, 0),
-        &u.policy,
-        &staging.join("pe"),
-        &keys,
-        0,
-    )
-    .unwrap()
-    .0;
-    assert_eq!(r.version.to_string(), "1.1.0");
+    let req = request(&ready);
+    let trust = UpdateTrust::feed_key(vec![w.verify_key()], no_pin());
+    let staged = w.helper(&req, &trust, "1.0.0", "staging").unwrap();
+    assert_eq!(staged.release.version.to_string(), "1.1.0");
+    assert_eq!(staged.feed_timestamp, Some(100));
+    let (pkg, ts) =
+        apply::recheck_staged(&w.dir.join("staging"), &trust, &v("1.0.0"), 100).unwrap();
+    assert_eq!((pkg, ts), (staged.package, Some(100)));
     // A newer timestamp watermark refuses the older feed.
+    let staging = w.dir.join("staging-old");
     assert!(matches!(
-        apply::verify_bundle_with_keys(
-            &req.package,
-            &req.feed,
-            &req.signature,
-            &semver::Version::new(1, 0, 0),
-            &u.policy,
-            &staging.join("pe-old"),
-            &keys,
-            101,
-        ),
+        apply::stage_and_verify(&req, &staging, &trust, &w.fetch(), &v("1.0.0"), 101),
         Err(UpdateError::StaleFeed {
             seen: 101,
             got: 100
@@ -228,7 +302,11 @@ fn wrong_key_is_refused() {
         w.updater(vec![other.verify_key()]).check(),
         Err(UpdateError::BadSignature(_))
     ));
-    assert!(matches!(w.updater(vec![]).check(), Ok(Check::Manual(_))));
+    // A key file that doesn't parse leaves no key: nothing is trusted.
+    assert!(matches!(
+        w.updater(vec![]).check(),
+        Err(UpdateError::NoFeedKey)
+    ));
 }
 
 #[test]
@@ -291,25 +369,19 @@ fn swapped_package_is_refused() {
 }
 
 /// What docs/RELEASING.md's key ceremony produces: a `release.pub` with the
-/// public key line pasted under the comments. That alone makes a build
-/// self-updating; without it the same build only points at the release page.
+/// public key line pasted under the comments. Without it a build trusts the
+/// project's GitHub releases; with it, the feed signature is required again.
 #[test]
-fn adding_the_public_key_line_turns_on_self_update() {
+fn a_feed_key_makes_the_signature_required_again() {
     let mut w = World::new("keyfile");
     w.publish("1.1.0", &feed::trusted_comment("win", 100));
     let template = include_str!("../keys/release.pub");
-
-    let none = trust::parse_keys(template).unwrap();
-    let u = w.updater(none);
-    assert!(!u.can_install());
-    let Check::Manual(latest) = u.check().unwrap() else {
-        panic!("no key: expected the release page")
-    };
-    assert_eq!(latest.version.to_string(), "1.1.0");
-    assert_eq!(
-        latest.page_url(),
-        "https://github.com/ToTt0G/detent/releases/tag/v1.1.0"
-    );
+    assert!(trust::parse_keys(template).unwrap().is_empty());
+    // No key: GitHub trust installs it, without looking at any signature.
+    assert!(matches!(
+        w.github_updater().check().unwrap(),
+        Check::Available(_)
+    ));
 
     let with_key = format!(
         "{template}untrusted comment: minisign public key: TEST\n{}\n",
@@ -318,24 +390,35 @@ fn adding_the_public_key_line_turns_on_self_update() {
     let keys = trust::parse_keys(&with_key).unwrap();
     assert_eq!(keys.len(), 1);
     let u = w.updater(keys.clone());
-    assert!(u.can_install());
     let Check::Available(offer) = u.check().unwrap() else {
         panic!("key: expected an installable update")
     };
-    // No publisher pinned: signed feed + signed hash are enough, in the app...
     let ready = u.download(&offer, &mut |_, _| {}).unwrap();
-    // ...and in the helper's re-check.
-    let r = apply::verify_bundle_with_keys(
-        &ready.package,
-        &ready.feed,
-        &ready.signature,
-        &semver::Version::new(1, 0, 0),
-        &PublisherPolicy::pinned(vec![], vec![]),
-        &w.dir.join("pe"),
-        &keys,
-        0,
+    let trust = UpdateTrust::feed_key(keys, no_pin());
+    assert!(w.helper(&request(&ready), &trust, "1.0.0", "s1").is_ok());
+
+    // With the key, a release whose feed signature is missing or wrong is
+    // refused, by the app and the helper, whatever GitHub says.
+    let mut req = request(&ready);
+    req.feed = None;
+    assert!(matches!(
+        w.helper(&req, &trust, "1.0.0", "s2"),
+        Err(UpdateError::Apply(_))
+    ));
+    let other = World::new("keyfile-other");
+    let wrong = UpdateTrust::feed_key(vec![other.verify_key()], no_pin());
+    assert!(matches!(
+        w.helper(&request(&ready), &wrong, "1.0.0", "s3"),
+        Err(UpdateError::BadSignature(_))
+    ));
+    w.files.insert(
+        format!("{}.minisig", feed_url("1.1.0")),
+        b"garbage".to_vec(),
     );
-    assert_eq!(r.unwrap().0.version.to_string(), "1.1.0");
+    assert!(matches!(
+        w.updater(vec![w.verify_key()]).check(),
+        Err(UpdateError::BadSignature(_))
+    ));
 }
 
 #[test]
@@ -347,15 +430,11 @@ fn the_helper_refuses_without_a_key() {
         panic!()
     };
     let ready = u.download(&offer, &mut |_, _| {}).unwrap();
-    let r = apply::verify_bundle_with_keys(
-        &ready.package,
-        &ready.feed,
-        &ready.signature,
-        &semver::Version::new(1, 0, 0),
-        &PublisherPolicy::pinned(vec![], vec![]),
-        &w.dir.join("pe"),
-        &[],
-        0,
+    let r = w.helper(
+        &request(&ready),
+        &UpdateTrust::feed_key(vec![], no_pin()),
+        "1.0.0",
+        "s",
     );
     assert!(matches!(r, Err(UpdateError::NoFeedKey)), "{r:?}");
 }
@@ -364,15 +443,7 @@ fn the_helper_refuses_without_a_key() {
 fn a_pinned_publisher_makes_authenticode_mandatory() {
     let mut w = World::new("pinned");
     w.publish("1.1.0", &feed::trusted_comment("win", 100));
-    let pin = PublisherPolicy::pinned(
-        vec![trust::PublisherIdentity {
-            subject_cn: "Jane Doe",
-            subject_o: None,
-            issuer_cn_prefix: "Microsoft ID Verified CS",
-        }],
-        vec![],
-    );
-    let u = w.updater_with(vec![w.verify_key()], pin, "1.0.0");
+    let u = w.updater_with(vec![w.verify_key()], jane_doe(), "1.0.0");
     let Check::Available(offer) = u.check().unwrap() else {
         panic!()
     };
@@ -380,6 +451,291 @@ fn a_pinned_publisher_makes_authenticode_mandatory() {
     assert!(matches!(
         u.download(&offer, &mut |_, _| {}),
         Err(UpdateError::Publisher { .. })
+    ));
+    // The same with GitHub trust, in the app and in the helper.
+    let g = w.updater_for(UpdateTrust::github(jane_doe()), "1.0.0", true);
+    let Check::Available(offer) = g.check().unwrap() else {
+        panic!()
+    };
+    assert!(matches!(
+        g.download(&offer, &mut |_, _| {}),
+        Err(UpdateError::Publisher { .. })
+    ));
+    let ready = w.github_updater().download(&offer, &mut |_, _| {}).unwrap();
+    assert!(matches!(
+        w.helper(
+            &request(&ready),
+            &UpdateTrust::github(jane_doe()),
+            "1.0.0",
+            "s"
+        ),
+        Err(UpdateError::Publisher { .. })
+    ));
+}
+
+// ---- GitHub trust (no feed key) ---------------------------------------
+
+#[test]
+fn github_trust_check_download_and_helper() {
+    let mut w = World::new("gh-ok");
+    w.publish("1.1.0", &feed::trusted_comment("win", 100));
+    let u = w.github_updater();
+    let Check::Available(offer) = u.check().unwrap() else {
+        panic!("expected an installable update")
+    };
+    assert_eq!(offer.version().to_string(), "1.1.0");
+    let ready = u.download(&offer, &mut |_, _| {}).unwrap();
+    assert!(ready.feed.is_none(), "no feed or signature is kept");
+
+    // The helper gets a version and a path, asks GitHub itself, and checks
+    // its own copy; the staged step re-checks that copy.
+    let req = request(&ready);
+    assert_eq!(
+        req.to_args().len(),
+        7,
+        "--apply-update --version V --package P --wait-pid N: {:?}",
+        req.to_args()
+    );
+    let trust = UpdateTrust::github(no_pin());
+    let staged = w.helper(&req, &trust, "1.0.0", "staging").unwrap();
+    assert_eq!(staged.release.version.to_string(), "1.1.0");
+    assert!(staged.package.starts_with(w.dir.join("staging")));
+    assert_eq!(staged.feed_timestamp, None);
+    let dir = w.dir.join("staging");
+    assert_eq!(
+        apply::recheck_staged(&dir, &trust, &v("1.0.0"), 0).unwrap(),
+        (staged.package.clone(), None)
+    );
+    // The staged copy changed after the check: refused.
+    let mut bytes = std::fs::read(&staged.package).unwrap();
+    bytes[0] ^= 1;
+    std::fs::write(&staged.package, bytes).unwrap();
+    assert!(matches!(
+        apply::recheck_staged(&dir, &trust, &v("1.0.0"), 0),
+        Err(UpdateError::PackageMismatch(_))
+    ));
+}
+
+#[test]
+fn github_trust_the_helper_ignores_the_app() {
+    let mut w = World::new("gh-app");
+    w.publish("1.1.0", &feed::trusted_comment("win", 100));
+    let u = w.github_updater();
+    let Check::Available(offer) = u.check().unwrap() else {
+        panic!()
+    };
+    let ready = u.download(&offer, &mut |_, _| {}).unwrap();
+    let trust = UpdateTrust::github(no_pin());
+
+    // Malware swaps the downloaded package: GitHub's digest refuses it.
+    let mut evil = std::fs::read(&ready.package).unwrap();
+    let last = evil.len() - 1;
+    evil[last] ^= 1;
+    std::fs::write(&ready.package, &evil).unwrap();
+    assert!(matches!(
+        w.helper(&request(&ready), &trust, "1.0.0", "s1"),
+        Err(UpdateError::PackageMismatch(_))
+    ));
+    // ...and a bigger one is never copied past the release's size.
+    evil.extend_from_slice(&[0; 64]);
+    std::fs::write(&ready.package, &evil).unwrap();
+    assert!(matches!(
+        w.helper(&request(&ready), &trust, "1.0.0", "s2"),
+        Err(UpdateError::TooLarge { .. })
+    ));
+
+    // It can't hand over a hash or size: there are no such arguments, and a
+    // feed of its own is refused.
+    let mut args = request(&ready).to_args();
+    args.extend(["--sha256".into(), "00".repeat(32).into()]);
+    assert!(apply::parse_helper_args(args).is_err());
+    let mut req = request(&ready);
+    req.feed = Some(FeedFiles {
+        feed: ready.package.clone(),
+        signature: ready.package.clone(),
+    });
+    assert!(matches!(
+        w.helper(&req, &trust, "1.0.0", "s3"),
+        Err(UpdateError::Apply(_))
+    ));
+}
+
+#[test]
+fn github_trust_same_or_older_is_refused() {
+    let mut w = World::new("gh-old");
+    w.publish("1.1.0", &feed::trusted_comment("win", 100));
+    let ready = {
+        let u = w.github_updater();
+        let Check::Available(offer) = u.check().unwrap() else {
+            panic!()
+        };
+        u.download(&offer, &mut |_, _| {}).unwrap()
+    };
+    let trust = UpdateTrust::github(no_pin());
+    for installed in ["1.1.0", "1.2.0"] {
+        assert!(
+            matches!(
+                w.helper(&request(&ready), &trust, installed, "s"),
+                Err(UpdateError::NotNewer { .. })
+            ),
+            "{installed}"
+        );
+    }
+    // The app asks for an older genuine release than the installed one.
+    w.publish("0.9.0", &feed::trusted_comment("win", 90));
+    let mut req = request(&ready);
+    req.version = v("0.9.0");
+    assert!(matches!(
+        w.helper(&req, &trust, "1.0.0", "s"),
+        Err(UpdateError::NotNewer { .. })
+    ));
+    // The app finds nothing newer.
+    w.list(&["1.0.0"]);
+    let u = w.updater_for(UpdateTrust::github(no_pin()), "1.1.0", true);
+    assert_eq!(u.check().unwrap(), Check::UpToDate);
+}
+
+#[test]
+fn github_trust_digests_and_drafts() {
+    let mut w = World::new("gh-digest");
+    w.publish("1.1.0", &feed::trusted_comment("win", 100));
+    let ready = {
+        let u = w.github_updater();
+        let Check::Available(offer) = u.check().unwrap() else {
+            panic!()
+        };
+        u.download(&offer, &mut |_, _| {}).unwrap()
+    };
+    let trust = UpdateTrust::github(no_pin());
+    let good = w.api["1.1.0"].clone();
+    let pkg_digest = format!("sha256:{}", ready.release.sha256);
+    for (what, api) in [
+        (
+            "missing",
+            good.replacen(&format!(r#""digest":"{pkg_digest}","#), "", 1),
+        ),
+        (
+            "null",
+            good.replacen(&format!("\"{pkg_digest}\""), "null", 1),
+        ),
+        (
+            "different",
+            good.replacen(&ready.release.sha256, &"00".repeat(32), 1),
+        ),
+        (
+            "draft",
+            good.replacen(r#""draft":false"#, r#""draft":true"#, 1),
+        ),
+        (
+            "other repo",
+            good.replace("/ToTt0G/detent/", "/someone/detent/"),
+        ),
+    ] {
+        assert_ne!(api, good, "{what}");
+        w.set_api("1.1.0", api);
+        w.list(&["1.1.0"]);
+        assert!(
+            matches!(
+                w.helper(&request(&ready), &trust, "1.0.0", "s"),
+                Err(UpdateError::GitHubRelease(_))
+            ),
+            "helper: {what}"
+        );
+        if what != "draft" {
+            assert!(
+                matches!(
+                    w.github_updater().check(),
+                    Err(UpdateError::GitHubRelease(_))
+                ),
+                "app: {what}"
+            );
+        }
+    }
+}
+
+#[test]
+fn github_trust_feed_and_api_must_agree() {
+    let mut w = World::new("gh-feed");
+    w.publish("1.1.0", &feed::trusted_comment("win", 100));
+    let ready = {
+        let u = w.github_updater();
+        let Check::Available(offer) = u.check().unwrap() else {
+            panic!()
+        };
+        u.download(&offer, &mut |_, _| {}).unwrap()
+    };
+    // The feed served is not the release's own (its digest differs).
+    let f = w.files.get_mut(&feed_url("1.1.0")).unwrap();
+    f.push(b' ');
+    assert!(matches!(
+        w.helper(
+            &request(&ready),
+            &UpdateTrust::github(no_pin()),
+            "1.0.0",
+            "s"
+        ),
+        Err(UpdateError::GitHubRelease(_))
+    ));
+    assert!(matches!(
+        w.github_updater().check(),
+        Err(UpdateError::GitHubRelease(_))
+    ));
+}
+
+#[test]
+fn github_trust_offline_changes_nothing() {
+    let mut w = World::new("gh-offline");
+    w.publish("1.1.0", &feed::trusted_comment("win", 100));
+    let ready = {
+        let u = w.github_updater();
+        let Check::Available(offer) = u.check().unwrap() else {
+            panic!()
+        };
+        u.download(&offer, &mut |_, _| {}).unwrap()
+    };
+    w.files.remove(&github::release_api_url(&v("1.1.0")));
+    let e = w
+        .helper(
+            &request(&ready),
+            &UpdateTrust::github(no_pin()),
+            "1.0.0",
+            "s",
+        )
+        .unwrap_err();
+    assert!(matches!(e, UpdateError::GitHubUnreachable(_)), "{e:?}");
+    assert_eq!(
+        e.to_string(),
+        "Couldn't check the update with GitHub, so nothing was changed."
+    );
+    assert!(
+        !w.dir.join("s").join("package.nupkg").exists(),
+        "nothing was copied"
+    );
+}
+
+#[test]
+fn github_trust_manual_when_this_copy_cant_update_itself() {
+    let mut w = World::new("gh-manual");
+    w.publish("1.1.0", &feed::trusted_comment("win", 100));
+    // Not installed in Program Files (portable or development run).
+    let u = w.updater_for(UpdateTrust::github(no_pin()), "1.0.0", false);
+    assert!(!u.can_install());
+    let Check::Manual(latest) = u.check().unwrap() else {
+        panic!("expected the release page")
+    };
+    assert_eq!(
+        latest.page_url(),
+        "https://github.com/ToTt0G/detent/releases/tag/v1.1.0"
+    );
+    // A release with no package for this app.
+    w.set_api(
+        "1.2.0",
+        api_json("1.2.0", false, &[("Detent-win.msi", b"msi")]),
+    );
+    w.list(&["1.2.0", "1.1.0"]);
+    assert!(matches!(
+        w.github_updater().check().unwrap(),
+        Check::Manual(Latest { version }) if version.to_string() == "1.2.0"
     ));
 }
 
@@ -418,19 +774,13 @@ fn the_signed_feed_decides_not_the_list() {
 fn a_ci_build_is_offered_the_next_release() {
     let mut w = World::new("ci");
     w.publish("1.0.0", &feed::trusted_comment("win", 100));
-    let u = w.updater_with(
-        vec![w.verify_key()],
-        PublisherPolicy::pinned(vec![], vec![]),
-        "1.0.0-ci.57",
-    );
+    let u = w.updater_with(vec![w.verify_key()], no_pin(), "1.0.0-ci.57");
     assert_eq!(u.check().unwrap(), Check::UpToDate);
     w.publish("1.0.1", &feed::trusted_comment("win", 200));
-    let u = w.updater_with(
-        vec![w.verify_key()],
-        PublisherPolicy::pinned(vec![], vec![]),
-        "1.0.0-ci.57",
-    );
+    let u = w.updater_with(vec![w.verify_key()], no_pin(), "1.0.0-ci.57");
     assert!(matches!(u.check().unwrap(), Check::Available(_)));
+    let g = w.updater_for(UpdateTrust::github(no_pin()), "1.0.0-ci.57", true);
+    assert!(matches!(g.check().unwrap(), Check::Available(_)));
 }
 
 #[test]

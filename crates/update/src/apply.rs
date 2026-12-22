@@ -9,14 +9,22 @@
 //!    checks everything once for a quick answer, then starts
 //!    `<root>\current\detent-helper.exe --apply-update …` through UAC
 //!    ([`launch_elevated`]) and exits.
-//! 2. **Helper (elevated, from Program Files)** copies feed, signature and
-//!    package into `<root>\update-staging\<id>\` (inherits the Program Files
-//!    ACL: only administrators can write), and **verifies the copies again**:
-//!    minisign over the feed, newer version, size + SHA-256, Authenticode
-//!    publisher of every executable in the package, and of `<root>\Update.exe`.
-//!    It copies itself into the staging folder and re-runs from there, so the
-//!    process doesn't sit in `current\` while Velopack replaces it.
-//! 3. **Staged helper** waits for the app to exit, runs
+//! 2. **Helper (elevated, from Program Files)** copies the package into
+//!    `<root>\update-staging\<id>\` (admins only), and **verifies the copy
+//!    itself** by the rule in [`crate::policy`]. With a feed key it takes the
+//!    feed and its signature from the app too (they vouch for themselves);
+//!    with GitHub trust it takes **only a version and the package path**,
+//!    asks GitHub for that release's facts itself ([`crate::github`]), over
+//!    its own hardened HTTPS ([`crate::fetch::Http::elevated`]), and
+//!    requires a version strictly newer than the one installed. Then the
+//!    publisher of every executable in the package and of `<root>\Update.exe`
+//!    when one is pinned. Anything wrong, or GitHub out of reach, refuses
+//!    with nothing changed; the app waits for this step's answer and stays
+//!    open on a refusal. It copies itself into the staging folder and
+//!    re-runs from there, so the process doesn't sit in `current\` while
+//!    Velopack replaces it.
+//! 3. **Staged helper** re-checks the staged package against what step 2
+//!    verified (kept in the admin-only folder), waits for the app to exit, runs
 //!    `<root>\Update.exe apply` on the verified package (already elevated, so
 //!    no second prompt) and starts the new `detent-app.exe` **unelevated**
 //!    through the shell.
@@ -28,11 +36,15 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use semver::Version;
+
 use crate::{
     CHANNEL, PACKAGE_ID, UpdateError,
     authenticode::PublisherPolicy,
     feed::{self, MAX_FEED_BYTES, MAX_PACKAGE_BYTES, MAX_SIGNATURE_BYTES, Release},
-    package,
+    fetch::Fetch,
+    github, package,
+    policy::{Anchor, UpdateTrust},
 };
 
 /// Flag the app passes to the helper (step 1 → 2).
@@ -42,12 +54,27 @@ pub const STAGED_FLAG: &str = "--apply-update-staged";
 /// Folder under the install root for verified copies.
 pub const STAGING_DIR: &str = "update-staging";
 
-/// What the app hands to the helper.
+/// The verified facts the elevated helper keeps in the admin-only staging
+/// folder (GitHub trust), for the staged step's re-check.
+const FACTS_FILE: &str = "release.json";
+
+/// A release feed and its minisign signature, as downloaded.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ApplyRequest {
-    pub package: PathBuf,
+pub struct FeedFiles {
     pub feed: PathBuf,
     pub signature: PathBuf,
+}
+
+/// What the app hands to the helper: never a hash or a size. Everything
+/// the helper trusts it verifies itself ([`crate::policy`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApplyRequest {
+    /// The version the app downloaded.
+    pub version: Version,
+    pub package: PathBuf,
+    /// Feed-key builds only: the release's feed and signature (they vouch
+    /// for themselves). With GitHub trust the helper refuses them.
+    pub feed: Option<FeedFiles>,
     /// The app's process id: the update waits for it to exit.
     pub wait_pid: u32,
     /// Start the app again afterwards (unelevated).
@@ -59,15 +86,20 @@ impl ApplyRequest {
     pub fn to_args(&self) -> Vec<OsString> {
         let mut a: Vec<OsString> = vec![
             APPLY_FLAG.into(),
+            "--version".into(),
+            self.version.to_string().into(),
             "--package".into(),
             self.package.clone().into(),
-            "--feed".into(),
-            self.feed.clone().into(),
-            "--signature".into(),
-            self.signature.clone().into(),
-            "--wait-pid".into(),
-            self.wait_pid.to_string().into(),
         ];
+        if let Some(f) = &self.feed {
+            a.extend([
+                "--feed".into(),
+                f.feed.clone().into(),
+                "--signature".into(),
+                f.signature.clone().into(),
+            ]);
+        }
+        a.extend(["--wait-pid".into(), self.wait_pid.to_string().into()]);
         if self.restart {
             a.push("--restart".into());
         }
@@ -101,8 +133,8 @@ where
     if first != APPLY_FLAG && !staged {
         return Ok(None);
     }
-    let (mut package, mut feed, mut sig, mut dir, mut pid, mut restart) =
-        (None, None, None, None, None, false);
+    let (mut version, mut package, mut feed, mut sig, mut dir, mut pid, mut restart) =
+        (None, None, None, None, None, None, false);
     let mut it = args.into_iter().skip(1);
     if staged {
         dir = it.next().map(PathBuf::from);
@@ -111,6 +143,12 @@ where
         let flag = flag.to_string_lossy().into_owned();
         let mut value = || it.next().ok_or_else(|| format!("{flag} needs a value"));
         match flag.as_str() {
+            "--version" if !staged => {
+                let v = value()?;
+                version = Some(
+                    Version::parse(&v.to_string_lossy()).map_err(|e| format!("--version: {e}"))?,
+                );
+            }
             "--package" if !staged => package = Some(PathBuf::from(value()?)),
             "--feed" if !staged => feed = Some(PathBuf::from(value()?)),
             "--signature" if !staged => sig = Some(PathBuf::from(value()?)),
@@ -135,10 +173,15 @@ where
             restart,
         }));
     }
+    let feed = match (feed, sig) {
+        (Some(feed), Some(signature)) => Some(FeedFiles { feed, signature }),
+        (None, None) => None,
+        _ => return Err("--feed and --signature go together".into()),
+    };
     Ok(Some(HelperMode::Apply(ApplyRequest {
+        version: version.ok_or("--version is required")?,
         package: package.ok_or("--package is required")?,
-        feed: feed.ok_or("--feed is required")?,
-        signature: sig.ok_or("--signature is required")?,
+        feed,
         wait_pid,
         restart,
     })))
@@ -320,33 +363,10 @@ pub fn verify_bundle(
     package: &Path,
     feed_path: &Path,
     signature_path: &Path,
-    current: &semver::Version,
+    current: &Version,
     policy: &PublisherPolicy,
     scratch: &Path,
 ) -> Result<Release, UpdateError> {
-    verify_bundle_since(
-        package,
-        feed_path,
-        signature_path,
-        current,
-        policy,
-        scratch,
-        0,
-    )
-    .map(|(r, _)| r)
-}
-
-/// Like [`verify_bundle`], enforcing that the signed feed timestamp is at
-/// least `min_timestamp` and returning `(release, feed_timestamp)`.
-pub(crate) fn verify_bundle_since(
-    package: &Path,
-    feed_path: &Path,
-    signature_path: &Path,
-    current: &semver::Version,
-    policy: &PublisherPolicy,
-    scratch: &Path,
-    min_timestamp: u64,
-) -> Result<(Release, u64), UpdateError> {
     let keys = crate::trust::feed_keys().map_err(UpdateError::BadSignature)?;
     verify_bundle_with_keys(
         package,
@@ -356,8 +376,9 @@ pub(crate) fn verify_bundle_since(
         policy,
         scratch,
         &keys,
-        min_timestamp,
+        0,
     )
+    .map(|(r, _)| r)
 }
 
 #[allow(clippy::too_many_arguments, reason = "explicit verification inputs")]
@@ -416,44 +437,176 @@ fn copy_capped(src: &Path, dir: &Path, name: &str, limit: u64) -> Result<PathBuf
     Ok(dst)
 }
 
-/// Step 2 without the Windows parts: copy into `staging`, verify the copies.
-/// Returns the staged package path and its release.
+/// What step 2 verified.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Staged {
+    /// The admin-only copy of the package that was verified.
+    pub package: PathBuf,
+    pub release: Release,
+    /// The signed feed's timestamp (feed-key builds).
+    pub feed_timestamp: Option<u64>,
+}
+
+/// The release facts kept for the staged step (GitHub trust).
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+struct Facts {
+    version: String,
+    file_name: String,
+    sha256: String,
+    size: u64,
+}
+
+/// Step 2 without the Windows parts: verify `req` by `trust`'s rule into
+/// the (admin-only) folder `staging`, against `current`, the installed
+/// version. With a feed key: copy feed, signature and package, verify the
+/// copies, and require the signed feed to be at least `min_timestamp`. With
+/// GitHub trust: ask GitHub through `fetch` for release `req.version`'s
+/// facts, then copy the package (never more bytes than the release says)
+/// and check the copy against them; the facts are kept for
+/// [`recheck_staged`].
 pub fn stage_and_verify(
     req: &ApplyRequest,
     staging: &Path,
-    policy: &PublisherPolicy,
-) -> Result<(PathBuf, Release), UpdateError> {
-    stage_and_verify_since(req, staging, policy, 0).map(|(p, r, _)| (p, r))
+    trust: &UpdateTrust,
+    fetch: &dyn Fetch,
+    current: &Version,
+    min_timestamp: u64,
+) -> Result<Staged, UpdateError> {
+    std::fs::create_dir_all(staging).map_err(|e| UpdateError::io(staging, e))?;
+    let scratch = staging.join("pe");
+    match &trust.anchor {
+        Anchor::FeedKey(_) => {
+            let keys = trust.require_keys()?;
+            let files = req.feed.as_ref().ok_or_else(|| {
+                UpdateError::Apply("this build needs the release's signed feed".into())
+            })?;
+            let feed = copy_capped(&files.feed, staging, "releases.json", MAX_FEED_BYTES)?;
+            let sig = copy_capped(
+                &files.signature,
+                staging,
+                "releases.json.minisig",
+                MAX_SIGNATURE_BYTES,
+            )?;
+            let pkg = copy_capped(&req.package, staging, "package.nupkg", MAX_PACKAGE_BYTES)?;
+            let result = verify_bundle_with_keys(
+                &pkg,
+                &feed,
+                &sig,
+                current,
+                &trust.publisher,
+                &scratch,
+                keys,
+                min_timestamp,
+            );
+            let _ = std::fs::remove_dir_all(&scratch);
+            let (release, ts) = result?;
+            if release.version != req.version {
+                return Err(UpdateError::BadFeed(format!(
+                    "the signed feed offers {}, not {}",
+                    release.version, req.version
+                )));
+            }
+            Ok(Staged {
+                package: pkg,
+                release,
+                feed_timestamp: Some(ts),
+            })
+        }
+        Anchor::GitHubRelease => {
+            if req.feed.is_some() {
+                return Err(UpdateError::Apply(
+                    "this build takes the release's facts from GitHub, not from the app".into(),
+                ));
+            }
+            require_newer(&req.version, current)?;
+            let release = github::fetch_release(fetch, &req.version, CHANNEL, PACKAGE_ID)?;
+            let pkg = copy_capped(&req.package, staging, "package.nupkg", release.size)?;
+            let result = package::check_hash(&pkg, &release).and_then(|()| {
+                package::verify_executables(&pkg, &scratch, &mut |p, name| {
+                    trust.publisher.check(p, name)
+                })
+            });
+            let _ = std::fs::remove_dir_all(&scratch);
+            result?;
+            let facts = Facts {
+                version: release.version.to_string(),
+                file_name: release.file_name.clone(),
+                sha256: release.sha256.clone(),
+                size: release.size,
+            };
+            let facts =
+                serde_json::to_vec(&facts).map_err(|e| UpdateError::Apply(e.to_string()))?;
+            let path = staging.join(FACTS_FILE);
+            std::fs::write(&path, facts).map_err(|e| UpdateError::io(&path, e))?;
+            Ok(Staged {
+                package: pkg,
+                release,
+                feed_timestamp: None,
+            })
+        }
+    }
 }
 
-pub(crate) fn stage_and_verify_since(
-    req: &ApplyRequest,
-    staging: &Path,
-    policy: &PublisherPolicy,
+fn require_newer(offered: &Version, current: &Version) -> Result<(), UpdateError> {
+    if feed::is_newer(offered, current) {
+        Ok(())
+    } else {
+        Err(UpdateError::NotNewer {
+            offered: offered.to_string(),
+            installed: current.to_string(),
+        })
+    }
+}
+
+/// Step 3's re-check of the staging folder `dir` (admin-only, filled by
+/// [`stage_and_verify`]): the package must still be what step 2 verified,
+/// newer than `current`, and pass the publisher pin. Returns the package
+/// and, with a feed key, the signed feed's timestamp.
+pub fn recheck_staged(
+    dir: &Path,
+    trust: &UpdateTrust,
+    current: &Version,
     min_timestamp: u64,
-) -> Result<(PathBuf, Release, u64), UpdateError> {
-    std::fs::create_dir_all(staging).map_err(|e| UpdateError::io(staging, e))?;
-    let feed = copy_capped(&req.feed, staging, "releases.json", MAX_FEED_BYTES)?;
-    let sig = copy_capped(
-        &req.signature,
-        staging,
-        "releases.json.minisig",
-        MAX_SIGNATURE_BYTES,
-    )?;
-    let pkg = copy_capped(&req.package, staging, "package.nupkg", MAX_PACKAGE_BYTES)?;
-    let scratch = staging.join("pe");
-    let result = verify_bundle_since(
-        &pkg,
-        &feed,
-        &sig,
-        &current_version(),
-        policy,
-        &scratch,
-        min_timestamp,
-    );
+) -> Result<(PathBuf, Option<u64>), UpdateError> {
+    let pkg = dir.join("package.nupkg");
+    let scratch = dir.join("pe-recheck");
     let _ = std::fs::remove_dir_all(&scratch);
-    let (release, feed_ts) = result?;
-    Ok((pkg, release, feed_ts))
+    let result = match &trust.anchor {
+        Anchor::FeedKey(_) => trust.require_keys().and_then(|keys| {
+            verify_bundle_with_keys(
+                &pkg,
+                &dir.join("releases.json"),
+                &dir.join("releases.json.minisig"),
+                current,
+                &trust.publisher,
+                &scratch,
+                keys,
+                min_timestamp,
+            )
+            .map(|(_, ts)| Some(ts))
+        }),
+        Anchor::GitHubRelease => (|| {
+            let raw = read_capped(&dir.join(FACTS_FILE), 4096)?;
+            let f: Facts = serde_json::from_slice(&raw)
+                .map_err(|e| UpdateError::Apply(format!("staged facts: {e}")))?;
+            let release = Release {
+                version: Version::parse(&f.version)
+                    .map_err(|e| UpdateError::Apply(format!("staged facts: {e}")))?,
+                file_name: f.file_name,
+                sha256: f.sha256,
+                size: f.size,
+                notes_markdown: String::new(),
+            };
+            require_newer(&release.version, current)?;
+            package::check_hash(&pkg, &release)?;
+            package::verify_executables(&pkg, &scratch, &mut |p, name| {
+                trust.publisher.check(p, name)
+            })?;
+            Ok(None)
+        })(),
+    };
+    let _ = std::fs::remove_dir_all(&scratch);
+    result.map(|ts| (pkg, ts))
 }
 
 /// The helper's entry point. Call it first thing in `detent-helper`'s
@@ -496,9 +649,18 @@ where
     })
 }
 
+/// Can this copy of Detent update itself in place: is it a per-machine
+/// install in Program Files (not a portable or development run)? Checked
+/// before offering "Update to X"; the helper checks again, strictly.
+pub fn is_installed() -> bool {
+    imp::installed()
+}
+
 /// Step 1: start the installed helper elevated (UAC prompt) to apply
-/// `req`. On `Ok`, the caller should save state and exit promptly: the
-/// update waits for `req.wait_pid` to exit.
+/// `req`, and wait for its verdict on the update (step 2). On `Ok` it was
+/// verified: the caller should save state and exit promptly, as the update
+/// waits for `req.wait_pid` to exit. On `Err` nothing was changed and the
+/// app stays open.
 pub fn launch_elevated(req: &ApplyRequest) -> Result<(), UpdateError> {
     imp::launch_elevated(req)
 }
@@ -517,6 +679,9 @@ mod imp {
         Err(UpdateError::Unsupported)
     }
     pub(super) fn record_failure(_e: &UpdateError) {}
+    pub(super) fn installed() -> bool {
+        false
+    }
 }
 
 #[cfg(windows)]
@@ -562,8 +727,8 @@ mod imp {
                 },
                 LibraryLoader::{LOAD_LIBRARY_SEARCH_SYSTEM32, SetDefaultDllDirectories},
                 Threading::{
-                    GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_SYNCHRONIZE,
-                    WaitForSingleObject,
+                    GetCurrentProcess, GetExitCodeProcess, OpenProcess, OpenProcessToken,
+                    PROCESS_SYNCHRONIZE, WaitForSingleObject,
                 },
                 Variant::VARIANT,
             },
@@ -855,6 +1020,22 @@ mod imp {
     /// be strictly inside Program Files, owned by a trusted principal, with
     /// a regular `Update.exe` next to `current`. Returns a non-verbatim path.
     fn install_root() -> Result<PathBuf, UpdateError> {
+        let (root_c, current_c) = locate_install()?;
+        check_trusted_dir(&root_c)?;
+        check_trusted_dir(&current_c)?;
+        Ok(root_c)
+    }
+
+    /// Is the running exe a per-machine install that [`install_root`]
+    /// would accept (minus the owner checks, which need no answer here)?
+    pub(super) fn installed() -> bool {
+        locate_install().is_ok()
+    }
+
+    /// `(<root>, <root>\current)` of the running exe, when it sits in a
+    /// per-machine install: `current\` strictly inside Program Files, with a
+    /// regular `Update.exe` next to it.
+    fn locate_install() -> Result<(PathBuf, PathBuf), UpdateError> {
         let exe = std::env::current_exe().map_err(|e| UpdateError::io("current_exe", e))?;
         let current = exe
             .parent()
@@ -880,9 +1061,7 @@ mod imp {
         {
             return Err(UpdateError::NotInstalled(root.display().to_string()));
         }
-        check_trusted_dir(&root_c)?;
-        check_trusted_dir(&current_c)?;
-        Ok(root_c)
+        Ok((root_c, current_c))
     }
 
     /// Validates that the running exe is `<root>\update-staging\<id>\detent-helper.exe`
@@ -1001,7 +1180,10 @@ mod imp {
             lpVerb: PCWSTR(verb.as_ptr()),
             lpFile: PCWSTR(file.as_ptr()),
             lpParameters: PCWSTR(params.as_ptr()),
-            nShow: 0,
+            // The update step has no window of its own (GUI subsystem, no
+            // console); a normal show state still, so nothing it ever opens
+            // starts hidden (0.1.0/0.2.0's driver-install window did).
+            nShow: SW_SHOWNORMAL.0,
             ..Default::default()
         };
         // SAFETY: `info` is initialised with cbSize and points to NUL-terminated
@@ -1014,14 +1196,40 @@ mod imp {
                 win(e)
             });
         }
-        if !info.hProcess.is_invalid() {
-            // SAFETY: we own the process handle returned by ShellExecuteExW.
-            unsafe {
-                let _ = CloseHandle(info.hProcess);
-            }
+        if info.hProcess.is_invalid() {
+            return Ok(());
         }
-        Ok(())
+        // Wait for step 2's verdict: on a refusal the app must stay open
+        // (nothing was changed) instead of quitting into nothing. Once it
+        // is verified, the staged copy waits for this app to exit.
+        let mut code = 0u32;
+        // SAFETY: we own the process handle returned by ShellExecuteExW and
+        // close it once; `code` is writable.
+        let (waited, got) = unsafe {
+            let waited = WaitForSingleObject(info.hProcess, VERIFY_WAIT_MS);
+            let got = GetExitCodeProcess(info.hProcess, &raw mut code);
+            let _ = CloseHandle(info.hProcess);
+            (waited, got)
+        };
+        if waited != WAIT_OBJECT_0 || got.is_err() || code == 0 {
+            // Verified, or still working after minutes: it goes ahead and
+            // expects this app to exit.
+            return Ok(());
+        }
+        let root = exe
+            .parent()
+            .and_then(Path::parent)
+            .map(Path::to_path_buf)
+            .unwrap_or_default();
+        Err(UpdateError::Apply(
+            crate::Updater::last_apply_error(&root)
+                .unwrap_or_else(|| format!("the update helper stopped with code {code}")),
+        ))
     }
+
+    /// How long the app waits for the helper to verify an update (small
+    /// GitHub answers with their timeouts, then hashing ~30 MB).
+    const VERIFY_WAIT_MS: u32 = 5 * 60 * 1000;
 
     /// Quotes one argument for CommandLineToArgvW.
     fn quote_arg(a: &str) -> String {
@@ -1055,7 +1263,7 @@ mod imp {
         restrict_dll_search()?;
         require_elevated()?;
         let root = install_root()?;
-        let policy = PublisherPolicy::for_this_build();
+        let trust = UpdateTrust::for_this_build();
         let base = root.join(STAGING_DIR);
         ensure_staging_base(&base)?;
         // Old attempts: remove regular subdirs we can (a running staged copy stays).
@@ -1084,20 +1292,27 @@ mod imp {
         // Exclusive creation so a pre-existing directory can never be reused;
         // admin-only, unlike its parent (see ATTEMPT_SDDL).
         create_dir_with_sddl(&staging, ATTEMPT_SDDL)?;
-        let verified = stage_and_verify_since(req, &staging, &policy, min_ts);
-        let (_pkg, release, feed_ts) = match verified {
+        // The helper's own HTTPS: no proxy, compiled-in roots, GitHub's
+        // hosts only (crate::fetch). Small answers only, so the short timeout.
+        let http = crate::fetch::Http::elevated(crate::fetch::SHORT_TIMEOUT);
+        let verified = stage_and_verify(req, &staging, &trust, &http, &current_version(), min_ts)
+            .and_then(|staged| {
+                trust
+                    .publisher
+                    .check(&root.join("Update.exe"), "Update.exe")
+                    .map(|()| staged)
+            });
+        let staged = match verified {
             Ok(v) => v,
             Err(e) => {
                 let _ = std::fs::remove_dir_all(&staging);
                 return Err(e);
             }
         };
-        if let Err(e) = policy.check(&root.join("Update.exe"), "Update.exe") {
-            let _ = std::fs::remove_dir_all(&staging);
-            return Err(e);
-        }
-        if feed_ts > min_ts {
-            write_min_timestamp(&base, feed_ts);
+        if let Some(ts) = staged.feed_timestamp
+            && ts > min_ts
+        {
+            write_min_timestamp(&base, ts);
         }
         // Re-run from the staging folder (admin-only), not from current\.
         let me = std::env::current_exe().map_err(|e| UpdateError::io("current_exe", e))?;
@@ -1124,7 +1339,7 @@ mod imp {
         cmd.spawn().map_err(|e| UpdateError::io(&staged_exe, e))?;
         eprintln!(
             "detent-helper: verified {} ({}); applying",
-            release.file_name, release.version
+            staged.release.file_name, staged.release.version
         );
         Ok(())
     }
@@ -1158,28 +1373,15 @@ mod imp {
         // Re-verify Update.exe and the staged bundle here so `--apply-update-staged`
         // can never be abused directly as a confused deputy to run an unverified
         // Update.exe or package.
-        let policy = PublisherPolicy::for_this_build();
+        let trust = UpdateTrust::for_this_build();
         let update_exe = root.join("Update.exe");
-        policy.check(&update_exe, "Update.exe")?;
-        let pkg = dir_clean.join("package.nupkg");
-        let feed = dir_clean.join("releases.json");
-        let sig = dir_clean.join("releases.json.minisig");
+        trust.publisher.check(&update_exe, "Update.exe")?;
         let min_ts = read_min_timestamp(&base);
-        let scratch = dir_clean.join("pe-recheck");
-        let _ = std::fs::remove_dir_all(&scratch);
-        let rechecked = verify_bundle_since(
-            &pkg,
-            &feed,
-            &sig,
-            &current_version(),
-            &policy,
-            &scratch,
-            min_ts,
-        );
-        let _ = std::fs::remove_dir_all(&scratch);
-        let (_release, feed_ts) = rechecked?;
-        if feed_ts > min_ts {
-            write_min_timestamp(&base, feed_ts);
+        let (pkg, feed_ts) = recheck_staged(&dir_clean, &trust, &current_version(), min_ts)?;
+        if let Some(ts) = feed_ts
+            && ts > min_ts
+        {
+            write_min_timestamp(&base, ts);
         }
 
         wait_for_exit(wait_pid);
@@ -1289,13 +1491,20 @@ mod tests {
 
     #[test]
     fn args_round_trip() {
-        let req = ApplyRequest {
+        let mut req = ApplyRequest {
+            version: Version::new(0, 2, 3),
             package: "C:\\Users\\a b\\p.nupkg".into(),
-            feed: "f.json".into(),
-            signature: "f.json.minisig".into(),
+            feed: Some(FeedFiles {
+                feed: "f.json".into(),
+                signature: "f.json.minisig".into(),
+            }),
             wait_pid: 42,
             restart: true,
         };
+        let parsed = parse_helper_args(req.to_args()).unwrap();
+        assert_eq!(parsed, Some(HelperMode::Apply(req.clone())));
+        // GitHub trust: a version and a path, nothing else.
+        req.feed = None;
         let parsed = parse_helper_args(req.to_args()).unwrap();
         assert_eq!(parsed, Some(HelperMode::Apply(req)));
     }
@@ -1312,6 +1521,54 @@ mod tests {
         assert!(parse_helper_args([APPLY_FLAG, "--package", "p"]).is_err());
         assert!(parse_helper_args([APPLY_FLAG, "--wait-pid", "x"]).is_err());
         assert!(parse_helper_args([APPLY_FLAG, "--bogus"]).is_err());
+        // No hash, size or half a feed from the app.
+        for bad in [
+            &[
+                APPLY_FLAG,
+                "--version",
+                "1.0.0",
+                "--package",
+                "p",
+                "--wait-pid",
+                "1",
+                "--sha256",
+                "x",
+            ][..],
+            &[
+                APPLY_FLAG,
+                "--version",
+                "1.0.0",
+                "--package",
+                "p",
+                "--wait-pid",
+                "1",
+                "--size",
+                "1",
+            ],
+            &[
+                APPLY_FLAG,
+                "--version",
+                "1.0.0",
+                "--package",
+                "p",
+                "--feed",
+                "f",
+                "--wait-pid",
+                "1",
+            ],
+            &[APPLY_FLAG, "--package", "p", "--wait-pid", "1"],
+            &[
+                APPLY_FLAG,
+                "--version",
+                "v1",
+                "--package",
+                "p",
+                "--wait-pid",
+                "1",
+            ],
+        ] {
+            assert!(parse_helper_args(bad).is_err(), "{bad:?}");
+        }
         assert!(
             parse_helper_args([STAGED_FLAG, "d", "--package", "p", "--wait-pid", "1"]).is_err()
         );
