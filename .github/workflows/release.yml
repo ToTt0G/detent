@@ -9,9 +9,12 @@
 # - Code signing (Authenticode) runs only when repository variables enable it
 #   (no certificate exists yet). Azure Artifact Signing uses OIDC; nothing is
 #   stored. SignPath needs a CI-user API token in the `release` environment.
-# - The update feed is signed with minisign. By default that happens OFFLINE
-#   on a maintainer's machine (the key never touches GitHub); the draft
-#   release is published only after the .minisig is uploaded. Setting
+# - Feed signing is optional. With no feed key compiled into Detent (today),
+#   installed apps trust a published release of this repository whose
+#   files match GitHub's own digests (crates/update/src/policy.rs): the
+#   draft only needs checking and publishing. Once a key exists, the feed
+#   is signed OFFLINE on a maintainer's machine (the key never touches
+#   GitHub) and the .minisig uploaded before publishing; setting
 #   vars.FEED_SIGNING=ci signs here instead, from a `release`-environment
 #   secret (weaker: whoever controls the workflow controls the key).
 # - Every third-party action is pinned to a full commit SHA.
@@ -318,7 +321,7 @@ jobs:
             echo "Draft created by the release workflow."
             echo
             echo "- Authenticode signed: $SIGNED"
-            echo "- Feed signed in CI: $FEED_SIGNED (otherwise: sign offline, upload releases.win.json.minisig, then publish)"
+            echo "- Feed signed in CI: $FEED_SIGNED (only needed once a feed key is compiled in: then sign offline and upload releases.win.json.minisig before publishing)"
             echo "- Verify provenance: \`gh attestation verify <file> --repo $GITHUB_REPOSITORY\`"
           } > "$RUNNER_TEMP/notes.md"
           gh release create "$GITHUB_REF_NAME" out/* --draft --verify-tag \

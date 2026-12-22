@@ -1,38 +1,51 @@
 # Releasing Detent
 
-How a Detent release is built, signed and published, and how the two trust
-anchors (the **feed key** and the **code-signing identity**) are created and
-kept. Read [THREAT_MODEL.md](THREAT_MODEL.md) T5 and [REVIEW.md](REVIEW.md)
-C5/I1 first: whoever controls either anchor can ship code to every user, into
-an app with an elevation path.
+How a Detent release is built, signed and published, and how its trust
+anchors are kept: today **the GitHub account that publishes releases**;
+optionally later a **feed key** and a **code-signing identity**. Read
+[THREAT_MODEL.md](THREAT_MODEL.md) T5 and [REVIEW.md](REVIEW.md) C5/I1
+first: whoever controls an anchor can ship code to every user, into an app
+with an elevation path.
 
 ## What protects an update
 
 The app (`detent-update`) finds the newest release in GitHub's public
 release list (pre-releases count, drafts don't) and reads **that release's**
-`releases.win.json`. The list is only a hint. The app applies an update only
-when **all** of these hold, and the elevated helper checks them **again** on
-its own admin-only copy:
+`releases.win.json`. It applies an update only when **all** of these hold,
+and the elevated helper checks them **again** itself, on its own admin-only
+copy of the package. The rule is in one place,
+`crates/update/src/policy.rs`.
 
-1. `releases.win.json` carries a valid **minisign** signature from a key
-   compiled into the binary (`crates/update/keys/release.pub`), with the
-   signed trusted comment `detent-feed v1 channel=win timestamp=<unix>`, and
-   the timestamp is not older than the newest feed already seen.
-2. The package's size and SHA-256 match that signed feed.
+1. **Which release is genuine.** Depends on the build:
+   - **No feed key compiled in** (`crates/update/keys/release.pub` has only
+     comments, as today): "GitHub trust". The release must be a published
+     (not draft) release of `ToTt0G/detent`, read from GitHub's API over
+     HTTPS, and the package's size and SHA-256 must match both
+     `releases.win.json` and the `digest` GitHub's API reports for the
+     uploaded file. A file with no digest is refused. The helper takes only
+     a version and the package path from the app and asks GitHub itself.
+   - **A feed key compiled in:** `releases.win.json` must carry a valid
+     **minisign** signature from it, with the signed trusted comment
+     `detent-feed v1 channel=win timestamp=<unix>`, and the timestamp must
+     not be older than the newest feed already seen. The package's size and
+     SHA-256 must match that signed feed.
+2. The version is strictly newer than the installed one.
 3. **Once a publisher is pinned** (`crates/update/src/trust.rs`), **every**
    executable in the package (ours, Velopack's `Squirrel.exe` and the
    execution stub) has a valid Authenticode signature from it.
 
-Today no publisher is pinned, so 1 and 2 decide alone: **whoever holds the
-feed key can ship code that the helper runs as administrator** (THREAT_MODEL
-T5). Pinning a publisher makes 3 mandatory again, with no other change. The
-rule is in one place (`crates/update/src/authenticode.rs`, module docs).
+Today there is neither a feed key nor a pinned publisher: **whoever controls
+the GitHub account (or a token that can publish releases) can ship code that
+the helper runs as administrator** (THREAT_MODEL T5). Keep two-factor
+sign-in on that account. Adding the feed key (the ceremony below) makes the
+signature required again; pinning a publisher makes 3 mandatory; nothing
+else changes in either case.
 
-**No key compiled in** (`release.pub` has only comments, as today): nothing
-is ever installed. The app still finds newer releases and offers
-`Get <version>`, which opens the release page. Adding the public key line
-(the ceremony below) is all it takes to turn self-update on. Debug builds
-also trust the dev key and honour `DETENT_DEV_SKIP_AUTHENTICODE=1`.
+A copy that can't update itself (not installed in Program Files: a portable
+or development run) or a release without a package for it offers
+`Get <version>`, which opens the release page. Debug builds also trust the
+dev key (so they use the feed-key rule) and honour
+`DETENT_DEV_SKIP_AUTHENTICODE=1`.
 
 The updater only touches Detent itself: with "Auto-update app" on it checks
 at most once a day (`Updater::due`); "Check for updates" in Settings checks
@@ -60,12 +73,15 @@ Checklist:
 - [ ] Repository variables set (below) and a test tag released to a draft.
 - [ ] `update-selftest signer` on the signed exe prints the expected identity (scripts/win-tests/pkg.ps1).
 
-### 2. Feed-key ceremony
+### 2. Feed-key ceremony (optional)
 
-The feed key is the anchor that matters most: until a publisher is pinned it
-alone decides what runs as administrator on every user's PC. It stays
-offline and is **never on GitHub** (no secret, no file, no CI) in the
-default setup. Nobody else creates it.
+Not needed today: without a feed key, releases are trusted as GitHub
+publishes them (above). The key is what to add once more people use Detent:
+then a stolen GitHub account alone can no longer ship an update. Once listed
+in `release.pub`, it alone decides (until a publisher is pinned) what runs
+as administrator on every user's PC, and every release needs step 5 below.
+It stays offline and is **never on GitHub** (no secret, no file, no CI) in
+the default setup. Nobody else creates it.
 
 The two commands (both prompt for the password):
 
@@ -140,17 +156,19 @@ user), and with `FEED_SIGNING=ci` the two feed-key secrets.
      failed or was cancelled: fix it, or re-run it
      (`gh run rerun <id>`), then re-run the release workflow.
 4. **Approve** the `release` environment when asked.
-5. **Sign the feed offline** (default): download `releases.win.json` from the
-   draft, check it lists the version and hashes you expect
-   (`gh attestation verify releases.win.json --repo <owner>/detent`), then
-   `cargo xtask sign-feed releases.win.json --key <usb>/detent-feed-key/detent-feed.key`
+5. **Check the draft.** Download `releases.win.json` from it and check it
+   lists the version and hashes you expect
+   (`gh attestation verify releases.win.json --repo <owner>/detent`). No
+   signing step is needed while no feed key is compiled in. **Only once a
+   feed key exists:** `cargo xtask sign-feed releases.win.json --key <usb>/detent-feed-key/detent-feed.key`
    (it prints `key: RELEASE key` when the key is the one in `release.pub`)
    and upload `releases.win.json.minisig` to the draft.
-6. **Publish** the draft (marking it pre-release is fine). Installed apps
-   see it in GitHub's release list within a day, or at once with "Check for
-   updates". A release published **without** the `.minisig` is never
-   installed: apps with a key show "Couldn't check" on a click and stay
-   quiet otherwise; apps without one offer `Get <version>`.
+6. **Publish** the draft (marking it pre-release is fine; GitHub keeps each
+   file's digest when a draft is published). Installed apps see it in
+   GitHub's release list within a day, or at once with "Check for
+   updates", and offer "Update to <version>". With a feed key, a release
+   published **without** the `.minisig` is never installed: those apps show
+   "Couldn't check" on a click and stay quiet otherwise.
 7. **winget:** fill in `packaging/winget/` and open a PR to
    microsoft/winget-pkgs (see its README).
 8. **AV submissions** (below), the same day.
@@ -241,8 +259,12 @@ powershell -ExecutionPolicy Bypass -File .\pkg.ps1 -Version 0.1.0
 It checks the version resources, manifests and icons of the three exes, the
 package contents (licences included, no per-user installer), the feed
 signature (and a tampered copy), package hash checks, the publisher pin
-against a real Microsoft-signed file, acceptance on the signed feed alone with no pin, and
-that `detent-app.exe` exits at once on Velopack's install hook.
+against a real Microsoft-signed file, acceptance on the signed feed alone with no pin, the
+helper's GitHub check of the real v0.2.1 release through its own HTTPS (no
+proxy, compiled-in roots; needs the network), and that `detent-app.exe`
+exits at once on Velopack's install hook. None of it applies an update: one
+real update of an installed MSI (from the previous release to the new one)
+is the only full test of the elevated path.
 
 **Why the MSI is built on Windows only:** `vpk` can cross-pack the nupkg and
 feed from Linux (`vpk [win] pack`), but its `--msi` option (WiX, bundled with
