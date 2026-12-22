@@ -183,8 +183,9 @@ pub(crate) enum UpdateFound {
     Nothing,
     /// Downloaded and verified: "Update to {version}".
     Ready(String),
-    /// Newer, but this build can't verify or install it: "Get {version}"
-    /// opens `page`.
+    /// Newer, but this copy can't install it itself (not installed in
+    /// Program Files, or the release has no package for it): "Get
+    /// {version}" opens `page`.
     Get { version: String, page: String },
 }
 
@@ -982,7 +983,10 @@ impl Backend {
         };
         on_thread("detent-app-apply", move || {
             let updater = detent_update::Updater::new(detent_update::Config::installed());
+            // Waits for the helper's verdict; a refusal leaves this app open
+            // with nothing changed (the helper's sentence is in the log).
             updater.apply(&ready, true).map(|()| true).map_err(|e| {
+                eprintln!("detent-app: update apply: {e}");
                 let kind = match e {
                     detent_update::UpdateError::ElevationCancelled => FailureKind::Cancelled,
                     _ => FailureKind::Other,

@@ -115,7 +115,9 @@ pub(crate) enum AppUpdate {
     None,
     /// Downloaded and verified: "Update to {0}".
     Ready(String),
-    /// Newer, but this build can't install it: "Get {version}" opens `page`.
+    /// Newer, but this copy can't install it itself (a portable or
+    /// development run, or a release without a package for it): "Get
+    /// {version}" opens `page`.
     Get {
         version: String,
         page: String,
@@ -937,7 +939,7 @@ impl DetentApp {
         .detach();
     }
 
-    /// "Get {version}": this build can't install it, so open its page.
+    /// "Get {version}": this copy can't install it itself, so open its page.
     pub(crate) fn get_update(&self, cx: &App) {
         if let AppUpdate::Get { page, .. } = &self.app_update {
             cx.open_url(page);
