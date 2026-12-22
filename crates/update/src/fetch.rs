@@ -211,6 +211,10 @@ impl Http {
 
 impl Fetch for Http {
     fn get_bytes(&self, url: &str, limit: u64) -> Result<Vec<u8>, UpdateError> {
+        #[cfg(feature = "update-test")]
+        if let Some(body) = crate::update_test::get(url) {
+            return body;
+        }
         let mut resp = self.call(url, Some(SHORT_TIMEOUT))?;
         let mut out = Vec::new();
         resp.body_mut()
@@ -235,6 +239,12 @@ impl Fetch for Http {
         limit: u64,
         sink: &mut dyn FnMut(&[u8]) -> Result<(), UpdateError>,
     ) -> Result<u64, UpdateError> {
+        #[cfg(feature = "update-test")]
+        if let Some(body) = crate::update_test::get(url) {
+            let body = body?;
+            sink(&body)?;
+            return Ok(body.len() as u64);
+        }
         let mut resp = self.call(url, None)?;
         let mut reader = resp
             .body_mut()

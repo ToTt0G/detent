@@ -8,6 +8,16 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[features]
+# CI's real-update test only (scripts/win-tests/self-update.ps1): "GitHub"
+# is a folder on the runner. Does not compile in a release build; the
+# release workflow also checks that the shipped binaries don't have it.
+update-test = []
+
+[[example]]
+name = "update-now"
+required-features = ["update-test"]
+
 [dependencies]
 minisign-verify = "0.3"
 serde.workspace = true

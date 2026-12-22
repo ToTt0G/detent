@@ -200,6 +200,10 @@ install its own malicious or vulnerable driver.
   PC-wide batch lock from before its checks until the new version is
   confirmed, and refuses if someone has it. Only then does it stop Detent's
   own programs (by their path in the install folder).
+- The update test in CI (RELEASING.md) offers its own releases through a
+  build feature, `update-test`. It can't be in a release: it doesn't compile
+  without debug assertions, and the release workflow refuses binaries that
+  contain its marker.
 - CI: pinned action SHAs, `cargo-deny`, provenance attestations, protected
   release environment, OIDC signing with no stored secrets.
 - Release binaries are built from a clean checkout **without a build

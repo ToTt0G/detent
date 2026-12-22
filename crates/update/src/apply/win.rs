@@ -189,6 +189,8 @@ struct WinDisk;
 impl Disk for WinDisk {
     fn replace(&self, from: &Path, to: &Path) -> io::Result<()> {
         retry(|| os::move_over(from, to))?;
+        #[cfg(feature = "update-test")]
+        crate::update_test::replaced(to);
         Ok(())
     }
 

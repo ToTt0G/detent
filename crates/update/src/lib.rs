@@ -91,6 +91,8 @@ pub mod schedule;
 #[cfg(test)]
 mod tests;
 pub mod trust;
+#[cfg(feature = "update-test")]
+mod update_test;
 
 use std::{path::PathBuf, time::SystemTime};
 

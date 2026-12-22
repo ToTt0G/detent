@@ -13,8 +13,9 @@ const RELEASE_FEED_KEYS: &str = include_str!("../keys/release.pub");
 /// Development feed key (`keys/dev.pub`): trusted **only by debug builds**,
 /// for testing the update path with `cargo xtask dist` output. Its secret
 /// half lives on a developer machine (`~/.config/detent-dev-keys/`), never
-/// in the repo or CI.
-#[cfg(debug_assertions)]
+/// in the repo or CI. Not in the `update-test` build either, which must take
+/// the same path as a release build (GitHub trust).
+#[cfg(all(debug_assertions, not(feature = "update-test")))]
 const DEV_FEED_KEYS: &str = include_str!("../keys/dev.pub");
 
 /// A code-signing publisher identity. We pin the identity, not a
@@ -70,7 +71,7 @@ pub(crate) fn parse_keys(text: &str) -> Result<Vec<PublicKey>, String> {
 pub fn feed_keys() -> Result<Vec<PublicKey>, String> {
     #[allow(unused_mut, reason = "debug builds add the dev key")]
     let mut keys = parse_keys(RELEASE_FEED_KEYS)?;
-    #[cfg(debug_assertions)]
+    #[cfg(all(debug_assertions, not(feature = "update-test")))]
     keys.extend(parse_keys(DEV_FEED_KEYS)?);
     Ok(keys)
 }

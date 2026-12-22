@@ -149,6 +149,19 @@ jobs:
       # very commit; `ci-gate` checked that.
       - name: Build (fxc.exe from the runner's Windows SDK)
         run: cargo build --release --locked -p detent-app -p detent-cli -p detent-helper
+      # The feature that lets CI's update test stand in for GitHub. It doesn't
+      # compile in a release build; this makes sure of it. (The update test
+      # checks that its own builds do contain the text.)
+      - name: The update-test feature is not in these builds
+        shell: bash
+        run: |
+          for exe in target/release/{detent-app,detent,detent-helper}.exe; do
+            test -s "$exe"
+            if grep -q 'detent-update-test' "$exe"; then
+              echo "::error::$exe was built with the update-test feature"
+              exit 1
+            fi
+          done
       - name: Stage binaries
         shell: bash
         run: |

@@ -82,5 +82,18 @@ codegen-units = 1
 strip = "symbols"
 debug = false
 
+# CI's real-update test (scripts/win-tests/self-update.ps1): close to a
+# release build, but quick to build three versions of. `detent-update` has
+# debug assertions on because its `update-test` feature refuses to compile
+# without them.
+[profile.update-test]
+inherits = "release"
+lto = false
+codegen-units = 16
+opt-level = 1
+
+[profile.update-test.package.detent-update]
+debug-assertions = true
+
 [profile.dev.package."*"]
 opt-level = 1                  # GPUI is painfully slow at opt-level 0

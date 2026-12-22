@@ -262,9 +262,39 @@ signature (and a tampered copy), package hash checks, the publisher pin
 against a real Microsoft-signed file, acceptance on the signed feed alone with no pin, the
 helper's GitHub check of the real v0.2.1 release through its own HTTPS (no
 proxy, compiled-in roots; needs the network), and that `detent-app.exe`
-exits at once on Velopack's install hook. None of it applies an update: one
-real update of an installed MSI (from the previous release to the new one)
-is the only full test of the elevated path.
+exits at once on Velopack's install hook. None of it applies an update; the
+next test does.
+
+### A real update, in CI
+
+The CI job **Windows (a real self-update)** installs, updates, breaks and
+removes Detent on GitHub's disposable, elevated runner, and a release can't
+be built unless it passed. `scripts/win-tests/self-update-build.sh` builds
+and packs three versions; `scripts/win-tests/self-update.ps1` installs the
+oldest MSI and then checks that
+
+- the update puts every file of the new version in place with the MSI's own
+  permissions, a standard user can start it and change nothing, the app is
+  started again, and nothing is left in the staging folders;
+- a newer MSI replaces an updated copy, and uninstalling removes everything;
+- the old version stays, complete and working, when the package is damaged,
+  a driver install is running, or a file is locked;
+- a helper killed while it replaces files is put right by the next helper
+  start, and by the next update.
+
+**Known gap:** an MSI *older* than the updated copy. An update changes the
+version Windows shows, not the version the MSI was registered with, so the
+0.2.3 MSI run over a 0.2.2 that updated itself to 0.2.4 goes ahead, keeps the
+newer programs instead of its own, and then removes them with the old
+product: Detent's programs are gone until an MSI is run again. Tell people
+to install the newest MSI. (An MSI of the same or a newer version is fine.)
+
+Never run it on a PC anyone uses. Its builds have the `update-test` feature:
+the folder `C:\detent-update-test` stands in for GitHub, so GitHub's own
+answers, HTTPS and the release list are not part of it (the unit tests and
+`pkg.ps1` cover those), and the runner is always elevated, so no UAC prompt
+appears. The feature doesn't compile in a release build, and the release
+workflow refuses binaries that contain its marker.
 
 **Why the MSI is built on Windows only:** `vpk` can cross-pack the nupkg and
 feed from Linux (`vpk [win] pack`), but its `--msi` option (WiX, bundled with
