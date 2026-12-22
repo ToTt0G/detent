@@ -93,3 +93,46 @@ jobs:
             target/release/detent-app.exe
             target/release/detent.exe
             target/release/detent-helper.exe
+
+      # ---- Test build: an MSI of this commit, pushes to main only ----------
+      # Never a release: this workflow can't write to the repository, and the
+      # MSI is a workflow artifact kept 7 days. Its version is a prerelease
+      # of the newest release tag (0.2.1-ci.<run> while v0.2.1 is the newest):
+      # vpk's MSI drops the prerelease (ProductVersion 0.2.1.0), and only an
+      # MSI with a higher version replaces it, which the next release has.
+      # Built from the cached CI build above: for testing only, never for
+      # distribution (docs/RELEASING.md, "Test builds").
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        if: ${{ success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'ToTt0G/detent' }}
+        with:
+          dotnet-version: "10.0.x"
+      - name: Test build MSI
+        id: testbuild
+        if: ${{ success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'ToTt0G/detent' }}
+        shell: bash
+        env:
+          DOTNET_CLI_TELEMETRY_OPTOUT: "1"
+          VPK_VERSION: "1.2.161" # keep in step with xtask/src/dist.rs
+        run: |
+          dotnet tool install -g vpk --version "$VPK_VERSION"
+          # The newest plain vX.Y.Z tag; the workspace version if none.
+          last="$(git ls-remote --tags --refs origin 'v*' | sed -n 's|.*refs/tags/v||p' |
+            grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1)"
+          if [ -z "$last" ]; then
+            last="$(cargo metadata --no-deps --format-version 1 --locked | jq -r '.packages[] | select(.name=="detent-cli") | .version')"
+          fi
+          version="$last-ci.$GITHUB_RUN_NUMBER"
+          mkdir -p dist/ci
+          cp target/release/{detent-app,detent,detent-helper}.exe dist/ci/
+          cargo xtask dist --bin-dir dist/ci --out dist/ci-pkg --version "$version"
+          mkdir dist/test-build
+          cp dist/ci-pkg/*.msi "dist/test-build/Detent-$version-TEST-BUILD.msi"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          ls -l dist/test-build
+      - if: ${{ success() && steps.testbuild.outcome == 'success' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: detent-${{ steps.testbuild.outputs.version }}-test-build-msi
+          path: dist/test-build/*.msi
+          retention-days: 7
+          if-no-files-found: error
