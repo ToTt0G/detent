@@ -25,6 +25,15 @@ use futures::{FutureExt, channel::oneshot, future::BoxFuture};
 /// Each list download gives up after this long.
 const TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Where the lists come from: Detent's list on GitHub, Microsoft's behind
+/// its `aka.ms` link (which redirects to its download server). Every
+/// redirect hop must stay on these.
+const HOSTS: &[&str] = &[
+    "raw.githubusercontent.com",
+    "aka.ms",
+    "download.microsoft.com",
+];
+
 struct Http(detent_update::fetch::Http);
 
 impl Fetch for Http {
@@ -47,9 +56,11 @@ pub fn open(data_dir: &Path) -> Arc<Store> {
     Arc::new(Store::open(
         data_dir.join(detent_blocklist::DIR),
         keys,
-        Some(Arc::new(Http(detent_update::fetch::Http::with_timeout(
-            TIMEOUT,
-        )))),
+        // The elevated agent: no proxy and no root certificate that the
+        // unelevated user could have added (detent_update::fetch docs).
+        Some(Arc::new(Http(
+            detent_update::fetch::Http::elevated(TIMEOUT).with_hosts(HOSTS),
+        ))),
         Box::new(crate::log::line),
         SystemTime::now(),
     ))
@@ -132,6 +143,33 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    /// Both lists' URLs pass the pinned hosts (before this list existed,
+    /// the updater's GitHub-only pin refused every list download).
+    #[test]
+    fn list_urls_are_on_the_pinned_hosts() {
+        use detent_update::fetch::check_url_in;
+        for url in [
+            detent_blocklist::store::DETENT_URL,
+            detent_blocklist::store::MICROSOFT_URL,
+            "https://download.microsoft.com/download/x/VulnerableDriverBlockList.zip",
+        ] {
+            assert!(check_url_in(url, HOSTS).is_ok(), "{url}");
+        }
+        assert!(check_url_in("https://evil.test/list", HOSTS).is_err());
+    }
+
+    /// Microsoft's real link, through the helper's own agent (redirect
+    /// included). `cargo test -p detent-helper -- --ignored live`.
+    #[test]
+    #[ignore = "network"]
+    fn live_microsoft_list_downloads() {
+        let http = Http(detent_update::fetch::Http::elevated(TIMEOUT).with_hosts(HOSTS));
+        let zip = http
+            .get(detent_blocklist::store::MICROSOFT_URL, 16 << 20)
+            .unwrap();
+        assert!(zip.starts_with(b"PK"), "not a zip");
     }
 
     #[test]

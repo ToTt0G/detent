@@ -15,10 +15,11 @@ serde_json.workspace = true
 thiserror.workspace = true
 semver = "1"
 sha2 = "0.11"
-# rustls with ring (pure Rust + asm, cross-builds cleanly; not aws-lc) and the
-# OS certificate verifier: Windows' own chain building, enterprise roots and
-# revocation.
-ureq = { version = "3.4", default-features = false, features = ["rustls-no-provider", "platform-verifier"] }
+# rustls with ring (pure Rust + asm, cross-builds cleanly; not aws-lc). The
+# app uses the OS certificate verifier (Windows' own chain building,
+# enterprise roots, revocation); the elevated helper uses Mozilla's roots
+# compiled in (webpki-roots), which no unelevated user can extend.
+ureq = { version = "3.4", default-features = false, features = ["rustls-no-provider", "platform-verifier", "rustls-webpki-roots"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 zip = { version = "9.10", default-features = false, features = ["deflate"] }
 

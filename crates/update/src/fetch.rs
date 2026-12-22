@@ -1,7 +1,22 @@
 //! HTTP GETs: the only network traffic of the updater. No identifiers, no
 //! cookies, a generic `Detent` user agent (PLAN: no telemetry beyond the
-//! update check). HTTPS only, to [`ALLOWED_HOSTS`] only, including every
-//! redirect (followed here, one hop at a time, so each is checked).
+//! update check). HTTPS only, to a pinned list of hosts only
+//! ([`ALLOWED_HOSTS`] for the updater), including every redirect (followed
+//! here, one hop at a time, so each is checked).
+//!
+//! Two kinds of agent:
+//!
+//! - [`Http::default`] / [`Http::with_timeout`], for the unelevated app:
+//!   Windows' own certificate verifier (enterprise roots, revocation) and
+//!   the proxy from the environment, like any other program of the user.
+//! - [`Http::elevated`], for the elevated helper, whose answers decide what
+//!   runs as administrator. Nothing an unelevated user controls may steer
+//!   it: **no proxy** (ureq would read `HTTPS_PROXY` and friends, which a
+//!   user sets in `HKCU\Environment` and an elevated process inherits) and
+//!   **Mozilla's root certificates compiled into the binary** (Windows'
+//!   default chain engine also trusts the user's own `CurrentUser\Root`
+//!   store, which the user can extend). A network that intercepts TLS
+//!   therefore breaks the helper's downloads; that is intended.
 
 use std::{io::Read, time::Duration};
 
@@ -22,6 +37,7 @@ pub trait Fetch: Send + Sync {
 
 /// The only hosts the updater talks to: GitHub's API (the release list),
 /// github.com (release downloads) and the storage it redirects downloads to.
+/// Other users of [`Http`] pass their own list ([`Http::with_hosts`]).
 pub const ALLOWED_HOSTS: &[&str] = &[
     "api.github.com",
     "github.com",
@@ -36,9 +52,9 @@ pub const SHORT_TIMEOUT: Duration = Duration::from_secs(20);
 /// Redirect hops followed per request.
 const MAX_REDIRECTS: usize = 5;
 
-/// Accepts only `https://<allowed host>/…`: no user info, no port, no other
-/// scheme or host.
-pub fn check_url(url: &str) -> Result<(), UpdateError> {
+/// Accepts only `https://<host in hosts>/…`: no user info, no port, no
+/// other scheme or host.
+pub fn check_url_in(url: &str, hosts: &[&str]) -> Result<(), UpdateError> {
     let refuse = || {
         UpdateError::Network(format!(
             "refusing {}",
@@ -47,15 +63,20 @@ pub fn check_url(url: &str) -> Result<(), UpdateError> {
     };
     let rest = url.strip_prefix("https://").ok_or_else(refuse)?;
     let host = rest.split(['/', '?', '#']).next().unwrap_or_default();
-    if host.contains(['@', ':']) || !ALLOWED_HOSTS.iter().any(|h| host.eq_ignore_ascii_case(h)) {
+    if host.contains(['@', ':']) || !hosts.iter().any(|h| host.eq_ignore_ascii_case(h)) {
         return Err(refuse());
     }
     Ok(())
 }
 
+/// [`check_url_in`] with the updater's [`ALLOWED_HOSTS`].
+pub fn check_url(url: &str) -> Result<(), UpdateError> {
+    check_url_in(url, ALLOWED_HOSTS)
+}
+
 /// Where a redirect from `from` to `location` goes: absolute `https://` URLs
 /// as they are, absolute paths on the same host; anything else is refused.
-fn redirect_target(from: &str, location: &str) -> Result<String, UpdateError> {
+fn redirect_target(from: &str, location: &str, hosts: &[&str]) -> Result<String, UpdateError> {
     let target = if location.starts_with("https://") {
         location.to_owned()
     } else if location.starts_with('/') && !location.starts_with("//") {
@@ -67,14 +88,15 @@ fn redirect_target(from: &str, location: &str) -> Result<String, UpdateError> {
             "bad redirect to {location:?}"
         )));
     };
-    check_url(&target)?;
+    check_url_in(&target, hosts)?;
     Ok(target)
 }
 
-/// ureq over rustls (ring) with the operating system's certificate verifier.
+/// ureq over rustls (ring), HTTPS to pinned hosts only.
 #[derive(Debug, Clone)]
 pub struct Http {
     agent: ureq::Agent,
+    hosts: &'static [&'static str],
 }
 
 impl Default for Http {
@@ -84,33 +106,72 @@ impl Default for Http {
 }
 
 impl Http {
-    /// An agent that gives up on any one request after `global` (connecting
-    /// gives up after 20 s, or `global` if shorter).
-    // ring is deprecated in rustls only for lacking post-quantum key
-    // exchange. That protects confidentiality against future decryption;
-    // our downloads are public and their integrity rests on minisign and
-    // Authenticode, not TLS. ring avoids aws-lc's C/cmake build when
-    // cross-compiling for Windows.
-    #[allow(deprecated, reason = "see comment: ring's only gap is PQ key exchange")]
+    /// The app's agent ([`ALLOWED_HOSTS`]): gives up on any one request
+    /// after `global` (connecting gives up after 20 s, or `global` if
+    /// shorter). Windows' certificate verifier; the environment's proxy.
     #[must_use]
     pub fn with_timeout(global: Duration) -> Self {
+        Self::build(global, ureq::tls::RootCerts::PlatformVerifier, true)
+    }
+
+    /// The elevated helper's agent: like [`Http::with_timeout`], but with no
+    /// proxy and only the compiled-in roots (see the module docs).
+    #[must_use]
+    pub fn elevated(global: Duration) -> Self {
+        Self::build(global, ureq::tls::RootCerts::WebPki, false)
+    }
+
+    /// The same agent, allowed to talk to `hosts` instead of
+    /// [`ALLOWED_HOSTS`] (every redirect hop included).
+    #[must_use]
+    pub fn with_hosts(mut self, hosts: &'static [&'static str]) -> Self {
+        self.hosts = hosts;
+        self
+    }
+
+    /// Does this agent ignore every proxy setting? (For tests.)
+    #[must_use]
+    pub fn ignores_proxies(&self) -> bool {
+        self.agent.config().proxy().is_none()
+    }
+
+    /// Does this agent trust only the compiled-in roots? (For tests.)
+    #[must_use]
+    pub fn uses_bundled_roots(&self) -> bool {
+        matches!(
+            self.agent.config().tls_config().root_certs(),
+            ureq::tls::RootCerts::WebPki
+        )
+    }
+
+    // ring is deprecated in rustls only for lacking post-quantum key
+    // exchange. That protects confidentiality against future decryption;
+    // our downloads are public and their integrity rests on the checks of
+    // the caller, not TLS alone. ring avoids aws-lc's C/cmake build when
+    // cross-compiling for Windows.
+    #[allow(deprecated, reason = "see comment: ring's only gap is PQ key exchange")]
+    fn build(global: Duration, roots: ureq::tls::RootCerts, env_proxy: bool) -> Self {
         let tls = ureq::tls::TlsConfig::builder()
             .provider(ureq::tls::TlsProvider::Rustls)
-            .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+            .root_certs(roots)
             .unversioned_rustls_crypto_provider(std::sync::Arc::new(
                 rustls::crypto::ring::default_provider(),
             ))
             .build();
-        let agent = ureq::Agent::config_builder()
+        let mut config = ureq::Agent::config_builder()
             .tls_config(tls)
             .https_only(true)
             .max_redirects(0)
             .timeout_connect(Some(global.min(Duration::from_secs(20))))
             .timeout_global(Some(global))
-            .user_agent("Detent")
-            .build()
-            .into();
-        Http { agent }
+            .user_agent("Detent");
+        if !env_proxy {
+            config = config.proxy(None);
+        }
+        Http {
+            agent: config.build().into(),
+            hosts: ALLOWED_HOSTS,
+        }
     }
 }
 
@@ -126,7 +187,7 @@ impl Http {
         url: &str,
         timeout: Option<Duration>,
     ) -> Result<ureq::http::Response<ureq::Body>, UpdateError> {
-        check_url(url)?;
+        check_url_in(url, self.hosts)?;
         let mut url = url.to_owned();
         for _ in 0..=MAX_REDIRECTS {
             let mut req = self.agent.get(&url).config();
@@ -142,7 +203,7 @@ impl Http {
                 .get("location")
                 .and_then(|v| v.to_str().ok())
                 .ok_or_else(|| UpdateError::Network("redirect without a location".into()))?;
-            url = redirect_target(&url, location)?;
+            url = redirect_target(&url, location, self.hosts)?;
         }
         Err(UpdateError::Network("too many redirects".into()))
     }
@@ -232,18 +293,62 @@ mod tests {
     fn redirects_stay_on_pinned_hosts() {
         let from = "https://github.com/o/r/releases/download/v1/a";
         assert_eq!(
-            redirect_target(from, "/o/r/b").unwrap(),
+            redirect_target(from, "/o/r/b", ALLOWED_HOSTS).unwrap(),
             "https://github.com/o/r/b"
         );
-        assert!(redirect_target(from, "https://release-assets.githubusercontent.com/p").is_ok());
+        assert!(
+            redirect_target(
+                from,
+                "https://release-assets.githubusercontent.com/p",
+                ALLOWED_HOSTS
+            )
+            .is_ok()
+        );
         for bad in [
             "https://evil.test/a",
             "//evil.test/a",
             "http://github.com/a",
             "a/b",
         ] {
-            assert!(redirect_target(from, bad).is_err(), "{bad}");
+            assert!(redirect_target(from, bad, ALLOWED_HOSTS).is_err(), "{bad}");
         }
+        // Another agent's list: GitHub's storage is off it.
+        let ms = &["aka.ms", "download.microsoft.com"];
+        assert!(
+            redirect_target("https://aka.ms/x", "https://download.microsoft.com/y", ms).is_ok()
+        );
+        assert!(
+            redirect_target(
+                "https://aka.ms/x",
+                "https://release-assets.githubusercontent.com/p",
+                ms
+            )
+            .is_err()
+        );
+    }
+
+    /// The elevated agent never takes a proxy from the environment (which
+    /// the unelevated user controls) and trusts only compiled-in roots; the
+    /// app's agent does take the environment's proxy, which shows the
+    /// variable was seen.
+    #[test]
+    fn elevated_agent_ignores_proxies_and_user_roots() {
+        // SAFETY: this is the only test in the crate that touches the
+        // environment, and nothing else reads proxy variables concurrently.
+        unsafe { std::env::set_var("HTTPS_PROXY", "http://127.0.0.1:9") };
+        let elevated = Http::elevated(SHORT_TIMEOUT);
+        let app = Http::with_timeout(SHORT_TIMEOUT);
+        // SAFETY: as above.
+        unsafe { std::env::remove_var("HTTPS_PROXY") };
+        assert!(elevated.ignores_proxies());
+        assert!(elevated.uses_bundled_roots());
+        assert!(!app.ignores_proxies());
+        assert!(!app.uses_bundled_roots());
+        // Hosts are still pinned, before any connection.
+        assert!(matches!(
+            elevated.get_bytes("https://evil.test/x", 10),
+            Err(UpdateError::Network(_))
+        ));
     }
 
     /// Real GitHub: the release list, and a feed behind its redirect to
