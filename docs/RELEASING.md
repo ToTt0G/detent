@@ -103,10 +103,18 @@ user), and with `FEED_SIGNING=ci` the two feed-key secrets.
    (optional; becomes the Velopack release notes).
 2. **Pre-flight on the Windows PC:** `cargo xtask dist` on Linux, sign the
    feed with the dev key, run `scripts/win-tests/pkg.ps1` (below). All PASS.
-3. **Tag:** `git tag -s v0.2.0 && git push origin v0.2.0`. The `Release`
-   workflow runs: checks, `cargo deny`, SBOM → Windows build → signing (if
-   enabled) → Velopack pack (per-machine MSI + full nupkg + feed) →
-   provenance attestations → a **draft** GitHub release.
+3. **Tag** a commit that is on `main`: push it there first, so CI runs on
+   it, then `git tag -s v0.2.0 && git push origin v0.2.0` (right away or
+   once CI is green). The `Release` workflow runs: CI gate and
+   tag/version check → Windows build (and the SBOM beside it) → signing
+   (if enabled) → Velopack pack (per-machine MSI + full nupkg + feed) →
+   provenance attestations → a **draft** GitHub release. About 17 minutes
+   plus the approval in step 4 when CI has already passed; the gate waits
+   up to 45 minutes for a CI run still going.
+   - **The gate fails** when no CI run exists for a push of that exact
+     commit to `main` (tag a commit that was pushed to `main`), or when it
+     failed or was cancelled: fix it, or re-run it
+     (`gh run rerun <id>`), then re-run the release workflow.
 4. **Approve** the `release` environment when asked.
 5. **Sign the feed offline** (default): download `releases.win.json` from the
    draft, check it lists the version and hashes you expect
@@ -120,6 +128,47 @@ user), and with `FEED_SIGNING=ci` the two feed-key secrets.
 8. **AV submissions** (below), the same day.
 
 Never re-upload changed files to a published release: make a new version.
+
+## What the release takes from CI
+
+The release workflow does not run fmt, clippy, the tests, `cargo deny` or
+`xtask icons --check` again. Its first job, `ci-gate` (token: `actions:
+read` only), requires a **successful** run of `ci.yml` for a **push to
+`main`** of **exactly the tagged commit**, waits for one still in progress
+(45 minutes at most), and fails if there is none, or it failed or was
+cancelled. CI on `main` never cancels its runs for that reason. Whatever
+only the release used to check (clippy of the whole workspace and the app's
+tests on Windows, the icons) now runs in CI.
+
+The trade-off: that CI run uses a shared build cache (`Swatinem/rust-cache`),
+so a poisoned cache could make CI pass when it should not. The cache affects
+**the checks only**: the binaries that ship are built by the release job
+from a clean checkout **without any cache**, and the gate only decides
+whether that build may start. See THREAT_MODEL T5.
+
+## Test builds (CI)
+
+Every push to `main` (not pull requests, not forks) also packs CI's release
+binaries into the per-machine MSI with `cargo xtask dist --version
+<last>-ci.<run>`, where `<last>` is the newest release tag: `0.2.1-ci.31`
+while `v0.2.1` is the newest. To get one: GitHub → **Actions** → **CI** →
+the run for the commit → **Artifacts** at the bottom of its summary →
+`detent-<version>-test-build-msi` (a zip with
+`Detent-<version>-TEST-BUILD.msi`). Kept 7 days.
+
+- **For testing only.** It is built from CI's cached build, unsigned, and
+  is never a release: CI cannot write to the repository. Don't hand it out.
+- **Why the last release's number:** vpk's MSI drops the prerelease part
+  (`0.2.1-ci.31` → ProductVersion `0.2.1.0`), and an MSI replaces only
+  lower versions. So the next release's MSI (`0.2.2.0`) replaces a test
+  build as it would replace 0.2.1. A test build named after the *next*
+  version would share that release's MSI version and stay installed beside
+  it.
+- Installed over the 0.2.1 release, both MSIs stay registered (same
+  version) until the next release removes both; uninstall Detent first
+  for a clean test.
+- "Apps & features" shows the test build's version; Detent's About and its
+  updater show the version the binaries were built with.
 
 ## SmartScreen and antivirus
 

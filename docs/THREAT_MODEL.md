@@ -131,6 +131,15 @@ install its own malicious or vulnerable driver.
   unverified copy of an admin-only file to a standard user.
 - CI: pinned action SHAs, `cargo-deny`, provenance attestations, protected
   release environment, OIDC signing with no stored secrets.
+- Release binaries are built from a clean checkout **without a build
+  cache**. The checks are not repeated at release time: the release
+  workflow requires a successful CI run of a push of the tagged commit to
+  `main` (read with an `actions: read` token only). **Trade-off:** that CI
+  run shares a build cache across runs, so a poisoned cache could only make
+  the *checks* pass wrongly; it never reaches the shipped binaries
+  (RELEASING.md, "What the release takes from CI"). CI's test-build MSIs
+  come from that cached build and are workflow artifacts for testing, never
+  releases.
 
 ### T6. Agents and prompt injection (CLI / MCP)
 
