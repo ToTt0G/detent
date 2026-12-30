@@ -97,6 +97,7 @@ impl PackageOps for Ops {
         Ok(PackageMembers {
             catalog: self.catalog.clone(),
             members: vec![inf.to_owned()],
+            unused: vec![],
             missing: vec![],
         })
     }
@@ -363,4 +364,109 @@ fn files_that_cant_be_checked_against_microsofts_list_are_refused() {
         e.message
     );
     assert!(installed.is_empty());
+}
+
+/// Signs by file name; checks nothing else.
+struct SignedNames(&'static [(&'static str, SignerClass)]);
+
+impl PackageOps for SignedNames {
+    fn verify_signature(
+        &self,
+        _: PathBuf,
+        members: Vec<PathBuf>,
+    ) -> BoxFuture<'static, Result<SignerClass, Failure>> {
+        let mut class = Err(verification("nothing to check"));
+        for m in &members {
+            let name = m.file_name().unwrap().to_str().unwrap();
+            class = match (self.0.iter().find(|(n, _)| *n == name), &class) {
+                (None, _) => Err(verification(format!("{name} is not covered"))),
+                (Some((_, c)), Ok(before)) if c != before => Err(verification("mixed")),
+                (Some((_, c)), _) => Ok(*c),
+            };
+            if class.is_err() {
+                break;
+            }
+        }
+        futures::future::ready(class).boxed()
+    }
+
+    fn install(
+        &self,
+        _: PathBuf,
+        _: DeviceInstanceId,
+        _: PackageKind,
+    ) -> BoxFuture<'static, Result<PackageInstall, Failure>> {
+        unreachable!("only the check is tested")
+    }
+}
+
+/// A folder removed again even when an assertion fails.
+struct TempDir(PathBuf);
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// A package folder with these files; `unused` ones are listed as such.
+fn package_dir(tag: &str, members: &[&str], unused: &[&str]) -> (TempDir, PackageMembers) {
+    let dir =
+        TempDir(std::env::temp_dir().join(format!("detent-members-{tag}-{}", std::process::id())));
+    let _ = std::fs::remove_dir_all(&dir.0);
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let put = |n: &&str| {
+        let p = dir.0.join(n);
+        std::fs::write(&p, b"x").unwrap();
+        p
+    };
+    let m = PackageMembers {
+        catalog: put(&"nv.cat"),
+        members: members.iter().map(put).collect(),
+        unused: unused.iter().map(put).collect(),
+        missing: vec![],
+    };
+    (dir, m)
+}
+
+#[test]
+fn unsigned_files_no_device_uses_are_removed_before_the_install() {
+    let ops = SignedNames(&[
+        ("nv.inf", SignerClass::Whql),
+        ("nv.sys", SignerClass::Whql),
+        ("spare.dll", SignerClass::Whql),
+        ("other.dll", SignerClass::Attestation),
+    ]);
+    let (dir, m) = package_dir(
+        "removed",
+        &["nv.inf", "nv.sys"],
+        &["spare.dll", "dlssg.dll", "other.dll"],
+    );
+    let (signer, files) = futures::executor::block_on(verify_members(&ops, m, "test")).unwrap();
+    assert_eq!(signer, SignerClass::Whql);
+    let kept = ["nv.inf", "nv.sys", "spare.dll", "nv.cat"].map(|n| dir.0.join(n));
+    assert_eq!(files, kept);
+    assert!(kept.iter().all(|f| f.is_file()));
+    assert!(!dir.0.join("dlssg.dll").exists());
+    assert!(!dir.0.join("other.dll").exists());
+}
+
+#[test]
+fn an_unsigned_file_a_device_uses_still_refuses_the_package() {
+    let ops = SignedNames(&[("nv.inf", SignerClass::Whql)]);
+    let (dir, m) = package_dir("refused", &["nv.inf", "nv.sys"], &["dlssg.dll"]);
+    let e = futures::executor::block_on(verify_members(&ops, m, "test")).unwrap_err();
+    assert_eq!(e.kind, FailureKind::Verification);
+    assert!(e.message.contains("nv.sys"), "{}", e.message);
+    // Refused as a whole: nothing was touched.
+    assert!(dir.0.join("dlssg.dll").exists());
+}
+
+#[test]
+fn an_unsigned_file_that_cannot_be_removed_refuses_the_package() {
+    let ops = SignedNames(&[("nv.inf", SignerClass::Whql)]);
+    let (dir, mut m) = package_dir("stuck", &["nv.inf"], &[]);
+    m.unused = vec![dir.0.join("gone.dll")];
+    let e = futures::executor::block_on(verify_members(&ops, m, "test")).unwrap_err();
+    assert!(e.message.contains("could not be removed"), "{}", e.message);
 }

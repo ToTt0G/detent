@@ -22,7 +22,9 @@
 //!    Microsoft driver signature for this Windows build (`WinVerifyTrust`
 //!    with the driver policy, in `detent_wu::package`). The **signer class
 //!    comes from the signing certificate** (its EKUs), never from the
-//!    candidate.
+//!    candidate. A file no install section leads to (another product's
+//!    leftover) that is not in the catalog is deleted from staging instead,
+//!    so Windows never sees it ([`verify_members`]).
 //! 5. **Policy again**, with the INF's version and date and the
 //!    certificate's signer in place of what the source claimed, and
 //!    Detent's own blocklist.
@@ -253,6 +255,68 @@ pub fn checked_candidate(
     Ok((real, kind))
 }
 
+/// Step 4 of the module docs: the signer class, and every file that stays in
+/// the package (its catalog included), all of them covered by the catalog.
+///
+/// Each of `members.members` must pass. An [unused](PackageMembers::unused)
+/// file that does not pass, or is signed as something else, is deleted from
+/// the staged package: nothing unsigned is ever handed to Windows, and if
+/// Windows did want the file, the install fails for want of it.
+///
+/// # Errors
+/// A required file fails the check, or an unsigned file can't be deleted.
+pub(crate) async fn verify_members(
+    ops: &dyn PackageOps,
+    members: PackageMembers,
+    what: &str,
+) -> Result<(SignerClass, Vec<PathBuf>), Failure> {
+    let PackageMembers {
+        catalog,
+        members: mut files,
+        unused,
+        ..
+    } = members;
+    let signer = ops.verify_signature(catalog.clone(), files.clone()).await?;
+    let covered = |r: Result<SignerClass, Failure>| r.is_ok_and(|s| s == signer);
+    if !unused.is_empty() {
+        // Usually all are signed: one check. If not, find out which.
+        if covered(ops.verify_signature(catalog.clone(), unused.clone()).await) {
+            files.extend(unused);
+        } else {
+            let mut removed = Vec::new();
+            for file in unused {
+                if covered(
+                    ops.verify_signature(catalog.clone(), vec![file.clone()])
+                        .await,
+                ) {
+                    files.push(file);
+                    continue;
+                }
+                let name = file.file_name().map_or_else(
+                    || file.display().to_string(),
+                    |n| n.to_string_lossy().into_owned(),
+                );
+                std::fs::remove_file(&file).map_err(|e| {
+                    verification(format!(
+                        "{name} is not covered by the package's signed catalog and could not be \
+                         removed: {e}"
+                    ))
+                })?;
+                removed.push(name);
+            }
+            if !removed.is_empty() {
+                crate::log::line(format!(
+                    "{what}: removed {} file(s) no device uses and the catalog does not cover: {}",
+                    removed.len(),
+                    removed.join(", ")
+                ));
+            }
+        }
+    }
+    files.push(catalog);
+    Ok((signer, files))
+}
+
 impl PackageInstaller {
     /// Whether `c` is installed here (not through Windows Update).
     #[must_use]
@@ -308,7 +372,11 @@ impl PackageInstaller {
         }
         if let Some(root) = &self.staging
             && (!in_staging(&members.catalog, root)
-                || members.members.iter().any(|m| !in_staging(m, root)))
+                || members
+                    .members
+                    .iter()
+                    .chain(&members.unused)
+                    .any(|m| !in_staging(m, root)))
         {
             return Err(verification(
                 "A driver package file lies outside Detent's admin staging folder.",
@@ -322,12 +390,7 @@ impl PackageInstaller {
                 members.missing.join(", ")
             ));
         }
-        let mut files = members.members.clone();
-        files.push(members.catalog.clone());
-        let signer = self
-            .ops
-            .verify_signature(members.catalog, members.members)
-            .await?;
+        let (signer, files) = verify_members(self.ops.as_ref(), members, &c.id.to_string()).await?;
         let lists = self.blocklists.current(std::time::SystemTime::now());
         let (real, how) = checked_candidate(&device, c, &pkg, signer, &lists.detent, self.policy)?;
         crate::blocklists::screen(self.blocklists.clone(), files).await?;

@@ -104,15 +104,28 @@ fn eq_outside_quotes(s: &str) -> Option<usize> {
     None
 }
 
+/// Whether `s` has a `;` comment (outside quotes).
+fn has_comment(s: &str) -> bool {
+    let mut quoted = false;
+    s.chars().any(|c| {
+        quoted ^= c == '"';
+        c == ';' && !quoted
+    })
+}
+
 impl Inf {
-    /// Parses INF text. Line continuations (`\` at the end) are joined.
+    /// Parses INF text. Line continuations (`\` at the end) are joined; a
+    /// `\` that ends a comment is not one, or the comment would hide the next
+    /// line (and the file it names) from the catalog check.
     #[must_use]
     pub fn parse(text: &str) -> Self {
         let mut sections: Vec<(String, Vec<Line>)> = Vec::new();
         let mut pending = String::new();
         for raw in text.lines() {
             let raw = raw.trim_end_matches('\r');
-            if let Some(stripped) = raw.trim_end().strip_suffix('\\') {
+            if let Some(stripped) = raw.trim_end().strip_suffix('\\')
+                && !has_comment(raw)
+            {
                 pending.push_str(stripped);
                 continue;
             }
@@ -421,6 +434,118 @@ pub fn source_files(inf: &Inf) -> Result<Vec<Vec<String>>, String> {
     Ok(out)
 }
 
+/// Most text [`unreached_files`] looks at, section names included: neither
+/// `%a%,%a%,…` with a long `a`, nor thousands of names that are each a prefix
+/// of thousands of sections, may turn an 8 MiB INF into gigabytes.
+const MAX_WALKED_BYTES: usize = 2 * MAX_INF_BYTES;
+
+/// Whether `name` (lower case) is `base` or `base` with a decoration
+/// (`base.ntamd64`).
+fn is_or_decorates(name: &str, base: &str) -> bool {
+    name.strip_prefix(base)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+}
+
+/// The files among `files` (from [`source_files`]) that nothing Windows
+/// installs from this INF refers to, by index.
+///
+/// Vendors build one INF text for many products and leave the source files
+/// and install sections of the others in it: NVIDIA's 582 driver for older
+/// GeForce cards lists `nvngx_dlssg.dll` and copies it in a section that no
+/// device in `[Manufacturer]` leads to. Windows' import skips such files,
+/// and their catalog may not cover them.
+///
+/// Starting from `[Manufacturer]` and the sections Windows runs by name, any
+/// value (or key) that is also a section's name leads to that section and to
+/// all its decorated variants, for every architecture. That reaches more
+/// than Windows does, on purpose: when in doubt a file counts as reached.
+/// An INF without devices, or one too big to walk, has no unreached files.
+fn unreached_files(inf: &Inf, files: &[Vec<String>]) -> std::collections::HashSet<usize> {
+    use std::collections::{BTreeMap, HashSet};
+
+    const ROOTS: [&str; 6] = [
+        "version",
+        "manufacturer",
+        "defaultinstall",
+        "defaultuninstall",
+        "classinstall32",
+        "interfaceinstall32",
+    ];
+    // These name every file or section without installing any.
+    const LISTS: [&str; 4] = [
+        "sourcedisksfiles",
+        "sourcedisksnames",
+        "destinationdirs",
+        "strings",
+    ];
+    let none = HashSet::new;
+    if inf.section("Manufacturer").next().is_none() {
+        return none();
+    }
+    let mut sections: BTreeMap<String, Vec<&[Line]>> = BTreeMap::new();
+    for (name, lines) in &inf.sections {
+        let name = name.to_ascii_lowercase();
+        if !LISTS.iter().any(|l| is_or_decorates(&name, l)) {
+            sections.entry(name).or_default().push(lines);
+        }
+    }
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut todo: Vec<String> = ROOTS.iter().map(|r| (*r).to_owned()).collect();
+    let mut walked: HashSet<&str> = HashSet::new();
+    let mut named: HashSet<String> = HashSet::new();
+    let mut budget = MAX_WALKED_BYTES;
+    while let Some(base) = todo.pop() {
+        // `base`, then every `base.…`.
+        let decorated = format!("{base}.");
+        let reached = sections.get_key_value(&base).into_iter().chain(
+            sections
+                .range(decorated.clone()..)
+                .take_while(|(n, _)| n.starts_with(&decorated)),
+        );
+        for (name, bodies) in reached {
+            let Some(left) = budget.checked_sub(name.len() + 1) else {
+                return none();
+            };
+            budget = left;
+            if !walked.insert(name) {
+                continue;
+            }
+            for l in bodies.iter().copied().flatten() {
+                for v in l.key.iter().chain(&l.values) {
+                    let text = inf.substitute(v).to_ascii_lowercase();
+                    let Some(left) = budget.checked_sub(text.len() + 1) else {
+                        return none();
+                    };
+                    budget = left;
+                    let text = text.trim().trim_start_matches('@').trim();
+                    if seen.contains(text) {
+                        continue;
+                    }
+                    // `%13%\x.dll`, or a command line naming one.
+                    for part in std::iter::once(text).chain(text.split_whitespace()) {
+                        let part = part.trim_matches('"');
+                        let file = part.rsplit(['\\', '/']).next().unwrap_or(part);
+                        if !named.contains(file) {
+                            named.insert(file.to_owned());
+                        }
+                    }
+                    seen.insert(text.to_owned());
+                    todo.push(text.to_owned());
+                }
+            }
+        }
+    }
+    files
+        .iter()
+        .enumerate()
+        .filter(|(_, rel)| {
+            rel.last()
+                .is_some_and(|n| !named.contains(&n.to_ascii_lowercase()))
+        })
+        .map(|(i, _)| i)
+        .collect()
+}
+
 /// The files of an extracted package that must hash into its catalog
 /// ([`package_members`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -428,8 +553,14 @@ pub struct PackageMembers {
     /// The catalog the INF names.
     pub catalog: std::path::PathBuf,
     /// The INF and every file its `[SourceDisksFiles]` name that is in the
-    /// package.
+    /// package, except [`unused`](Self::unused) ones.
     pub members: Vec<std::path::PathBuf>,
+    /// Files in the package that `[SourceDisksFiles]` name but nothing
+    /// Windows installs refers to: leftovers of the vendor's other
+    /// products. The catalog may not cover them. One it does not cover must
+    /// be **removed** before the package goes to Windows, so that it is as
+    /// good as [`missing`](Self::missing) even if this is wrong about it.
+    pub unused: Vec<std::path::PathBuf>,
     /// Files the INF names that the package does not contain (relative,
     /// `\`-separated). Vendors list files for other products or variants
     /// in one INF (NVIDIA's display INF does); a missing file cannot be
@@ -457,7 +588,8 @@ fn is_reparse_point(m: &std::fs::Metadata) -> bool {
 
 /// The files of an extracted package that must hash into its catalog:
 /// the INF itself and every file its `[SourceDisksFiles]` name that exists
-/// below the INF's folder. Fails if the INF names no catalog, the catalog
+/// below the INF's folder; those no install section leads to are listed
+/// apart ([`PackageMembers::unused`]). Fails if the INF names no catalog, the catalog
 /// is missing, a named path is not a regular file, or a name would leave
 /// the package.
 pub fn package_members(inf_path: &std::path::Path) -> Result<PackageMembers, String> {
@@ -485,16 +617,22 @@ pub fn package_members(inf_path: &std::path::Path) -> Result<PackageMembers, Str
     let catalog = plain_file(dir, &catalog_rel)?
         .ok_or_else(|| format!("the catalog {catalog_name} is not in the package"))?;
     let mut members = vec![inf_path.to_path_buf()];
+    let mut unused = Vec::new();
     let mut missing = Vec::new();
-    for rel in source_files(&inf).map_err(|n| format!("invalid source files entry: {n}"))? {
-        match plain_file(dir, &rel)? {
+    let files = source_files(&inf).map_err(|n| format!("invalid source files entry: {n}"))?;
+    let unreached = unreached_files(&inf, &files);
+    for (i, rel) in files.iter().enumerate() {
+        match plain_file(dir, rel)? {
             None => missing.push(rel.join("\\")),
+            // The catalog itself is never optional, whatever lists it.
+            Some(path) if unreached.contains(&i) && path != catalog => unused.push(path),
             Some(path) => members.push(path),
         }
     }
     Ok(PackageMembers {
         catalog,
         members,
+        unused,
         missing,
     })
 }
@@ -632,6 +770,127 @@ DiskName = "SteelSeries ""Disk"""
         }
     }
 
+    /// The shape of NVIDIA's 582.78 INF: one text for all products, where
+    /// `Section900` and what it copies belong to cards not in this driver.
+    const LEFTOVERS: &str = r#"
+[Version]
+Class       = Display
+CatalogFile = nv.cat
+[Manufacturer]
+%NV% = Devices,NTamd64.10.0...17134
+[Devices.NTamd64.10.0...17134]
+%D% = Section021, PCI\VEN_10DE&DEV_1C03
+[Section021]
+CopyFiles = Common_Copy, @Direct.dll
+AddReg    = Common_Reg
+[Section021.Services]
+AddService = svc, 2, Svc_Inst
+[Svc_Inst]
+ServiceBinary = %13%\svc.sys
+[Section900]
+CopyFiles = New_Copy
+AddReg    = New_Reg
+[Common_Copy]
+base.dll,,,
+renamed.dll,%SRC%
+[Common_Reg]
+HKR,,Tool,,"%13%\tool.exe -quiet"
+[New_Copy]
+dlssg.dll,,,
+[New_Reg]
+HKR,,Enc,,"%13%\av1.dll"
+[DestinationDirs]
+New_Copy = 13
+[SourceDisksFiles]
+base.dll = 1
+source.dll = 1
+direct.dll = 1
+svc.sys = 1
+tool.exe = 1
+dlssg.dll = 1
+av1.dll = 1
+[Strings]
+NV  = "NVIDIA"
+SRC = "Source.dll"
+D   = "GeForce"
+"#;
+
+    fn unreached(text: &str) -> Vec<String> {
+        let inf = Inf::parse(text);
+        let files = source_files(&inf).unwrap();
+        let mut left: Vec<String> = unreached_files(&inf, &files)
+            .into_iter()
+            .map(|i| files[i].join("\\"))
+            .collect();
+        left.sort();
+        left
+    }
+
+    #[test]
+    fn files_no_device_leads_to_are_unreached() {
+        assert_eq!(unreached(LEFTOVERS), ["av1.dll", "dlssg.dll"]);
+        // One more device, and they are needed.
+        let used = LEFTOVERS.replace(
+            "[Section021]",
+            "%D% = Section900, PCI\\VEN_10DE&DEV_2684\n[Section021]",
+        );
+        assert!(unreached(&used).is_empty());
+        // So are they when only a decorated variant leads there.
+        let decorated =
+            format!("{LEFTOVERS}\n[Section021.NT.HW]\nCopyFiles=New_Copy\nAddReg=New_Reg\n");
+        assert!(unreached(&decorated).is_empty());
+    }
+
+    #[test]
+    fn without_devices_every_file_counts() {
+        let inf = "[SourceDisksFiles]\na.sys=1\n[Other]\nCopyFiles=X\n";
+        assert!(unreached(inf).is_empty());
+    }
+
+    #[test]
+    fn an_inf_too_big_to_walk_has_no_unreached_files() {
+        let mut text = String::from("[SourceDisksFiles]\na.sys=1\n[Manufacturer]\nx=");
+        text.push_str(&"%a%,".repeat(100_000));
+        text.push_str(&format!("\n[Strings]\na=\"{}\"\n", "x".repeat(1000)));
+        let started = std::time::Instant::now();
+        assert!(unreached(&text).is_empty());
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+    }
+
+    #[test]
+    fn nested_section_names_do_not_blow_up_the_walk() {
+        // 8000 names, each a prefix of 600 long section names.
+        let mut text = String::from(
+            "[Strings]\nd=\"................................................................\"\n",
+        );
+        text.push_str("[SourceDisksFiles]\na.sys=1\n[Manufacturer]\n");
+        for n in 1..8000 {
+            text.push_str(&format!(
+                "x{}{}\n",
+                "%d%".repeat(n / 64),
+                ".".repeat(n % 64)
+            ));
+        }
+        for i in 0..600 {
+            text.push_str(&format!("[x{}{i}]\n", ".".repeat(8000)));
+        }
+        assert!(text.len() < MAX_INF_BYTES);
+        let started = std::time::Instant::now();
+        assert!(unreached(&text).is_empty());
+        assert!(started.elapsed() < std::time::Duration::from_secs(60));
+    }
+
+    #[test]
+    fn a_comment_ending_in_a_backslash_hides_nothing() {
+        let inf = Inf::parse(
+            "[SourceDisksFiles]\n; from C:\\x\\\na.sys=1\nb.sys=1 ; D:\\\nc.sys=1,\\\nsub\n",
+        );
+        assert_eq!(
+            source_files(&inf).unwrap(),
+            [vec!["a.sys"], vec!["b.sys"], vec!["sub", "c.sys"]]
+        );
+    }
+
     #[test]
     fn section_names_in_file_order() {
         let inf = Inf::parse("[Version]\nA=1\n[SourceDisksFiles.x86]\nb.sys=1\n[version]\n");
@@ -755,6 +1014,15 @@ DiskName = "SteelSeries ""Disk"""
                 .unwrap_err()
                 .contains("not a regular file")
         );
+        std::fs::write(dir.join("nv.inf"), LEFTOVERS).unwrap();
+        std::fs::write(dir.join("nv.cat"), b"cat").unwrap();
+        for f in ["base.dll", "dlssg.dll"] {
+            std::fs::write(dir.join(f), b"x").unwrap();
+        }
+        let p = package_members(&dir.join("nv.inf")).unwrap();
+        assert_eq!(p.members, [dir.join("nv.inf"), dir.join("base.dll")]);
+        assert_eq!(p.unused, [dir.join("dlssg.dll")]);
+        assert!(p.missing.contains(&"av1.dll".to_owned()));
         std::fs::write(dir.join("nocat.inf"), "[Version]\nClass=Net\n").unwrap();
         assert!(
             package_members(&dir.join("nocat.inf"))

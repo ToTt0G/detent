@@ -388,8 +388,11 @@ Microsoft Update Catalog, NVIDIA.
   the candidate); the device must have one of the ids the INF lists; the
   INF's class decides function driver vs. extension and must match the
   offer; **every file of the package that the INF names must hash into the
-  catalog**, and the catalog must pass `WinVerifyTrust` with the driver
-  policy for this Windows build. The **signer class comes from the signing
+  catalog** (one that no install section leads to, such as another
+  product's leftover in NVIDIA's INF, is deleted from staging if it does
+  not, so every file the INF names that Windows is handed is one the
+  catalog covers), and the catalog must pass `WinVerifyTrust` with the
+  driver policy for this Windows build. The **signer class comes from the signing
   certificate's EKUs**, never from the candidate. Policy runs again with
   the INF's version and date and that signer, then **Microsoft's
   vulnerable driver blocklist** is checked against the package's files and
@@ -549,7 +552,7 @@ blocklists apply.
   device whose driver differs from the backup in one confirmation**, makes a
   restore point, then per device copies the package into the admin-only
   staging folder and, on that copy, requires every file the INF names to
-  hash into its catalog and the catalog to pass `WinVerifyTrust` (an
+  hash into its catalog (as above) and the catalog to pass `WinVerifyTrust` (an
   unsigned package is refused), installs it on exactly that device and
   reads the device back. It is journaled as a batch, so History can undo
   it. Policy is not applied (a restore deliberately puts back older

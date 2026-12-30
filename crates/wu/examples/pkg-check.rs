@@ -83,6 +83,18 @@ fn main() {
                 }
                 Ok(p) => {
                     let (cat, n, missing) = (p.catalog.clone(), p.members.len(), p.missing);
+                    // Checked one by one: the helper deletes those that fail.
+                    let unused: Vec<_> = p
+                        .unused
+                        .into_iter()
+                        .map(|f| {
+                            let r = block_on(detent_wu::helper::verify_package_signature(
+                                cat.clone(),
+                                vec![f.clone()],
+                            ));
+                            json!({"file": f, "signed": r.is_ok()})
+                        })
+                        .collect();
                     match block_on(detent_wu::helper::verify_package_signature(
                         cat.clone(),
                         p.members,
@@ -91,7 +103,8 @@ fn main() {
                             println!(
                                 "{}",
                                 json!({"ok": true, "catalog": cat, "members": n,
-                                       "missing": missing, "signer": signer})
+                                       "unused": unused, "missing": missing,
+                                       "signer": signer})
                             );
                             0
                         }
@@ -99,7 +112,7 @@ fn main() {
                             println!(
                                 "{}",
                                 json!({"ok": false, "stage": "signature", "catalog": cat,
-                                       "members": n, "error": e.message})
+                                       "members": n, "unused": unused, "error": e.message})
                             );
                             1
                         }
