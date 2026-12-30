@@ -915,6 +915,7 @@ mod restore {
             Ok(PackageMembers {
                 catalog: inf.with_file_name("vendor.cat"),
                 members: vec![inf.to_owned()],
+                unused: Vec::new(),
                 missing: Vec::new(),
             })
         }

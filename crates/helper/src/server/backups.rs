@@ -446,10 +446,9 @@ async fn restore_one(
             members.missing.join(", ")
         ));
     }
-    let signer = backups
-        .ops
-        .verify_signature(members.catalog, members.members)
-        .await?;
+    let (signer, _) =
+        crate::packages::verify_members(backups.ops.as_ref(), members, &format!("restore {id}"))
+            .await?;
     if !matches!(
         signer,
         SignerClass::Inbox | SignerClass::Whql | SignerClass::Attestation
