@@ -3,10 +3,16 @@
 //! `detent.exe`, the lightweight Detent for people, scripts and AI agents:
 //!
 //! ```text
-//! detent scan | updates | install <id>… [--all] [--skip <id|category>…] [--category <name>…]
-//!        | undo [<batch>] | history | mcp [--allow-install]
+//! detent scan [--problems-only] [--category <name>…] [--query <text>]
+//!        | updates [--category <name>…] [--query <text>]
+//!        | install <id>… [--all] [--skip <id|category>…] [--category <name>…] [--dry-run]
+//!        | undo [<batch>] | history [--limit <n>] | mcp [--allow-install]
 //!        | depot pair <link | url code> | depot status | depot unpair
+//!        | sources list | enable <name> | disable <name>
+//!        | sources nvidia <game-ready|studio|off> | sources packs list|add|remove <folder>
+//!        | ignored list | add <device> | remove <device>
 //!        | notify [--install-task | --remove-task]
+//!        | completions <bash|zsh|fish|powershell|elvish>
 //! ```
 //!
 //! - [`args`]: the command line (clap).
@@ -44,7 +50,7 @@ use crate::{
     backend::{Backend, FakeBackend, SystemBackend},
     error::{CliError, Exit},
     ops::{InstallOptions, Request},
-    views::{Document, Envelope, ErrorData, InstallEventData, InstallEventJson},
+    views::{DeviceStatus, Document, Envelope, ErrorData, InstallEventData, InstallEventJson},
 };
 
 /// Where output goes. Progress and errors for people go to `err`; results
@@ -52,7 +58,8 @@ use crate::{
 pub struct Io<'a> {
     pub out: &'a mut dyn Write,
     pub err: &'a mut dyn Write,
-    /// `err` is a terminal: show a live status line during installs.
+    /// `err` is a terminal: show a live status line during searches
+    /// and installs.
     pub err_is_tty: bool,
 }
 
@@ -142,27 +149,55 @@ fn write(out: &mut dyn Write, s: &str) -> Result<(), CliError> {
         .map_err(|e| CliError::error(format!("Couldn't write output: {e}")))
 }
 
+/// Searches every source. On a terminal, a status line says how far it is; it
+/// is gone when this returns, also after a failure.
+async fn search(
+    cli: &Cli,
+    backend: &dyn Backend,
+    io: &mut Io<'_>,
+) -> Result<ops::Search, CliError> {
+    if cli.json || !io.err_is_tty {
+        return ops::search(backend).await;
+    }
+    let err = &mut *io.err;
+    // The status line is a nicety: failing to draw it must not stop a search.
+    let result = ops::search_with(backend, |p| {
+        let line = human::searching(&p);
+        let _ = write(err, &format!("{}{line}", human::CLEAR_LINE));
+    })
+    .await;
+    let _ = write(err, human::CLEAR_LINE);
+    result
+}
+
 async fn command(cli: &Cli, backend: &dyn Backend, io: &mut Io<'_>) -> Result<Exit, CliError> {
     let label = backend.label();
     match &cli.command {
-        Command::Scan => {
-            let data = ops::scan(backend, &ops::DeviceFilter::default()).await?;
+        Command::Scan(a) => {
+            let filter = ops::DeviceFilter {
+                categories: ops::parse_categories(&a.category)?,
+                statuses: if a.problems_only {
+                    vec![DeviceStatus::NeedsDriver, DeviceStatus::Problem]
+                } else {
+                    Vec::new()
+                },
+                query: a.query.clone(),
+            };
+            let only_problems = a.problems_only && a.category.is_empty() && a.query.is_none();
+            let data = ops::scan(backend, &filter).await?;
             if cli.json {
                 print_doc(io.out, &label, data, true)?;
             } else {
-                write(io.out, &human::scan(&data))?;
+                write(io.out, &human::scan(&data, only_problems))?;
             }
             Ok(Exit::Ok)
         }
-        Command::Updates => {
-            if !cli.json && io.err_is_tty {
-                write(io.err, "Searching for updates…\r")?;
-            }
-            let search = ops::search(backend).await;
-            if !cli.json && io.err_is_tty {
-                write(io.err, "\r\x1b[2K")?;
-            }
-            let data = search?.updates_data(&ops::UpdateFilter::default());
+        Command::Updates(a) => {
+            let filter = ops::UpdateFilter {
+                categories: ops::parse_categories(&a.category)?,
+                query: a.query.clone(),
+            };
+            let data = search(cli, backend, io).await?.updates_data(&filter);
             if cli.json {
                 print_doc(io.out, &label, data, true)?;
             } else {
@@ -172,22 +207,32 @@ async fn command(cli: &Cli, backend: &dyn Backend, io: &mut Io<'_>) -> Result<Ex
         }
         Command::Install(a) => {
             // Fail before a minute-long search if installing can't work here.
-            backend.runner(ClientKind::Cli)?;
-            let search = ops::search(backend).await?;
+            // A dry run needs no helper.
+            if !a.dry_run {
+                backend.runner(ClientKind::Cli)?;
+            }
+            let search = search(cli, backend, io).await?;
             for w in &search.warnings {
                 if !cli.json {
                     write(io.err, &format!("Note: {}\n", human::clean(&w.message)))?;
                 }
             }
-            let plan = ops::plan(
-                &search.evaluation.offered,
-                &Request {
-                    ids: a.ids.clone(),
-                    all: a.all,
-                    categories: a.category.clone(),
-                    skip: a.skip.clone(),
-                },
-            )?;
+            let request = Request {
+                ids: a.ids.clone(),
+                all: a.all,
+                categories: a.category.clone(),
+                skip: a.skip.clone(),
+            };
+            if a.dry_run {
+                let data = ops::plan_data(&search, &request)?;
+                if cli.json {
+                    print_doc(io.out, &label, data, false)?;
+                } else {
+                    write(io.out, &human::plan(&data))?;
+                }
+                return Ok(Exit::Ok);
+            }
+            let plan = ops::plan(&search.evaluation.offered, &request)?;
             if plan.items.is_empty() {
                 // Not an error: everything asked for was skipped or excluded.
                 if cli.json {
@@ -245,8 +290,11 @@ async fn command(cli: &Cli, backend: &dyn Backend, io: &mut Io<'_>) -> Result<Ex
             }
             Ok(exit)
         }
-        Command::History => {
-            let data = ops::history(backend)?;
+        Command::History { limit } => {
+            let mut data = ops::history(backend)?;
+            if let Some(n) = limit {
+                data.entries.truncate(n.get());
+            }
             if cli.json {
                 print_doc(io.out, &label, data, true)?;
             } else {
@@ -291,6 +339,14 @@ async fn command(cli: &Cli, backend: &dyn Backend, io: &mut Io<'_>) -> Result<Ex
             } else {
                 write(io.out, &human::notify(&data))?;
             }
+            Ok(Exit::Ok)
+        }
+        Command::Completions { shell } => {
+            // A script, not a document: --json changes nothing.
+            io.out
+                .write_all(&args::completions(*shell))
+                .and_then(|()| io.out.flush())
+                .map_err(|e| CliError::error(format!("Couldn't write output: {e}")))?;
             Ok(Exit::Ok)
         }
         Command::Mcp { .. } => Err(CliError::usage("mcp runs on stdio; use run_mcp")),

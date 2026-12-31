@@ -1,7 +1,9 @@
 //! Command-line arguments (clap derive). Parsing only: no I/O here, so the
 //! whole grammar is unit-tested.
 
-use clap::{Args, Parser, Subcommand, ValueEnum};
+use std::num::NonZeroUsize;
+
+use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
 
 /// `detent`: the lightweight Detent for people, scripts and AI agents.
 #[derive(Parser, Debug, Clone, PartialEq, Eq)]
@@ -11,7 +13,9 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
     about = "Free, open-source Windows driver updater",
     long_about = "Free, open-source Windows driver updater.\n\n\
         Drivers change only when you confirm in Detent's own window. \
-        Every command except install and undo is read-only.",
+        Only install and undo change drivers, and install --dry-run only \
+        shows what would happen. depot, sources, ignored and notify change \
+        Detent's own settings; everything else only reads.",
     after_help = "Exit codes: 0 ok, 1 error, 2 usage, 3 some installs failed, \
         4 declined or cancelled, 5 unknown id, 6 not available here.\n\
         Docs: docs/CLI.md"
@@ -91,10 +95,11 @@ pub enum FakeTiming {
 #[derive(Subcommand, Debug, Clone, PartialEq, Eq)]
 pub enum Command {
     /// List this PC's devices and their drivers (read-only, no network).
-    Scan,
+    Scan(ScanArgs),
     /// Search for driver updates (read-only).
-    Updates,
-    /// Install updates. Detent's own window asks you to confirm first.
+    Updates(UpdatesArgs),
+    /// Install updates. Detent's own window asks you to confirm first;
+    /// --dry-run only shows what would be installed.
     Install(InstallArgs),
     /// Roll back a batch (default: the most recent one that can be undone).
     Undo {
@@ -102,7 +107,11 @@ pub enum Command {
         batch: Option<u64>,
     },
     /// Show what Detent has changed.
-    History,
+    History {
+        /// Only the newest N entries.
+        #[arg(long, value_name = "N")]
+        limit: Option<NonZeroUsize>,
+    },
     /// Use your own driver server (see docs/DEPOT.md).
     #[command(subcommand)]
     Depot(DepotCommand),
@@ -119,6 +128,65 @@ pub enum Command {
         #[arg(long)]
         allow_install: bool,
     },
+    /// Print a script that completes detent's commands in your shell.
+    Completions {
+        /// The shell to complete in.
+        #[arg(value_enum)]
+        shell: clap_complete::Shell,
+    },
+}
+
+/// `detent scan` arguments.
+#[derive(Args, Debug, Clone, PartialEq, Eq, Default)]
+pub struct ScanArgs {
+    /// Only devices without a working driver or with another problem.
+    #[arg(long)]
+    pub problems_only: bool,
+
+    /// Only this category, e.g. display (repeatable).
+    #[arg(long, value_name = "NAME")]
+    pub category: Vec<String>,
+
+    /// Only devices with this text in the name, manufacturer, driver or
+    /// hardware ids.
+    #[arg(long, value_name = "TEXT")]
+    pub query: Option<String>,
+}
+
+/// `detent updates` arguments.
+#[derive(Args, Debug, Clone, PartialEq, Eq, Default)]
+pub struct UpdatesArgs {
+    /// Only this category, e.g. display (repeatable).
+    #[arg(long, value_name = "NAME")]
+    pub category: Vec<String>,
+
+    /// Only updates with this text in the device name, title, provider or
+    /// ids.
+    #[arg(long, value_name = "TEXT")]
+    pub query: Option<String>,
+}
+
+/// The completion script for `shell`.
+#[must_use]
+pub fn completions(shell: clap_complete::Shell) -> Vec<u8> {
+    let mut script = Vec::new();
+    clap_complete::generate(shell, &mut visible(&Cli::command()), "detent", &mut script);
+    script
+}
+
+/// `c` without its hidden (testing) flags, which `clap_complete` would
+/// suggest. Only what completion scripts use is copied.
+fn visible(c: &clap::Command) -> clap::Command {
+    let mut v = clap::Command::new(c.get_name().to_owned())
+        .args(c.get_arguments().filter(|a| !a.is_hide_set()).cloned())
+        .subcommands(c.get_subcommands().map(visible));
+    if let Some(about) = c.get_about() {
+        v = v.about(about.clone());
+    }
+    if let Some(version) = c.get_version() {
+        v = v.version(version.to_owned());
+    }
+    v
 }
 
 /// `detent depot` subcommands.
@@ -194,6 +262,11 @@ pub struct InstallArgs {
     /// Don't retry a failed driver automatically (the CLI retries once).
     #[arg(long)]
     pub no_retry: bool,
+
+    /// Only show what would be installed, in order. Installs nothing and
+    /// opens no window.
+    #[arg(long)]
+    pub dry_run: bool,
 }
 
 #[cfg(test)]
@@ -206,18 +279,108 @@ mod tests {
 
     #[test]
     fn verify_clap_definition() {
-        use clap::CommandFactory;
         Cli::command().debug_assert();
     }
 
     #[test]
     fn read_only_commands() {
         let c = parse(&["scan", "--json"]).unwrap();
-        assert_eq!(c.command, Command::Scan);
+        assert_eq!(c.command, Command::Scan(ScanArgs::default()));
         assert!(c.json);
         assert_eq!(c.fake, None);
-        assert_eq!(parse(&["updates"]).unwrap().command, Command::Updates);
-        assert_eq!(parse(&["history"]).unwrap().command, Command::History);
+        assert_eq!(
+            parse(&["updates"]).unwrap().command,
+            Command::Updates(UpdatesArgs::default())
+        );
+        assert_eq!(
+            parse(&["history"]).unwrap().command,
+            Command::History { limit: None }
+        );
+    }
+
+    #[test]
+    fn filters_and_limit() {
+        assert_eq!(
+            parse(&[
+                "scan",
+                "--problems-only",
+                "--category",
+                "usb",
+                "--category",
+                "audio",
+                "--query",
+                "intel"
+            ])
+            .unwrap()
+            .command,
+            Command::Scan(ScanArgs {
+                problems_only: true,
+                category: vec!["usb".into(), "audio".into()],
+                query: Some("intel".into()),
+            })
+        );
+        assert_eq!(
+            parse(&["updates", "--category", "display", "--query", "geforce"])
+                .unwrap()
+                .command,
+            Command::Updates(UpdatesArgs {
+                category: vec!["display".into()],
+                query: Some("geforce".into()),
+            })
+        );
+        assert!(parse(&["updates", "--problems-only"]).is_err());
+        assert_eq!(
+            parse(&["history", "--limit", "3"]).unwrap().command,
+            Command::History {
+                limit: NonZeroUsize::new(3)
+            }
+        );
+        assert!(parse(&["history", "--limit", "0"]).is_err());
+        assert!(parse(&["history", "--limit", "-1"]).is_err());
+    }
+
+    #[test]
+    fn dry_run_goes_with_every_way_to_choose() {
+        for args in [
+            &["install", "wu:a:1", "--dry-run"][..],
+            &["install", "--all", "--skip", "usb", "--dry-run"],
+            &["install", "--category", "audio", "--dry-run"],
+        ] {
+            let Command::Install(a) = parse(args).unwrap().command else {
+                panic!("not install")
+            };
+            assert!(a.dry_run);
+        }
+        assert!(
+            parse(&["install", "--dry-run"]).is_err(),
+            "says nothing to install"
+        );
+    }
+
+    #[test]
+    fn completions_cover_the_commands_and_no_hidden_flag() {
+        for shell in ["bash", "zsh", "fish", "powershell", "elvish"] {
+            let Command::Completions { shell } = parse(&["completions", shell]).unwrap().command
+            else {
+                panic!("not completions")
+            };
+            let s = String::from_utf8(completions(shell)).unwrap();
+            for word in [
+                "scan",
+                "completions",
+                "dry-run",
+                "problems-only",
+                "json",
+                "fake",
+            ] {
+                assert!(s.contains(word), "{shell}: {word}");
+            }
+            for hidden in ["fake-timing", "test-helper"] {
+                assert!(!s.contains(hidden), "{shell}: {hidden}");
+            }
+        }
+        assert!(parse(&["completions"]).is_err());
+        assert!(parse(&["completions", "cmd"]).is_err());
     }
 
     #[test]

@@ -45,6 +45,7 @@ futures = { version = "0.3", default-features = false, features = ["std", "async
 futures-timer = "3"
 tracing = "0.1"
 clap = { version = "4", features = ["derive"] }
+clap_complete = "4"
 gpui = "0.3.0"
 gpui_platform = "0.3.0"
 

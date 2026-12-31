@@ -1,0 +1,35 @@
+{
+  "schema_version": 1,
+  "kind": "scan",
+  "backend": "fake:prototype",
+  "untrusted_fields": [
+    "data.devices[].name",
+    "data.devices[].manufacturer",
+    "data.devices[].class_name",
+    "data.devices[].driver.provider"
+  ],
+  "data": {
+    "devices": [
+      {
+        "id": "FAKE\\DISPLAY\\0000",
+        "name": "NVIDIA GeForce RTX 4070",
+        "manufacturer": null,
+        "category": "display",
+        "class_name": "Display",
+        "hardware_ids": [
+          "FAKE\\VEN_DE7E&DEV_0000"
+        ],
+        "status": "ok",
+        "problem_code": null,
+        "driver": {
+          "inf_name": "oem0.inf",
+          "provider": "NVIDIA",
+          "version": "566.36.0.0",
+          "date": "2024-12-05",
+          "signer": "whql"
+        }
+      }
+    ],
+    "total_devices": 19
+  }
+}

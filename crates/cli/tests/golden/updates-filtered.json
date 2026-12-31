@@ -1,0 +1,43 @@
+{
+  "schema_version": 1,
+  "kind": "updates",
+  "backend": "fake:prototype",
+  "untrusted_fields": [
+    "data.updates[].device_name",
+    "data.updates[].title",
+    "data.updates[].provider",
+    "data.warnings[].message",
+    "data.ignored[].device_name",
+    "data.ignored[].title",
+    "data.ignored[].provider"
+  ],
+  "data": {
+    "updates": [
+      {
+        "id": "wu:de7e0000-0000-4000-8000-000000000002:200",
+        "device_id": "FAKE\\AUDIO\\0002",
+        "device_name": "Realtek High Definition Audio",
+        "category": "audio",
+        "tier": "normal",
+        "title": "Realtek - Audio - 6.0.9733.1",
+        "provider": "Realtek",
+        "installed_version": "6.0.9549.1",
+        "version": "6.0.9733.1",
+        "date": "2024-10-08",
+        "size_bytes": 64000000,
+        "source": "windows_update",
+        "upstream": null,
+        "signer": "whql",
+        "reason": "newer",
+        "reboot_likely": false,
+        "in_install_all": true
+      }
+    ],
+    "total_bytes": 64000000,
+    "not_offered": [],
+    "warnings": [],
+    "total_updates": 5,
+    "ignored": [],
+    "age_seconds": 0
+  }
+}

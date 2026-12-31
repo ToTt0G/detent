@@ -12,10 +12,26 @@
 
 #![allow(clippy::unwrap_used, reason = "tests")]
 
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use clap::Parser;
-use detent_cli::{Io, args::Cli, backend_for, error::Exit, run, views};
+use detent_cli::{
+    Io,
+    args::Cli,
+    backend::{Backend, DeviceUndo},
+    backend_for,
+    error::{CliError, Exit},
+    run, views,
+};
+use detent_core::{
+    ids::EntryId,
+    journal::Journal,
+    source::{BatchRunner, Inventory, Source},
+};
+use detent_ipc::ClientKind;
 use serde_json::Value;
 
 fn dir(sub: &str) -> PathBuf {
@@ -44,11 +60,21 @@ fn golden(path: &Path, actual: &str) {
 
 /// Runs `detent <args>` against fake data with no delays.
 fn detent(args: &[&str]) -> (Exit, String, String) {
+    detent_on(args, false, |b| b)
+}
+
+/// [`detent`], with stderr a terminal or not, on `wrap`'s version of the fake
+/// PC.
+fn detent_on(
+    args: &[&str],
+    err_is_tty: bool,
+    wrap: impl FnOnce(Arc<dyn Backend>) -> Arc<dyn Backend>,
+) -> (Exit, String, String) {
     let argv = ["detent", "--fake-timing", "instant"]
         .into_iter()
         .chain(args.iter().copied());
     let cli = Cli::try_parse_from(argv).unwrap();
-    let backend = backend_for(&cli);
+    let backend = wrap(backend_for(&cli));
     let (mut out, mut err) = (Vec::new(), Vec::new());
     let exit = run(
         &cli,
@@ -56,7 +82,7 @@ fn detent(args: &[&str]) -> (Exit, String, String) {
         &mut Io {
             out: &mut out,
             err: &mut err,
-            err_is_tty: false,
+            err_is_tty,
         },
     );
     (
@@ -273,4 +299,228 @@ fn human_install() {
         &dir("tests/golden/install-all.txt"),
         &format!("{err}---\n{out}"),
     );
+}
+
+#[test]
+fn human_filters() {
+    human("scan-problems.txt", &["scan", "--fake", "--problems-only"]);
+    human(
+        "updates-filtered.txt",
+        &[
+            "updates",
+            "--fake",
+            "--category",
+            "audio",
+            "--category",
+            "network",
+        ],
+    );
+}
+
+#[test]
+fn json_filters() {
+    json_doc(
+        "scan-filtered.json",
+        "scan",
+        &[
+            "scan",
+            "--json",
+            "--fake",
+            "--category",
+            "display",
+            "--query",
+            "nvidia",
+        ],
+        Exit::Ok,
+    );
+    json_doc(
+        "updates-filtered.json",
+        "updates",
+        &["updates", "--json", "--fake", "--query", "realtek"],
+        Exit::Ok,
+    );
+}
+
+#[test]
+fn filters_that_hide_everything_say_so() {
+    let (exit, out, _) = detent(&["updates", "--fake", "--query", "nonesuch"]);
+    assert_eq!(exit, Exit::Ok);
+    assert_eq!(out, "No matching updates (5 in all).\n");
+    let (exit, out, _) = detent(&["scan", "--fake", "--problems-only", "--category", "usb"]);
+    assert_eq!(exit, Exit::Ok);
+    assert_eq!(out, "No matching devices (19 in all).\n");
+}
+
+/// The fake PC without a helper, and optionally with no way to search.
+struct Broken {
+    pc: Arc<dyn Backend>,
+    sources: bool,
+}
+
+impl Backend for Broken {
+    fn label(&self) -> String {
+        self.pc.label()
+    }
+    fn inventory(&self) -> Result<Arc<dyn Inventory>, CliError> {
+        self.pc.inventory()
+    }
+    fn sources(&self) -> Result<Vec<Arc<dyn Source>>, CliError> {
+        if self.sources {
+            self.pc.sources()
+        } else {
+            Err(CliError::error("no search"))
+        }
+    }
+    fn runner(&self, _: ClientKind) -> Result<Arc<dyn BatchRunner>, CliError> {
+        Err(CliError::unavailable("no helper"))
+    }
+    fn journal(&self) -> Result<Journal, CliError> {
+        self.pc.journal()
+    }
+    fn rollback_entry(
+        &self,
+        entry: EntryId,
+        client: ClientKind,
+    ) -> futures::future::BoxFuture<'_, Result<Vec<DeviceUndo>, CliError>> {
+        self.pc.rollback_entry(entry, client)
+    }
+}
+
+fn no_helper(pc: Arc<dyn Backend>) -> Arc<dyn Backend> {
+    Arc::new(Broken { pc, sources: true })
+}
+
+fn no_search(pc: Arc<dyn Backend>) -> Arc<dyn Backend> {
+    Arc::new(Broken { pc, sources: false })
+}
+
+#[test]
+fn dry_run_needs_no_helper() {
+    let args = ["install", "--all", "--skip", "display", "--fake"];
+    let (exit, _, err) = detent_on(&args, false, no_helper);
+    assert_eq!(exit, Exit::Unavailable, "{err}");
+
+    let mut args = args.to_vec();
+    args.push("--dry-run");
+    let (exit, out, err) = detent_on(&args, false, no_helper);
+    assert_eq!((exit, err.as_str()), (Exit::Ok, ""));
+    golden(&dir("tests/golden/plan.txt"), &out);
+
+    args.push("--json");
+    let (exit, out, err) = detent_on(&args, true, no_helper);
+    assert_eq!((exit, err.as_str()), (Exit::Ok, ""));
+    assert_eq!(out.lines().count(), 1, "{out}");
+    let doc: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(doc["kind"], "plan");
+    assert_valid("plan", &doc);
+    golden(&dir("tests/golden/plan.json"), &out);
+}
+
+#[test]
+fn dry_run_with_nothing_left_and_bad_requests() {
+    let (exit, out, _) = detent(&[
+        "install",
+        "--fake",
+        "--dry-run",
+        "--category",
+        "audio",
+        "--skip",
+        "audio",
+    ]);
+    assert_eq!(exit, Exit::Ok);
+    assert!(
+        out.starts_with("Nothing to install.\n\nLeft out\n"),
+        "{out}"
+    );
+    let (exit, _, _) = detent(&["install", "--fake", "--dry-run", "wu:0000:1"]);
+    assert_eq!(exit, Exit::NotFound);
+    let (exit, _, _) = detent(&["install", "--fake", "--dry-run", "--category", "gpu"]);
+    assert_eq!(exit, Exit::Usage);
+}
+
+#[test]
+fn an_unknown_category_fails_before_the_search() {
+    for args in [
+        ["updates", "--fake", "--category", "gpu"],
+        ["scan", "--fake", "--category", "gpu"],
+    ] {
+        let (exit, out, err) = detent_on(&args, true, no_search);
+        assert_eq!((exit, out.as_str()), (Exit::Usage, ""));
+        assert!(err.starts_with("detent: Unknown category \"gpu\""), "{err}");
+    }
+}
+
+/// A search draws one status line on a terminal and removes it before
+/// anything else is printed.
+#[test]
+fn search_progress_on_a_terminal() {
+    const CLEAR: &str = "\r\x1b[2K";
+    for args in [
+        &["updates", "--fake"][..],
+        &["install", "--all", "--dry-run", "--fake"],
+        &["install", "--all", "--fake"],
+    ] {
+        let (exit, _, err) = detent_on(args, true, |b| b);
+        assert_eq!(exit, Exit::Ok);
+        assert!(
+            err.starts_with(&format!("{CLEAR}Searching (0 of ")),
+            "{err:?}"
+        );
+        // Everything after the last status line, which must start by clearing it.
+        let rest = err.rsplit_once("Searching (").unwrap().1;
+        let (last, after) = rest.split_once('…').unwrap();
+        assert!(!last.contains('\n') && after.starts_with(CLEAR), "{err:?}");
+        for line in err.split(CLEAR).filter(|l| l.starts_with("Searching")) {
+            assert!(
+                line.chars().count() < 80 && !line.contains('\n'),
+                "{line:?}"
+            );
+        }
+    }
+    let (exit, _, err) = detent_on(&["updates", "--fake"], true, no_search);
+    assert_eq!(exit, Exit::Error);
+    assert!(
+        err.ends_with(&format!("{CLEAR}detent: no search\n")),
+        "{err:?}"
+    );
+    // Neither without a terminal nor with --json.
+    assert_eq!(detent(&["updates", "--fake"]).2, "");
+    assert_eq!(
+        detent_on(&["updates", "--fake", "--json"], true, |b| b).2,
+        ""
+    );
+}
+
+#[test]
+fn history_limit_keeps_the_newest_and_the_total() {
+    /// The fake PC after its one batch was also undone.
+    fn undone(pc: Arc<dyn Backend>) -> Arc<dyn Backend> {
+        futures::executor::block_on(pc.rollback_entry(EntryId(1), ClientKind::Cli)).unwrap();
+        pc
+    }
+    let args = ["history", "--fake", "--limit", "1"];
+    let (exit, out, _) = detent_on(&args, false, undone);
+    assert_eq!(exit, Exit::Ok);
+    assert!(out.starts_with("#2 "), "{out}");
+    assert!(out.contains("\n1 older entry not shown.\n"), "{out}");
+
+    let (_, out, _) = detent_on(
+        &["history", "--fake", "--json", "--limit", "1"],
+        false,
+        undone,
+    );
+    let doc: Value = serde_json::from_str(&out).unwrap();
+    assert_valid("history", &doc);
+    assert_eq!(doc["data"]["entries"].as_array().unwrap().len(), 1);
+    assert_eq!(doc["data"]["entries"][0]["id"], 2);
+    assert_eq!(doc["data"]["total_entries"], 2);
+}
+
+#[test]
+fn completions_print_a_script_without_a_pc() {
+    // No --fake: on this PC's backend, which can do nothing outside Windows.
+    let (exit, out, err) = detent(&["completions", "powershell"]);
+    assert_eq!((exit, err.as_str()), (Exit::Ok, ""));
+    assert!(out.contains("Register-ArgumentCompleter"), "{out}");
+    assert_eq!(detent(&["completions", "powershell", "--json"]).1, out);
 }

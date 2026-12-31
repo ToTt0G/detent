@@ -1,0 +1,14 @@
+Would install 4 drivers · 113 MB, in this order:
+
+  1. Realtek High Definition Audio           6.0.9549.1 → 6.0.9733.1           64 MB
+  2. Intel Serial IO I2C Host Controller     30.100.2031.2 → 30.100.2237.20     2 MB
+  3. Fingerprint reader (Goodix)             none → 3.12.804.1                  9 MB
+  4. Intel Wi-Fi 6E AX211                    23.30.0.6 → 23.110.0.4            38 MB
+
+Left out
+  NVIDIA GeForce RTX 4070                 skipped by --skip or --category
+
+Restore point: recommended, not required
+Restart: not expected
+
+Nothing was installed: this was a dry run.

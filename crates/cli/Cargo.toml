@@ -24,7 +24,9 @@ detent-sources.workspace = true
 # This PC as the driver server sees it (matching target, SMBIOS).
 detent-sdio.workspace = true
 detent-wu.workspace = true
-clap.workspace = true
+# "string": the completions command is rebuilt from names known at run time.
+clap = { workspace = true, features = ["string"] }
+clap_complete.workspace = true
 futures.workspace = true
 serde.workspace = true
 serde_json.workspace = true

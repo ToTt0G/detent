@@ -5,11 +5,22 @@
 
 use std::fmt::Write as _;
 
-use crate::views::{
-    CategoryJson, DepotData, DeviceJson, DeviceStatus, EntryJson, EntryKindJson, HistoryData,
-    InstallData, InstallEventJson, NotifyData, OutcomeJson, PlanItemJson, RestorePointState,
-    ResultOutcomeJson, ScanData, UndoData, UpdatesData,
+use crate::{
+    ops::SearchProgress,
+    views::{
+        CategoryJson, DepotData, DeviceJson, DeviceStatus, EntryJson, EntryKindJson, ExclusionJson,
+        HistoryData, InstallData, InstallEventJson, NotifyData, OutcomeJson, PlanData,
+        PlanItemJson, RestorePointRuleJson, RestorePointState, ResultOutcomeJson, ScanData,
+        UndoData, UpdatesData,
+    },
 };
+
+/// Empties the terminal line the cursor is on.
+pub const CLEAR_LINE: &str = "\r\x1b[2K";
+
+/// The longest status line: one less than the narrowest usual terminal, so it
+/// never wraps (a wrapped line can't be redrawn in place).
+const STATUS_WIDTH: usize = 79;
 
 /// Removes control characters (escape sequences, newlines), Unicode
 /// bidirectional controls and other invisible formatting characters
@@ -104,9 +115,28 @@ fn col(s: &str, w: usize) -> String {
     }
 }
 
-/// `detent scan`.
+/// The status line during a search: `Searching (2 of 6 done): NVIDIA,
+/// Vendors…`. Names that don't fit are left out.
 #[must_use]
-pub fn scan(d: &ScanData) -> String {
+pub fn searching(p: &SearchProgress) -> String {
+    let mut line = format!("Searching ({} of {} done)", p.done, p.total);
+    let mut sep = ": ";
+    for name in &p.waiting {
+        // One more for the ellipsis.
+        if line.chars().count() + sep.len() + name.chars().count() + 1 > STATUS_WIDTH {
+            break;
+        }
+        line.push_str(sep);
+        line.push_str(name);
+        sep = ", ";
+    }
+    line.push('…');
+    line
+}
+
+/// `detent scan`. `only_problems`: it was asked for problems and nothing else.
+#[must_use]
+pub fn scan(d: &ScanData, only_problems: bool) -> String {
     let mut out = String::new();
     let mut last = None;
     for dev in &d.devices {
@@ -125,7 +155,11 @@ pub fn scan(d: &ScanData) -> String {
         );
     }
     if d.devices.is_empty() {
-        out.push_str("No devices found.\n");
+        let _ = match (d.total_devices, only_problems) {
+            (0, _) => writeln!(out, "No devices found."),
+            (n, true) => writeln!(out, "Every device works ({n} in all)."),
+            (n, false) => writeln!(out, "No matching devices ({n} in all)."),
+        };
     }
     out
 }
@@ -157,15 +191,21 @@ pub fn updates(d: &UpdatesData) -> String {
         );
     }
     if d.updates.is_empty() {
-        out.push_str("Up to date.\n");
+        if d.total_updates == 0 {
+            out.push_str("Up to date.\n");
+        } else {
+            let _ = writeln!(out, "No matching updates ({} in all).", d.total_updates);
+        }
+        out.push_str(&ignored_updates(d));
         return out;
     }
-    let _ = writeln!(
-        out,
-        "{}{}\n",
-        plural(d.updates.len(), "update", "updates"),
-        total(d.total_bytes)
-    );
+    let filtered = d.updates.len() < d.total_updates;
+    let count = if filtered {
+        format!("{} of {} updates", d.updates.len(), d.total_updates)
+    } else {
+        plural(d.updates.len(), "update", "updates")
+    };
+    let _ = writeln!(out, "{count}{}\n", total(d.total_bytes));
     let mut last = None;
     for u in &d.updates {
         if last != Some(u.category) {
@@ -200,7 +240,93 @@ pub fn updates(d: &UpdatesData) -> String {
             u.id
         );
     }
-    out.push_str("\nInstall all: detent install --all\n");
+    let ignored = ignored_updates(d);
+    if !filtered || !ignored.is_empty() {
+        out.push('\n');
+    }
+    if !filtered {
+        out.push_str("Install all: detent install --all\n");
+    }
+    out.push_str(&ignored);
+    out
+}
+
+/// The line naming ignored devices that have updates; empty without any.
+fn ignored_updates(d: &UpdatesData) -> String {
+    let mut names: Vec<String> = Vec::new();
+    for u in &d.ignored {
+        let name = clean(&u.device_name);
+        // A device can have a driver and an extension.
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    if names.is_empty() {
+        return String::new();
+    }
+    format!(
+        "Ignored, but with updates: {}. Change that: detent ignored\n",
+        names.join(", ")
+    )
+}
+
+/// `detent install --dry-run`.
+#[must_use]
+pub fn plan(d: &PlanData) -> String {
+    let mut out = String::new();
+    if d.items.is_empty() {
+        out.push_str("Nothing to install.\n");
+    } else {
+        let _ = writeln!(
+            out,
+            "Would install {}{}, in this order:\n",
+            plural(d.items.len(), "driver", "drivers"),
+            total(d.total_bytes)
+        );
+    }
+    for (n, i) in d.items.iter().enumerate() {
+        let to = i
+            .to_version
+            .as_deref()
+            .map_or_else(|| "newer".into(), short_version);
+        let _ = writeln!(
+            out,
+            "{:>3}. {}  {}  {:>7}",
+            n + 1,
+            col(&clean(&i.device_name), 38),
+            col(&format!("{} → {to}", ver(i.from_version.as_ref())), 30),
+            size(i.size_bytes)
+        );
+    }
+    if !d.excluded.is_empty() {
+        out.push_str("\nLeft out\n");
+    }
+    for x in &d.excluded {
+        let why = match x.reason {
+            ExclusionJson::Skipped => "skipped by --skip or --category".to_owned(),
+            ExclusionJson::FirmwareNeedsExplicitChoice => {
+                format!("firmware, install by id: {}", clean(&x.id))
+            }
+            ExclusionJson::NotSelected => "not chosen".to_owned(),
+        };
+        let _ = writeln!(out, "  {}  {why}", col(&clean(&x.device_name), 38));
+    }
+    if !d.items.is_empty() {
+        let _ = writeln!(
+            out,
+            "\nRestore point: {}\nRestart: {}\n\nNothing was installed: this was a dry run.",
+            match d.restore_point {
+                RestorePointRuleJson::Required =>
+                    "required (storage drivers and firmware install only with one)",
+                RestorePointRuleJson::Recommended => "recommended, not required",
+            },
+            if d.reboot_likely {
+                "likely"
+            } else {
+                "not expected"
+            }
+        );
+    }
     out
 }
 
@@ -330,6 +456,14 @@ pub fn history(d: &HistoryData) -> String {
     }
     for e in &d.entries {
         entry(&mut out, e);
+    }
+    let older = d.total_entries.saturating_sub(d.entries.len());
+    if older > 0 {
+        let _ = writeln!(
+            out,
+            "\n{} not shown.",
+            plural(older, "older entry", "older entries")
+        );
     }
     if let Some(n) = d.last_undoable {
         let _ = writeln!(out, "\nUndo #{n}: detent undo");
@@ -625,6 +759,204 @@ mod tests {
             age_seconds: 0,
         };
         assert_eq!(updates(&d), "Up to date.\n");
+    }
+
+    fn update(name: &str) -> crate::views::UpdateJson {
+        use crate::views::{OfferReasonJson, SignerJson, SourceJson, TierJson};
+        crate::views::UpdateJson {
+            id: "wu:a:1".into(),
+            device_id: "PCI\\A".into(),
+            device_name: name.into(),
+            category: CategoryJson::Audio,
+            tier: TierJson::Normal,
+            title: "t".into(),
+            provider: None,
+            installed_version: Some("1.0.0.0".into()),
+            version: Some("2.0.0.0".into()),
+            date: None,
+            size_bytes: 5_000_000,
+            source: SourceJson::WindowsUpdate,
+            upstream: None,
+            signer: SignerJson::Whql,
+            reason: OfferReasonJson::Newer,
+            reboot_likely: false,
+            in_install_all: true,
+        }
+    }
+
+    #[test]
+    fn filtered_updates_say_the_total_and_drop_the_install_all_hint() {
+        let mut d = UpdatesData {
+            updates: vec![],
+            total_bytes: 0,
+            not_offered: vec![],
+            warnings: vec![],
+            total_updates: 5,
+            ignored: vec![],
+            age_seconds: 0,
+        };
+        assert_eq!(updates(&d), "No matching updates (5 in all).\n");
+        d.updates = vec![update("Speaker")];
+        d.total_bytes = 5_000_000;
+        let s = updates(&d);
+        assert!(s.starts_with("1 of 5 updates · 5 MB\n\nAudio\n"), "{s}");
+        assert!(!s.contains("Install all"), "{s}");
+        assert!(s.ends_with("wu:a:1\n"), "{s}");
+        d.total_updates = 1;
+        let s = updates(&d);
+        assert!(s.starts_with("1 update · 5 MB\n"), "{s}");
+        assert!(
+            s.ends_with("\n\nInstall all: detent install --all\n"),
+            "{s}"
+        );
+    }
+
+    #[test]
+    fn ignored_devices_with_updates_are_named_once() {
+        let mut d = UpdatesData {
+            updates: vec![],
+            total_bytes: 0,
+            not_offered: vec![],
+            warnings: vec![],
+            total_updates: 0,
+            ignored: vec![
+                update("Mouse\x1b[2J"),
+                update("Mouse\x1b[2J"),
+                update("Hub"),
+            ],
+            age_seconds: 0,
+        };
+        let line = "Ignored, but with updates: Mouse[2J, Hub. Change that: detent ignored\n";
+        assert_eq!(updates(&d), format!("Up to date.\n{line}"));
+        d.updates = vec![update("Speaker")];
+        d.total_updates = 1;
+        assert!(updates(&d).ends_with(&format!("Install all: detent install --all\n{line}")));
+        d.total_updates = 2;
+        assert!(updates(&d).ends_with(&format!("wu:a:1\n\n{line}")));
+    }
+
+    #[test]
+    fn a_scan_that_shows_nothing_says_why() {
+        let mut d = ScanData {
+            devices: vec![],
+            total_devices: 19,
+        };
+        assert_eq!(scan(&d, false), "No matching devices (19 in all).\n");
+        assert_eq!(scan(&d, true), "Every device works (19 in all).\n");
+        d.total_devices = 0;
+        assert_eq!(scan(&d, true), "No devices found.\n");
+    }
+
+    #[test]
+    fn a_plan_says_what_is_left_out_and_what_it_needs() {
+        use crate::views::{PlanExcludedJson, TierJson};
+        let mut d = PlanData {
+            items: vec![],
+            excluded: vec![
+                PlanExcludedJson {
+                    id: "wu:fw:1".into(),
+                    device_name: "System\x1b Firmware".into(),
+                    reason: ExclusionJson::FirmwareNeedsExplicitChoice,
+                },
+                PlanExcludedJson {
+                    id: "wu:b:1".into(),
+                    device_name: "Hub".into(),
+                    reason: ExclusionJson::NotSelected,
+                },
+            ],
+            total_bytes: 0,
+            restore_point: RestorePointRuleJson::Recommended,
+            reboot_likely: false,
+            warnings: vec![],
+        };
+        let s = plan(&d);
+        assert!(
+            s.starts_with("Nothing to install.\n\nLeft out\n  System Firmware "),
+            "{s}"
+        );
+        assert!(s.contains("  firmware, install by id: wu:fw:1\n"), "{s}");
+        assert!(s.ends_with("  not chosen\n"), "{s}");
+
+        d.excluded.clear();
+        assert_eq!(plan(&d), "Nothing to install.\n");
+
+        d.items = vec![PlanItemJson {
+            id: "wu:s:1".into(),
+            device_name: "NVMe".into(),
+            title: "t".into(),
+            from_version: None,
+            to_version: None,
+            size_bytes: 0,
+            tier: TierJson::BootCriticalStorage,
+        }];
+        d.restore_point = RestorePointRuleJson::Required;
+        let s = plan(&d);
+        assert!(
+            s.starts_with("Would install 1 driver, in this order:\n\n  1. NVMe "),
+            "{s}"
+        );
+        assert!(s.contains("none → newer"), "{s}");
+        assert!(s.contains("\nRestore point: required ("), "{s}");
+        assert!(s.contains("\nRestart: not expected\n"), "{s}");
+        assert!(
+            s.ends_with("\nNothing was installed: this was a dry run.\n"),
+            "{s}"
+        );
+    }
+
+    #[test]
+    fn a_limited_history_says_how_many_are_older() {
+        let mut d = HistoryData {
+            entries: vec![EntryJson {
+                id: 4,
+                kind: EntryKindJson::Rollback,
+                at: "2026-12-01T09:20:00Z".into(),
+                finished_at: None,
+                restore_point: None,
+                undoes: Some(3),
+                method: None,
+                items: vec![],
+                reboot_pending: false,
+                undoable: false,
+            }],
+            last_undoable: Some(2),
+            pending_reboot: None,
+            total_entries: 4,
+        };
+        assert_eq!(
+            history(&d),
+            "#4   2026-12-01  Rolled back (undoes #3)\n\n3 older entries not shown.\n\n\
+             Undo #2: detent undo\n"
+        );
+        d.total_entries = 2;
+        assert!(history(&d).contains("\n1 older entry not shown.\n"));
+        d.total_entries = 1;
+        assert!(!history(&d).contains("older"));
+    }
+
+    #[test]
+    fn the_search_status_line_never_wraps() {
+        let mut p = SearchProgress {
+            done: 4,
+            total: 6,
+            waiting: vec!["NVIDIA", "Vendors"],
+        };
+        assert_eq!(searching(&p), "Searching (4 of 6 done): NVIDIA, Vendors…");
+        p.waiting.clear();
+        p.done = 6;
+        assert_eq!(searching(&p), "Searching (6 of 6 done)…");
+        p.done = 0;
+        p.waiting = vec![
+            "Windows Update",
+            "Update Catalog",
+            "NVIDIA",
+            "Driver packs",
+            "Driver server",
+            "Vendors",
+        ];
+        let line = searching(&p);
+        assert!(line.chars().count() < 80, "{line}");
+        assert!(line.ends_with("NVIDIA, Driver packs…"), "{line}");
     }
 
     #[test]
