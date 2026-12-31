@@ -6,7 +6,14 @@
 //! [`HEARTBEAT_EVERY`], with a slightly higher progress each time (MCP
 //! requires it to rise with every notification).
 
-use std::{collections::HashMap, sync::Mutex, time::Duration};
+use std::{
+    collections::HashMap,
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
 use crate::{
     ops::SearchProgress,
@@ -181,16 +188,29 @@ impl Rising {
     }
 }
 
-/// A running tool's progress; does nothing when the call asked for none.
-pub(super) struct Reporter(Option<Mutex<(Rising, ProgressSink)>>);
+/// A running tool's progress (does nothing when the call asked for none), and
+/// whether it can still be cancelled.
+pub(super) struct Reporter {
+    out: Option<Mutex<(Rising, ProgressSink)>>,
+    committed: AtomicBool,
+}
 
 impl Reporter {
     pub(super) fn new(sink: Option<ProgressSink>) -> Self {
-        Self(sink.map(|s| Mutex::new((Rising::default(), s))))
+        Self {
+            out: sink.map(|s| Mutex::new((Rising::default(), s))),
+            committed: AtomicBool::new(false),
+        }
+    }
+
+    /// From here on the helper is asked to change something: the tool runs to
+    /// its end even if the client cancels it.
+    pub(super) fn commit(&self) {
+        self.committed.store(true, Ordering::Relaxed);
     }
 
     fn send(&self, next: impl FnOnce(&mut Rising) -> Option<ProgressUpdate>) {
-        if let Some(Ok(mut g)) = self.0.as_ref().map(Mutex::lock) {
+        if let Some(Ok(mut g)) = self.out.as_ref().map(Mutex::lock) {
             let (rising, sink) = &mut *g;
             if let Some(u) = next(rising) {
                 sink(u);
@@ -202,9 +222,29 @@ impl Reporter {
         self.send(|r| r.step(u));
     }
 
-    /// Runs `work`, sending a heartbeat whenever one is due.
-    pub(super) async fn run<T>(&self, work: impl Future<Output = T>) -> T {
-        if self.0.is_none() {
+    /// Runs `work`, sending a heartbeat whenever one is due. `None` if
+    /// `cancelled` came first and the tool had not [committed](Self::commit)
+    /// yet: `work` is dropped, which stops a search's sources.
+    pub(super) async fn run<T>(
+        &self,
+        work: impl Future<Output = T>,
+        cancelled: impl Future<Output = ()>,
+    ) -> Option<T> {
+        tokio::pin!(work);
+        tokio::select! {
+            biased;
+            r = self.beating(&mut work) => return Some(r),
+            () = cancelled => {}
+        }
+        if self.committed.load(Ordering::Relaxed) {
+            Some(self.beating(work).await)
+        } else {
+            None
+        }
+    }
+
+    async fn beating<T>(&self, work: impl Future<Output = T>) -> T {
+        if self.out.is_none() {
             return work.await;
         }
         let mut ticks = tokio::time::interval_at(
@@ -252,6 +292,7 @@ mod tests {
                     to_version: None,
                     size_bytes: 0,
                     tier: TierJson::Normal,
+                    reason: crate::views::OfferReasonJson::Newer,
                 })
                 .collect(),
             excluded: Vec::new(),
@@ -358,7 +399,7 @@ mod tests {
             r.step(update(1.0, 2.0, "second"));
             tokio::time::sleep(Duration::from_secs(10)).await;
         };
-        r.run(work).await;
+        r.run(work, std::future::pending()).await;
         // Nothing more once the work is done.
         tokio::time::sleep(Duration::from_secs(60)).await;
         let sent = sent.lock().unwrap();
@@ -381,6 +422,6 @@ mod tests {
     async fn no_sink_no_heartbeat() {
         let r = Reporter::new(None);
         r.step(update(0.0, 1.0, "x"));
-        assert_eq!(r.run(async { 7 }).await, 7);
+        assert_eq!(r.run(async { 7 }, std::future::pending()).await, Some(7));
     }
 }

@@ -108,7 +108,8 @@ detent scan --json | detent updates --json | detent install <id>... | detent und
 ```
 - **The JSON is a public contract:** versioned schema, golden-file tests.
 - **MCP tools:**
-  - read-only by default: `scan`, `list_updates`, `get_device`, `list_history`;
+  - read-only by default: `scan`, `list_updates`, `get_device`, `list_history`,
+    `plan_install`, `list_sources`, `depot_status`;
   - with `--allow-install`: `install_updates`, `undo_last`. Each install still shows the helper's own window listing the drivers, which an agent can't click.
 - **Non-interactive installs** need a short-lived approval created in the GUI → R:I7
 - **Device names and driver titles** in MCP output are marked as untrusted third-party text.

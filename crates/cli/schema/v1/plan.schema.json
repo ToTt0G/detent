@@ -37,6 +37,18 @@
       ],
       "type": "string"
     },
+    "OfferReasonJson": {
+      "description": "Why an update is offered.",
+      "enum": [
+        "missing_driver",
+        "newer",
+        "better_signature",
+        "better_match",
+        "replaces_generic",
+        "adds_extension"
+      ],
+      "type": "string"
+    },
     "PlanData": {
       "description": "`detent install --dry-run` and MCP `plan_install`: what an install would\ndo. Nothing was started, downloaded or asked.",
       "properties": {
@@ -122,6 +134,10 @@
         "id": {
           "type": "string"
         },
+        "reason": {
+          "$ref": "#/$defs/OfferReasonJson",
+          "description": "Why it is offered (`adds_extension` installs beside the device's\ndriver, so `from_version` is `null`)."
+        },
         "size_bytes": {
           "format": "uint64",
           "minimum": 0,
@@ -146,7 +162,8 @@
         "device_name",
         "title",
         "size_bytes",
-        "tier"
+        "tier",
+        "reason"
       ],
       "type": "object"
     },

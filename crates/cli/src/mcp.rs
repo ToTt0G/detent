@@ -22,8 +22,8 @@
 //!   confirmation in Detent's window`, `Installing NVIDIA GeForce GTX 1060`,
 //!   ...), repeated every 10 s while nothing changes ([`progress`]). Device
 //!   names in messages are third-party text.
-//! - A cancelled `list_updates` or `plan_install` stops searching. An install
-//!   or undo is never abandoned that way.
+//! - A cancelled call stops, also an install that is still searching. Once
+//!   the helper has been asked, an install or undo is never abandoned.
 
 use std::{borrow::Cow, num::NonZeroUsize, sync::Arc};
 
@@ -537,6 +537,7 @@ impl DetentMcp {
         if plan.items.is_empty() {
             return Err(CliError::not_found("Nothing to install"));
         }
+        report.commit();
         let r = self.run_install(plan, searched, report).await;
         if r.as_ref().map_or(true, may_change_offers) {
             *self.last_search.lock().await = None;
@@ -601,6 +602,7 @@ impl DetentMcp {
             total: 1.0,
             message: "Waiting for confirmation in Detent's window".into(),
         });
+        report.commit();
         let r = ops::undo(self.backend.as_ref(), a.entry, ClientKind::Mcp).await;
         // Declined, or nothing to undo: nothing changed.
         if !matches!(&r, Err(e) if matches!(e.exit, Exit::Declined | Exit::NotFound)) {
@@ -616,19 +618,25 @@ impl DetentMcp {
         name: &str,
         args: Option<serde_json::Map<String, serde_json::Value>>,
     ) -> Result<CallToolResult, McpError> {
-        self.call_with_progress(name, args, None).await
+        self.call_with_progress(name, args, None, std::future::pending())
+            .await
     }
 
-    /// [`DetentMcp::call`], with the tool's progress sent to `progress`. Needs
-    /// a Tokio runtime with time when there is one.
+    /// [`DetentMcp::call`], with the tool's progress sent to `progress` (needs
+    /// a Tokio runtime with time when there is one). It stops when `cancelled`
+    /// resolves, unless the helper has already been asked to change something.
     pub async fn call_with_progress(
         &self,
         name: &str,
         args: Option<serde_json::Map<String, serde_json::Value>>,
         progress: Option<ProgressSink>,
+        cancelled: impl Future<Output = ()>,
     ) -> Result<CallToolResult, McpError> {
         let report = Reporter::new(progress);
-        report.run(self.dispatch(name, args, &report)).await
+        report
+            .run(self.dispatch(name, args, &report), cancelled)
+            .await
+            .unwrap_or_else(|| Err(McpError::internal_error("cancelled by the client", None)))
     }
 
     async fn dispatch(
@@ -810,19 +818,9 @@ impl ServerHandler for DetentMcp {
             })
             .unzip();
         let name = request.name.as_ref();
-        let work = self.call_with_progress(name, request.arguments, progress);
-        let result = if matches!(name, names::LIST_UPDATES | names::PLAN_INSTALL) {
-            tokio::select! {
-                biased;
-                r = work => r,
-                // Dropping the search stops its sources.
-                () = context.ct.cancelled() => {
-                    Err(McpError::internal_error("cancelled by the client", None))
-                }
-            }
-        } else {
-            work.await
-        };
+        let result = self
+            .call_with_progress(name, request.arguments, progress, context.ct.cancelled())
+            .await;
         // The last notifications go out before the result, none after it.
         if let Some(f) = forwarder {
             let _ = f.await;

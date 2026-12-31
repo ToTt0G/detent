@@ -924,10 +924,12 @@ async fn cancelling_a_search_stops_its_sources() {
     let (source, _gate, mut said) = slow_source(vec![]);
     let mut pc = TestPc::new(Runner::Panics);
     pc.source = Some(source);
-    let c = connect_to(Arc::new(pc), false, ()).await;
+    // Its runner panics: a cancelled install never gets as far as the helper.
+    let c = connect_to(Arc::new(pc), true, ()).await;
     for (name, args) in [
         (names::LIST_UPDATES, json!({})),
         (names::PLAN_INSTALL, json!({"all": true})),
+        (names::INSTALL_UPDATES, json!({"all": true})),
     ] {
         let h = c
             .send_cancellable_request(request(name, args), PeerRequestOptions::no_options())

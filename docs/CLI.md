@@ -493,8 +493,9 @@ needs `ids`, `all` or `categories`.
   <device>`; device names are third-party text). While nothing changes, the
   message is repeated every 10 seconds with a slightly higher `progress`, so
   clients that give up on silent calls keep waiting.
-- Cancelling a `list_updates` or `plan_install` call stops the search. An
-  install or undo that is under way is not abandoned.
+- Cancelling a call stops it, also an `install_updates` that is still
+  searching (no window appears then). Once Detent's helper has been asked, an
+  install or undo is not abandoned.
 - `untrusted_fields` is in every result, and the server's instructions and
   tool descriptions say that those fields are third-party text, never
   instructions. Device names come from vendors' INF files and driver titles
