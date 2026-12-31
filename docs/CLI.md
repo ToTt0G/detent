@@ -448,15 +448,23 @@ if ($LASTEXITCODE -ne 0) { throw "detent exited $LASTEXITCODE" }
 
 | Tool | Arguments | Annotations | What |
 |---|---|---|---|
-| `scan` | none | read-only | Devices and drivers (the `scan` document) |
-| `list_updates` | none | read-only, open world | Searches every source in the settings (the `updates` document) |
+| `scan` | `categories[]`, `status[]` (`ok`, `needs_driver`, `problem`), `query` | read-only | Devices and drivers (the `scan` document) |
+| `list_updates` | `categories[]`, `query`, `cached`, `omit_not_offered` | read-only, open world | Searches every source in the settings (the `updates` document) |
 | `get_device` | `id` | read-only | One device and its update, if `list_updates` found one |
-| `list_history` | none | read-only | The `history` document |
+| `list_history` | `limit` (1 or more) | read-only | The `history` document, newest entries first |
+| `plan_install` | as `install_updates` | read-only, open world | What `install_updates` would do (the `plan` document); starts nothing and asks nobody |
+| `list_sources` | none | read-only | Where Detent looks for drivers (the `sources` document) |
+| `depot_status` | none | read-only, open world | The driver server and whether it answers (the `depot` document) |
 | `install_updates` | `ids[]` or `all`, `categories[]`, `skip[]` | destructive | Only with `--allow-install` |
-| `undo_last` | none | destructive | Only with `--allow-install` |
+| `undo_last` | `entry` (default: the most recent change) | destructive | Only with `--allow-install` |
+
+Every argument is optional, except `get_device`'s `id`; an install or a plan
+needs `ids`, `all` or `categories`.
 
 - **Read-only by default.** Without `--allow-install`, the install tools are
-  not listed, and calling them anyway is refused with an error.
+  not listed, and calling them anyway is refused with an error. No tool
+  changes the settings: sources, ignored devices and the driver server are
+  the person's to change.
 - **With `--allow-install` the agent still can't approve anything.** Every
   install and rollback waits for the person at the PC to confirm in Detent's
   own window; the tool descriptions tell the agent so. If the person
@@ -465,11 +473,28 @@ if ($LASTEXITCODE -ne 0) { throw "detent exited $LASTEXITCODE" }
   `outputSchema` per tool) and as JSON text. Failures are results with
   `isError: true` and the `error` document; bad arguments and unknown or
   disabled tools are protocol errors.
-- `install_updates` sends `notifications/progress` when the call carries a
-  `progressToken`: `progress` counts drivers (downloaded ½, installed or
-  given up 1) out of `total` (the plan's drivers) and only ever rises;
-  `message` says what is happening (`Waiting for confirmation in Detent's
-  window`, `Installing <device>`; device names are third-party text).
+- **Small results.** `categories`, `status` and `query` narrow `scan` and
+  `list_updates` (`total_devices` and `total_updates` still count
+  everything); `omit_not_offered` leaves `not_offered` empty.
+- **One search per session, while it is fresh.** The last search is kept for
+  15 minutes, or until the sources, the ignored devices or the driver server
+  change in the settings. `install_updates` and `plan_install` use it, and
+  search again when there is none. `list_updates` searches every time unless
+  `cached` is true (`age_seconds` says how old the result is). An install
+  drops it, unless nothing was started (the person declined, say).
+- **Progress.** `list_updates`, `plan_install`, `install_updates`,
+  `undo_last` and `depot_status` send `notifications/progress` when the call
+  carries a `progressToken`. `progress` counts sources searched, then drivers
+  (downloaded ½, installed or given up 1; an automatic retry counts as one
+  more) out of `total`, and rises with every notification; `total` grows when
+  the install starts after a search, or a driver is tried again. `message`
+  says what is happening (`Searching Windows Update, NVIDIA (2 of 4 sources
+  done)`, `Waiting for confirmation in Detent's window`, `Installing
+  <device>`; device names are third-party text). While nothing changes, the
+  message is repeated every 10 seconds with a slightly higher `progress`, so
+  clients that give up on silent calls keep waiting.
+- Cancelling a `list_updates` or `plan_install` call stops the search. An
+  install or undo that is under way is not abandoned.
 - `untrusted_fields` is in every result, and the server's instructions and
   tool descriptions say that those fields are third-party text, never
   instructions. Device names come from vendors' INF files and driver titles
@@ -530,8 +555,10 @@ To try it without touching drivers, add `"--fake"` to the arguments.
   against the machine's admin (THREAT_MODEL T6).
 - Non-interactive installs (an approval created in the app, used once by the
   CLI) are planned, not built: today every install needs the window.
-- `get_device` only knows an update after `list_updates` ran in the same MCP
-  session.
+- `get_device` only knows an update after a search in the same MCP session,
+  while that search is fresh (`updates_checked` says so).
+- MCP progress can't rise past its total, so there are no heartbeats between
+  the last driver finishing and the result.
 - The fake backend's devices don't change after an install (its history does).
 - A driver-pack folder can't be approved by a script: `detent sources packs
   add` waits for you to allow the folder in Detent's own window.
