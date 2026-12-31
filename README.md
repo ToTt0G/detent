@@ -31,7 +31,7 @@ changes nothing until you click. Every change is written to a journal so it
 can be rolled back. No ads, no paid tier, no telemetry.
 
 > **Status: pre-release.** Detent already scans real PCs, and its first real
-> installs are being tested now. [Download the 0.2.4 preview](https://github.com/ToTt0G/detent/releases/tag/v0.2.4)
+> installs are being tested now. [Download the 0.2.5 preview](https://github.com/ToTt0G/detent/releases/tag/v0.2.5)
 > (`Detent-win.msi`). It is not code-signed yet, so Windows SmartScreen asks
 > first: **More info → Run anyway**. See [Status](#status) for exactly what works.
 
@@ -355,14 +355,14 @@ A detent is the small click that holds a dial in place.
 
 ## Status
 
-Detent is pre-release software. 0.2.4 is a preview for testing.
+Detent is pre-release software. 0.2.5 is a preview for testing.
 
 - **Works today:** scanning a real Windows 11 PC and finding updates (the
   light screenshots on this page are from one), the app, the CLI and MCP
   server, and the helper with its confirmation window in test mode.
 - **New in 0.2.0:** with no setup, Detent searches Windows Update, the
   Microsoft Update Catalog, NVIDIA, AMD, Intel, Dell, HP, Lenovo, ASUS and
-  the SDIO driver packs. A self-hosted [driver server](docs/DEPOT.md) is
+  the SDIO driver packs. A self-hosted [driver server](crates/depot/README.md) is
   optional.
 - **Fixed in 0.2.1:** in 0.1.0 and 0.2.0, installing stopped at an Install /
   Cancel window that Windows kept hidden.
@@ -376,6 +376,8 @@ Detent is pre-release software. 0.2.4 is a preview for testing.
   refused over files in its package that those cards never use.
 - **Fixed in 0.2.4:** an NVIDIA driver that is already installed is no longer
   offered again.
+- **New in 0.2.5:** pair a [driver server](crates/depot/README.md) by typing its
+  address and a short code.
 - **Not there yet:** code signing, winget, the signed
   blocklist, and ARM64.
 
