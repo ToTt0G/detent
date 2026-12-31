@@ -45,4 +45,4 @@ detent-sources = { workspace = true, features = ["mock-depot"] }
 detent-depot-proto.workspace = true
 jsonschema = { version = "0.67", default-features = false }
 rmcp = { version = "3.16", default-features = false, features = ["client", "server", "macros", "transport-io"] }
-tokio = { version = "1", features = ["rt", "macros", "io-util", "time"] }
+tokio = { version = "1", features = ["rt", "macros", "io-util", "time", "test-util"] }

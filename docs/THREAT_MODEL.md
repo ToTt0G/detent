@@ -219,9 +219,12 @@ install its own malicious or vulnerable driver.
 ### T6. Agents and prompt injection (CLI / MCP)
 
 - `detent mcp` is **read-only by default** (`scan`, `list_updates`,
-  `get_device`, `list_history`). `--allow-install` adds `install_updates` and
-  `undo_last`, and every install still goes through the helper's confirmation
-  window, which an agent can't click.
+  `get_device`, `list_history`, `plan_install`, `list_sources`,
+  `depot_status`). `plan_install` never contacts the helper, `depot_status`
+  never returns the driver server's token, and no tool changes the settings.
+  `--allow-install` adds `install_updates` and `undo_last`, and every install
+  and undo still goes through the helper's confirmation window, which an
+  agent can't click.
 - **Non-interactive installs** need a short-lived approval created in the GUI.
 - Device names and driver titles are **vendor-controlled text**. They are
   sanitized (`UntrustedText`: control and bidi characters stripped, length
