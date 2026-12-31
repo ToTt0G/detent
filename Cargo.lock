@@ -1602,7 +1602,7 @@ dependencies = [
 
 [[package]]
 name = "detent-app"
-version = "0.2.5"
+version = "0.3.0"
 dependencies = [
  "accesskit",
  "anyhow",
@@ -1622,7 +1622,7 @@ dependencies = [
 
 [[package]]
 name = "detent-blocklist"
-version = "0.2.5"
+version = "0.3.0"
 dependencies = [
  "detent-core",
  "minisign",
@@ -1638,7 +1638,7 @@ dependencies = [
 
 [[package]]
 name = "detent-catalog"
-version = "0.2.5"
+version = "0.3.0"
 dependencies = [
  "base64 0.22.1",
  "cab",
@@ -1662,7 +1662,7 @@ dependencies = [
 
 [[package]]
 name = "detent-cli"
-version = "0.2.5"
+version = "0.3.0"
 dependencies = [
  "anstyle-query",
  "clap",
@@ -1686,7 +1686,7 @@ dependencies = [
 
 [[package]]
 name = "detent-core"
-version = "0.2.5"
+version = "0.3.0"
 dependencies = [
  "futures",
  "futures-timer",
@@ -1697,7 +1697,7 @@ dependencies = [
 
 [[package]]
 name = "detent-depot"
-version = "0.2.5"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "aws-lc-rs",
@@ -1739,7 +1739,7 @@ dependencies = [
 
 [[package]]
 name = "detent-depot-proto"
-version = "0.2.5"
+version = "0.3.0"
 dependencies = [
  "detent-core",
  "serde",
@@ -1748,7 +1748,7 @@ dependencies = [
 
 [[package]]
 name = "detent-helper"
-version = "0.2.5"
+version = "0.3.0"
 dependencies = [
  "detent-blocklist",
  "detent-catalog",
@@ -1771,7 +1771,7 @@ dependencies = [
 
 [[package]]
 name = "detent-ipc"
-version = "0.2.5"
+version = "0.3.0"
 dependencies = [
  "detent-core",
  "futures",
@@ -1783,7 +1783,7 @@ dependencies = [
 
 [[package]]
 name = "detent-sdio"
-version = "0.2.5"
+version = "0.3.0"
 dependencies = [
  "detent-core",
  "futures",
@@ -1797,7 +1797,7 @@ dependencies = [
 
 [[package]]
 name = "detent-sources"
-version = "0.2.5"
+version = "0.3.0"
 dependencies = [
  "aws-lc-rs",
  "detent-blocklist",
@@ -1821,7 +1821,7 @@ dependencies = [
 
 [[package]]
 name = "detent-update"
-version = "0.2.5"
+version = "0.3.0"
 dependencies = [
  "minisign",
  "minisign-verify",
@@ -1838,14 +1838,14 @@ dependencies = [
 
 [[package]]
 name = "detent-winres"
-version = "0.2.5"
+version = "0.3.0"
 dependencies = [
  "embed-resource",
 ]
 
 [[package]]
 name = "detent-wu"
-version = "0.2.5"
+version = "0.3.0"
 dependencies = [
  "detent-core",
  "futures",
@@ -9164,7 +9164,7 @@ checksum = "ec7a2a501ed189703dba8b08142f057e887dfc4b2cc4db2d343ac6376ba3e0b9"
 
 [[package]]
 name = "xtask"
-version = "0.2.5"
+version = "0.3.0"
 dependencies = [
  "detent-update",
  "minisign",

@@ -31,7 +31,7 @@ changes nothing until you click. Every change is written to a journal so it
 can be rolled back. No ads, no paid tier, no telemetry.
 
 > **Status: pre-release.** Detent already scans real PCs, and its first real
-> installs are being tested now. [Download the 0.2.5 preview](https://github.com/ToTt0G/detent/releases/tag/v0.2.5)
+> installs are being tested now. [Download the 0.3.0 preview](https://github.com/ToTt0G/detent/releases/tag/v0.3.0)
 > (`Detent-win.msi`). It is not code-signed yet, so Windows SmartScreen asks
 > first: **More info → Run anyway**. See [Status](#status) for exactly what works.
 
@@ -356,7 +356,7 @@ A detent is the small click that holds a dial in place.
 
 ## Status
 
-Detent is pre-release software. 0.2.5 is a preview for testing.
+Detent is pre-release software. 0.3.0 is a preview for testing.
 
 - **Works today:** scanning a real Windows 11 PC and finding updates (the
   light screenshots on this page are from one), the app, the CLI and MCP
