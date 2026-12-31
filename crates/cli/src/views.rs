@@ -894,6 +894,9 @@ pub struct PlanItemJson {
     pub to_version: Option<String>,
     pub size_bytes: u64,
     pub tier: TierJson,
+    /// Why it is offered (`adds_extension` installs beside the device's
+    /// driver, so `from_version` is `null`).
+    pub reason: OfferReasonJson,
 }
 
 impl From<&OfferedUpdate> for PlanItemJson {
@@ -906,6 +909,7 @@ impl From<&OfferedUpdate> for PlanItemJson {
             to_version: version(o.candidate.version),
             size_bytes: o.candidate.size_bytes,
             tier: o.tier.into(),
+            reason: o.reason.into(),
         }
     }
 }

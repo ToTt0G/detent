@@ -9,9 +9,9 @@ use crate::{
     ops::SearchProgress,
     views::{
         CategoryJson, DepotData, DeviceJson, DeviceStatus, EntryJson, EntryKindJson, ExclusionJson,
-        HistoryData, InstallData, InstallEventJson, NotifyData, OutcomeJson, PlanData,
-        PlanItemJson, RestorePointRuleJson, RestorePointState, ResultOutcomeJson, ScanData,
-        UndoData, UpdatesData,
+        HistoryData, InstallData, InstallEventJson, NotifyData, OfferReasonJson, OutcomeJson,
+        PlanData, PlanItemJson, RestorePointRuleJson, RestorePointState, ResultOutcomeJson,
+        ScanData, UndoData, UpdatesData,
     },
 };
 
@@ -178,6 +178,17 @@ fn device_state(d: &DeviceJson) -> String {
     }
 }
 
+/// `1.0 → 2.0`, or `new extension 2.0`: an extension installs beside the
+/// device's driver, so it is not a change of that driver's version.
+fn change(reason: OfferReasonJson, from: Option<&String>, to: Option<&str>) -> String {
+    let to = to.map_or_else(|| "newer".into(), short_version);
+    if reason == OfferReasonJson::AddsExtension {
+        format!("new extension {to}")
+    } else {
+        format!("{} → {to}", ver(from))
+    }
+}
+
 /// `detent updates`.
 #[must_use]
 pub fn updates(d: &UpdatesData) -> String {
@@ -215,17 +226,7 @@ pub fn updates(d: &UpdatesData) -> String {
             let _ = writeln!(out, "{}", category_label(u.category));
             last = Some(u.category);
         }
-        let to = u
-            .version
-            .as_deref()
-            .map_or_else(|| "newer".into(), short_version);
-        // An extension installs beside the device's driver: new, not a
-        // change of that driver's version.
-        let change = if u.reason == crate::views::OfferReasonJson::AddsExtension {
-            format!("new extension {to}")
-        } else {
-            format!("{} → {to}", ver(u.installed_version.as_ref()))
-        };
+        let change = change(u.reason, u.installed_version.as_ref(), u.version.as_deref());
         let note = if u.in_install_all {
             ""
         } else {
@@ -285,31 +286,41 @@ pub fn plan(d: &PlanData) -> String {
         );
     }
     for (n, i) in d.items.iter().enumerate() {
-        let to = i
-            .to_version
-            .as_deref()
-            .map_or_else(|| "newer".into(), short_version);
         let _ = writeln!(
             out,
             "{:>3}. {}  {}  {:>7}",
             n + 1,
             col(&clean(&i.device_name), 38),
-            col(&format!("{} → {to}", ver(i.from_version.as_ref())), 30),
+            col(
+                &change(i.reason, i.from_version.as_ref(), i.to_version.as_deref()),
+                30
+            ),
             size(i.size_bytes)
         );
     }
     if !d.excluded.is_empty() {
         out.push_str("\nLeft out\n");
     }
+    let mut not_chosen = 0;
     for x in &d.excluded {
         let why = match x.reason {
             ExclusionJson::Skipped => "skipped by --skip or --category".to_owned(),
             ExclusionJson::FirmwareNeedsExplicitChoice => {
                 format!("firmware, install by id: {}", clean(&x.id))
             }
-            ExclusionJson::NotSelected => "not chosen".to_owned(),
+            ExclusionJson::NotSelected => {
+                not_chosen += 1;
+                continue;
+            }
         };
         let _ = writeln!(out, "  {}  {why}", col(&clean(&x.device_name), 38));
+    }
+    if not_chosen > 0 {
+        let _ = writeln!(
+            out,
+            "  {} not chosen",
+            plural(not_chosen, "other update", "other updates")
+        );
     }
     if !d.items.is_empty() {
         let _ = writeln!(
@@ -922,7 +933,7 @@ mod tests {
             "{s}"
         );
         assert!(s.contains("  firmware, install by id: wu:fw:1\n"), "{s}");
-        assert!(s.ends_with("  not chosen\n"), "{s}");
+        assert!(s.ends_with("\n  1 other update not chosen\n"), "{s}");
 
         d.excluded.clear();
         assert_eq!(plan(&d), "Nothing to install.\n");
@@ -935,6 +946,7 @@ mod tests {
             to_version: None,
             size_bytes: 0,
             tier: TierJson::BootCriticalStorage,
+            reason: crate::views::OfferReasonJson::MissingDriver,
         }];
         d.restore_point = RestorePointRuleJson::Required;
         let s = plan(&d);
@@ -943,6 +955,13 @@ mod tests {
             "{s}"
         );
         assert!(s.contains("none → newer"), "{s}");
+        d.items[0].reason = OfferReasonJson::AddsExtension;
+        d.items[0].to_version = Some("1.0.19".into());
+        assert!(
+            plan(&d).contains("  new extension 1.0.19  "),
+            "{}",
+            plan(&d)
+        );
         assert!(s.contains("\nRestore point: required ("), "{s}");
         assert!(s.contains("\nRestart: not expected\n"), "{s}");
         assert!(

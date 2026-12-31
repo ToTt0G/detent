@@ -213,8 +213,9 @@ checks every one it finds.
 `detent.exe` is the same engine without the window.
 
 ```powershell
-detent scan                        # devices and their drivers, offline
+detent scan --problems-only        # devices that need attention, offline
 detent updates                     # search every source for updates
+detent install --all --dry-run     # what would be installed; changes nothing
 detent install --all --skip display
 detent undo                        # roll back the last change
 detent history
@@ -242,7 +243,7 @@ In Claude Desktop or Cursor:
 ```
 
 - **Read-only by default:** `scan`, `list_updates`, `get_device`,
-  `list_history`.
+  `list_history`, `plan_install`, `list_sources`, `depot_status`.
 - **`--allow-install`** adds `install_updates` and `undo_last`. The agent can
   ask. Only you can approve, in a window it cannot click, and that window says
   that an AI agent asked.
@@ -378,6 +379,9 @@ Detent is pre-release software. 0.2.5 is a preview for testing.
   offered again.
 - **New in 0.2.5:** pair a [driver server](crates/depot/README.md) by typing its
   address and a short code.
+- **New in 0.3.0:** preview an install with `detent install --dry-run`, change
+  ignored devices and sources from the command line, and an MCP server that
+  reports progress and can filter and preview.
 - **Not there yet:** code signing, winget, the signed
   blocklist, and ARM64.
 

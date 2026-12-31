@@ -386,7 +386,7 @@ values keep their spelling. Anything else bumps the version.
   `--limit`).
 - `plan` (`install --dry-run`) → `items[]` in install order (`id`,
   `device_name`, `title`, `from_version`, `to_version`, `size_bytes`,
-  `tier`), `excluded[]` (`id`, `device_name`, `reason`: `skipped`,
+  `tier`, `reason` as in `updates`), `excluded[]` (`id`, `device_name`, `reason`: `skipped`,
   `firmware_needs_explicit_choice`, `not_selected`), `total_bytes`,
   `restore_point` (`required`, `recommended`), `reboot_likely` and
   `warnings[]` (a source that failed). Nothing was started.
@@ -421,7 +421,8 @@ values keep their spelling. Anything else bumps the version.
   (NVIDIA only, while it is on: `game_ready` or `studio`; else `null`).
 - `pack_folders` (`detent sources packs`) → `on` (whether searches use them),
   `folders[]` (`path`, `approved`: allowed in Detent's own window; drivers from
-  other folders are found but not installed).
+  other folders are found but not installed) and `notes[]` (a step that could
+  not be done, e.g. the helper could not be told about a removal).
 - `ignored` (`detent ignored`) → `devices[]` (device names, as `detent scan`
   shows them; third-party text).
 - `notify` → `checked` (paired with notifications on), `message` (the

@@ -216,6 +216,7 @@ async fn command(cli: &Cli, backend: &dyn Backend, io: &mut Io<'_>) -> Result<Ex
             if !a.dry_run {
                 backend.runner(ClientKind::Cli)?;
             }
+            ops::parse_categories(&a.category)?;
             let search = search(cli, backend, io).await?;
             for w in &search.warnings {
                 if !cli.json {
