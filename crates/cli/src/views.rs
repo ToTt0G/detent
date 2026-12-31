@@ -84,6 +84,9 @@ pub enum Kind {
     Depot,
     Notify,
     Sources,
+    Plan,
+    Ignored,
+    PackFolders,
 }
 
 /// A `--json` document's data, with its kind and untrusted-text paths.
@@ -324,7 +327,8 @@ pub struct DeviceJson {
     /// Manufacturer. Untrusted text.
     pub manufacturer: Option<String>,
     pub category: CategoryJson,
-    /// Windows setup class name, e.g. `Display`.
+    /// Windows setup class name, e.g. `Display`. Untrusted text (a vendor's
+    /// INF can define its own class).
     pub class_name: Option<String>,
     /// Hardware ids, most specific first.
     pub hardware_ids: Vec<String>,
@@ -352,7 +356,7 @@ impl From<&Device> for DeviceJson {
                 .as_ref()
                 .map(|m| sanitize_untrusted(m.as_str())),
             category: d.category().into(),
-            class_name: d.class_name.clone(),
+            class_name: d.class_name.as_deref().map(sanitize_untrusted),
             hardware_ids: d.hardware_ids.iter().map(ToString::to_string).collect(),
             status,
             problem_code: d.problem_code,
@@ -365,6 +369,7 @@ impl DeviceJson {
     fn sanitize(&mut self) {
         sanitize_str(&mut self.name);
         sanitize_opt(&mut self.manufacturer);
+        sanitize_opt(&mut self.class_name);
         if let Some(d) = self.driver.as_mut() {
             d.sanitize();
         }
@@ -374,7 +379,10 @@ impl DeviceJson {
 /// `detent scan`: every present device. No network.
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct ScanData {
+    /// The devices, after any filter.
     pub devices: Vec<DeviceJson>,
+    /// How many devices this PC has, before any filter.
+    pub total_devices: usize,
 }
 
 impl Document for ScanData {
@@ -382,6 +390,7 @@ impl Document for ScanData {
     const UNTRUSTED: &'static [&'static str] = &[
         "data.devices[].name",
         "data.devices[].manufacturer",
+        "data.devices[].class_name",
         "data.devices[].driver.provider",
     ];
     fn sanitize(&mut self) {
@@ -527,6 +536,15 @@ pub struct UpdatesData {
     pub not_offered: Vec<NotOfferedJson>,
     /// Sources that failed.
     pub warnings: Vec<WarningJson>,
+    /// How many updates are offered, before any filter.
+    pub total_updates: usize,
+    /// Updates for devices on the ignored list (Settings › Ignored, `detent
+    /// ignored`). They are not in `updates` and can't be installed until the
+    /// device is taken off the list. After any filter.
+    pub ignored: Vec<UpdateJson>,
+    /// How long ago the sources were searched. Always 0 for `detent updates`;
+    /// an MCP session can return an earlier search when asked to.
+    pub age_seconds: u64,
 }
 
 impl Document for UpdatesData {
@@ -536,9 +554,12 @@ impl Document for UpdatesData {
         "data.updates[].title",
         "data.updates[].provider",
         "data.warnings[].message",
+        "data.ignored[].device_name",
+        "data.ignored[].title",
+        "data.ignored[].provider",
     ];
     fn sanitize(&mut self) {
-        for u in &mut self.updates {
+        for u in self.updates.iter_mut().chain(&mut self.ignored) {
             u.sanitize();
         }
         for w in &mut self.warnings {
@@ -556,6 +577,9 @@ pub struct DeviceData {
     /// Whether `list_updates` has run in this session (if not, `update` is
     /// `null` because nobody looked yet).
     pub updates_checked: bool,
+    /// Whether the device is on the ignored list (its updates are not offered,
+    /// so `update` is `null`).
+    pub ignored: bool,
 }
 
 impl Document for DeviceData {
@@ -563,6 +587,7 @@ impl Document for DeviceData {
     const UNTRUSTED: &'static [&'static str] = &[
         "data.device.name",
         "data.device.manufacturer",
+        "data.device.class_name",
         "data.device.driver.provider",
         "data.update.device_name",
         "data.update.title",
@@ -804,6 +829,8 @@ pub struct HistoryData {
     pub last_undoable: Option<u64>,
     /// A batch still waiting for a restart.
     pub pending_reboot: Option<u64>,
+    /// How many entries the history has, before any limit.
+    pub total_entries: usize,
 }
 
 impl HistoryData {
@@ -820,6 +847,7 @@ impl HistoryData {
                 .collect(),
             last_undoable: journal.last_undoable().map(|id| id.0),
             pending_reboot: journal.pending_reboot(current_boot).map(|id| id.0),
+            total_entries: journal.entries.len(),
         }
     }
 }
@@ -892,6 +920,16 @@ pub enum ExclusionJson {
     NotSelected,
 }
 
+impl From<Exclusion> for ExclusionJson {
+    fn from(e: Exclusion) -> Self {
+        match e {
+            Exclusion::Skipped => Self::Skipped,
+            Exclusion::FirmwareNeedsExplicitChoice => Self::FirmwareNeedsExplicitChoice,
+            Exclusion::NotSelected => Self::NotSelected,
+        }
+    }
+}
+
 /// An update left out of the plan.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
 pub struct ExcludedJson {
@@ -906,6 +944,15 @@ pub enum RestorePointRuleJson {
     /// Storage or firmware: no restore point, no install for those.
     Required,
     Recommended,
+}
+
+impl From<RestorePointRule> for RestorePointRuleJson {
+    fn from(r: RestorePointRule) -> Self {
+        match r {
+            RestorePointRule::Required => Self::Required,
+            RestorePointRule::Recommended => Self::Recommended,
+        }
+    }
 }
 
 /// Download/install state of one item.
@@ -1000,20 +1047,11 @@ impl InstallEventJson {
                 .iter()
                 .map(|(id, why)| ExcludedJson {
                     id: id.to_string(),
-                    reason: match why {
-                        Exclusion::Skipped => ExclusionJson::Skipped,
-                        Exclusion::FirmwareNeedsExplicitChoice => {
-                            ExclusionJson::FirmwareNeedsExplicitChoice
-                        }
-                        Exclusion::NotSelected => ExclusionJson::NotSelected,
-                    },
+                    reason: (*why).into(),
                 })
                 .collect(),
             total_bytes: p.total_bytes(),
-            restore_point: match p.restore_point {
-                RestorePointRule::Required => RestorePointRuleJson::Required,
-                RestorePointRule::Recommended => RestorePointRuleJson::Recommended,
-            },
+            restore_point: p.restore_point.into(),
         }
     }
 
@@ -1040,6 +1078,81 @@ impl InstallEventJson {
             failures: v.failures,
             message,
             reboot_required,
+        }
+    }
+}
+
+/// An update left out of a plan (`kind: plan`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct PlanExcludedJson {
+    pub id: String,
+    /// Untrusted text.
+    pub device_name: String,
+    pub reason: ExclusionJson,
+}
+
+/// `detent install --dry-run` and MCP `plan_install`: what an install would
+/// do. Nothing was started, downloaded or asked.
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct PlanData {
+    /// What would be installed, in order.
+    pub items: Vec<PlanItemJson>,
+    /// Offered updates left out, with the reason.
+    pub excluded: Vec<PlanExcludedJson>,
+    /// Sum of the items' `size_bytes`.
+    pub total_bytes: u64,
+    pub restore_point: RestorePointRuleJson,
+    /// A source says one of the items is likely to need a restart.
+    pub reboot_likely: bool,
+    /// Sources that failed during the search.
+    pub warnings: Vec<WarningJson>,
+}
+
+impl PlanData {
+    /// `p`, planned over `offers`.
+    #[must_use]
+    pub fn new(p: &BatchPlan, offers: &[OfferedUpdate], warnings: &[WarningJson]) -> Self {
+        Self {
+            items: p.items.iter().map(PlanItemJson::from).collect(),
+            excluded: p
+                .excluded
+                .iter()
+                .map(|(id, why)| PlanExcludedJson {
+                    id: id.to_string(),
+                    device_name: offers
+                        .iter()
+                        .find(|o| &o.candidate.id == id)
+                        .map(|o| sanitize_untrusted(o.device_name.as_str()))
+                        .unwrap_or_default(),
+                    reason: (*why).into(),
+                })
+                .collect(),
+            total_bytes: p.total_bytes(),
+            restore_point: p.restore_point.into(),
+            reboot_likely: p.reboot_likely(),
+            warnings: warnings.to_vec(),
+        }
+    }
+}
+
+impl Document for PlanData {
+    const KIND: Kind = Kind::Plan;
+    const UNTRUSTED: &'static [&'static str] = &[
+        "data.items[].device_name",
+        "data.items[].title",
+        "data.excluded[].device_name",
+        "data.warnings[].message",
+    ];
+    fn sanitize(&mut self) {
+        for i in &mut self.items {
+            sanitize_str(&mut i.device_name);
+            sanitize_str(&mut i.title);
+        }
+        for x in &mut self.excluded {
+            sanitize_str(&mut x.device_name);
+        }
+        for w in &mut self.warnings {
+            sanitize_str(&mut w.message);
         }
     }
 }
@@ -1318,10 +1431,51 @@ pub struct SourceEntry {
     pub on: bool,
     /// Why it is on or off, or what it needs.
     pub note: Option<String>,
+    /// NVIDIA only, while it is on: `game_ready` or `studio`.
+    pub channel: Option<String>,
 }
 
 impl Document for SourcesData {
     const KIND: Kind = Kind::Sources;
+    const UNTRUSTED: &'static [&'static str] = &[];
+    fn sanitize(&mut self) {}
+}
+
+/// `detent ignored list | add | remove`: devices whose updates are never
+/// offered.
+#[derive(Debug, Clone, Default, Serialize, JsonSchema)]
+pub struct IgnoredData {
+    /// Device names, as `detent scan` shows them. Untrusted text.
+    pub devices: Vec<String>,
+}
+
+impl Document for IgnoredData {
+    const KIND: Kind = Kind::Ignored;
+    const UNTRUSTED: &'static [&'static str] = &["data.devices[]"];
+    fn sanitize(&mut self) {
+        self.devices.iter_mut().for_each(sanitize_str);
+    }
+}
+
+/// `detent sources packs list | add | remove`: the driver-pack folders.
+#[derive(Debug, Clone, Default, Serialize, JsonSchema)]
+pub struct PackFoldersData {
+    /// Whether scans search them (`detent sources enable packs`).
+    pub on: bool,
+    pub folders: Vec<PackFolderJson>,
+}
+
+/// One driver-pack folder.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct PackFolderJson {
+    pub path: String,
+    /// Whether the person approved it in Detent's own window. Drivers from
+    /// other folders are found but not installed.
+    pub approved: bool,
+}
+
+impl Document for PackFoldersData {
+    const KIND: Kind = Kind::PackFolders;
     const UNTRUSTED: &'static [&'static str] = &[];
     fn sanitize(&mut self) {}
 }
@@ -1377,6 +1531,9 @@ pub fn schemas() -> Vec<(&'static str, serde_json::Value)> {
         one::<DepotData>("depot"),
         one::<NotifyData>("notify"),
         one::<SourcesData>("sources"),
+        one::<PlanData>("plan"),
+        one::<IgnoredData>("ignored"),
+        one::<PackFoldersData>("pack-folders"),
     ]
 }
 
@@ -1426,6 +1583,9 @@ mod tests {
         check::<DepotData>();
         check::<NotifyData>();
         check::<SourcesData>();
+        check::<PlanData>();
+        check::<IgnoredData>();
+        check::<PackFoldersData>();
         check::<DeviceData>();
         check::<HistoryData>();
         check::<InstallEventData>();
@@ -1542,6 +1702,9 @@ mod tests {
                     source: SourceJson::Catalog,
                     message: dirty.clone(),
                 }],
+                total_updates: 0,
+                ignored: Vec::new(),
+                age_seconds: 0,
             },
         );
         assert_eq!(updates.data.warnings[0].message, clean);

@@ -156,10 +156,17 @@
             "integer",
             "null"
           ]
+        },
+        "total_entries": {
+          "description": "How many entries the history has, before any limit.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
         }
       },
       "required": [
-        "entries"
+        "entries",
+        "total_entries"
       ],
       "type": "object"
     },
@@ -237,7 +244,10 @@
         "error",
         "depot",
         "notify",
-        "sources"
+        "sources",
+        "plan",
+        "ignored",
+        "pack_folders"
       ],
       "type": "string"
     },

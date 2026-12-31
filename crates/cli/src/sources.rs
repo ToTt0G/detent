@@ -22,6 +22,7 @@ fn entry(name: &str, label: &str, on: bool, note: Option<String>) -> SourceEntry
         label: label.into(),
         on,
         note,
+        channel: None,
     }
 }
 
@@ -48,12 +49,19 @@ pub fn entries(s: &Settings) -> Vec<SourceEntry> {
             }),
         ),
         entry("catalog", "Microsoft Update Catalog", src.catalog, None),
-        entry(
-            "nvidia",
-            "NVIDIA",
-            src.nvidia != NvidiaChannel::Off,
-            (src.nvidia == NvidiaChannel::Studio).then(|| "Studio drivers".into()),
-        ),
+        SourceEntry {
+            channel: match src.nvidia {
+                NvidiaChannel::Off => None,
+                NvidiaChannel::GameReady => Some("game_ready".into()),
+                NvidiaChannel::Studio => Some("studio".into()),
+            },
+            ..entry(
+                "nvidia",
+                "NVIDIA",
+                src.nvidia != NvidiaChannel::Off,
+                (src.nvidia == NvidiaChannel::Studio).then(|| "Studio drivers".into()),
+            )
+        },
     ];
     for name in UPSTREAMS {
         let only = match name {

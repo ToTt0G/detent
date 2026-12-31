@@ -30,7 +30,10 @@
         "error",
         "depot",
         "notify",
-        "sources"
+        "sources",
+        "plan",
+        "ignored",
+        "pack_folders"
       ],
       "type": "string"
     },
@@ -245,6 +248,19 @@
     "UpdatesData": {
       "description": "`detent updates`: what can be installed.",
       "properties": {
+        "age_seconds": {
+          "description": "How long ago the sources were searched. Always 0 for `detent updates`;\nan MCP session can return an earlier search when asked to.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "ignored": {
+          "description": "Updates for devices on the ignored list (Settings › Ignored, `detent\nignored`). They are not in `updates` and can't be installed until the\ndevice is taken off the list. After any filter.",
+          "items": {
+            "$ref": "#/$defs/UpdateJson"
+          },
+          "type": "array"
+        },
         "not_offered": {
           "description": "Candidates found but not offered, with the reason.",
           "items": {
@@ -255,6 +271,12 @@
         "total_bytes": {
           "description": "Sum of `size_bytes`.",
           "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "total_updates": {
+          "description": "How many updates are offered, before any filter.",
+          "format": "uint",
           "minimum": 0,
           "type": "integer"
         },
@@ -277,7 +299,10 @@
         "updates",
         "total_bytes",
         "not_offered",
-        "warnings"
+        "warnings",
+        "total_updates",
+        "ignored",
+        "age_seconds"
       ],
       "type": "object"
     },

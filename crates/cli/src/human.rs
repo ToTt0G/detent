@@ -620,6 +620,9 @@ mod tests {
             total_bytes: 0,
             not_offered: vec![],
             warnings: vec![],
+            total_updates: 0,
+            ignored: vec![],
+            age_seconds: 0,
         };
         assert_eq!(updates(&d), "Up to date.\n");
     }

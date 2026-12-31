@@ -13,13 +13,23 @@
         "error",
         "depot",
         "notify",
-        "sources"
+        "sources",
+        "plan",
+        "ignored",
+        "pack_folders"
       ],
       "type": "string"
     },
     "SourceEntry": {
       "description": "One driver source.",
       "properties": {
+        "channel": {
+          "description": "NVIDIA only, while it is on: `game_ready` or `studio`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "label": {
           "description": "Its name in words.",
           "type": "string"

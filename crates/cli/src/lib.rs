@@ -44,9 +44,7 @@ use crate::{
     backend::{Backend, FakeBackend, SystemBackend},
     error::{CliError, Exit},
     ops::{InstallOptions, Request},
-    views::{
-        DeviceJson, Document, Envelope, ErrorData, InstallEventData, InstallEventJson, ScanData,
-    },
+    views::{Document, Envelope, ErrorData, InstallEventData, InstallEventJson},
 };
 
 /// Where output goes. Progress and errors for people go to `err`; results
@@ -148,10 +146,7 @@ async fn command(cli: &Cli, backend: &dyn Backend, io: &mut Io<'_>) -> Result<Ex
     let label = backend.label();
     match &cli.command {
         Command::Scan => {
-            let devices = ops::devices(backend).await?;
-            let data = ScanData {
-                devices: devices.iter().map(DeviceJson::from).collect(),
-            };
+            let data = ops::scan(backend, &ops::DeviceFilter::default()).await?;
             if cli.json {
                 print_doc(io.out, &label, data, true)?;
             } else {
@@ -167,7 +162,7 @@ async fn command(cli: &Cli, backend: &dyn Backend, io: &mut Io<'_>) -> Result<Ex
             if !cli.json && io.err_is_tty {
                 write(io.err, "\r\x1b[2K")?;
             }
-            let data = search?.updates_data();
+            let data = search?.updates_data(&ops::UpdateFilter::default());
             if cli.json {
                 print_doc(io.out, &label, data, true)?;
             } else {

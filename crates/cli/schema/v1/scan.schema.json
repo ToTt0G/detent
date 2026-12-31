@@ -24,7 +24,7 @@
           "$ref": "#/$defs/CategoryJson"
         },
         "class_name": {
-          "description": "Windows setup class name, e.g. `Display`.",
+          "description": "Windows setup class name, e.g. `Display`. Untrusted text (a vendor's\nINF can define its own class).",
           "type": [
             "string",
             "null"
@@ -154,7 +154,10 @@
         "error",
         "depot",
         "notify",
-        "sources"
+        "sources",
+        "plan",
+        "ignored",
+        "pack_folders"
       ],
       "type": "string"
     },
@@ -162,14 +165,22 @@
       "description": "`detent scan`: every present device. No network.",
       "properties": {
         "devices": {
+          "description": "The devices, after any filter.",
           "items": {
             "$ref": "#/$defs/DeviceJson"
           },
           "type": "array"
+        },
+        "total_devices": {
+          "description": "How many devices this PC has, before any filter.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
         }
       },
       "required": [
-        "devices"
+        "devices",
+        "total_devices"
       ],
       "type": "object"
     },

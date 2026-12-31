@@ -18,16 +18,16 @@ use detent_core::{
     runner::{BatchEvent, BatchReport, Control},
 };
 use detent_ipc::ClientKind;
-use detent_sources::ScanEvent;
+use detent_sources::{ScanEvent, Settings};
 use futures::StreamExt;
 
 use crate::{
     backend::Backend,
     error::{CliError, Exit},
     views::{
-        HistoryData, InstallData, InstallEventJson, InstallSummaryJson, NotOfferedJson,
-        RestorePointJson, ResultItemJson, ResultOutcomeJson, SourceJson, UndoData, UndoItemJson,
-        UpdateJson, UpdatesData, WarningJson,
+        DeviceJson, DeviceStatus, HistoryData, InstallData, InstallEventJson, InstallSummaryJson,
+        NotOfferedJson, PlanData, RestorePointJson, ResultItemJson, ResultOutcomeJson, ScanData,
+        SourceJson, UndoData, UndoItemJson, UpdateJson, UpdatesData, WarningJson,
     },
 };
 
@@ -42,6 +42,113 @@ pub async fn devices(backend: &dyn Backend) -> Result<Vec<Device>, CliError> {
     Ok(devices)
 }
 
+/// Which devices `scan` shows. The default shows all of them; every part that
+/// is set must match.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DeviceFilter {
+    /// Any of these categories (empty: all).
+    pub categories: BTreeSet<Category>,
+    /// Any of these states (empty: all).
+    pub statuses: Vec<DeviceStatus>,
+    /// Text in the name, manufacturer, driver provider, INF name, instance id
+    /// or a hardware id; case doesn't matter.
+    pub query: Option<String>,
+}
+
+impl DeviceFilter {
+    /// Whether `d` is shown.
+    #[must_use]
+    pub fn matches(&self, d: &DeviceJson) -> bool {
+        (self.categories.is_empty()
+            || self
+                .categories
+                .iter()
+                .any(|c| crate::views::CategoryJson::from(*c) == d.category))
+            && (self.statuses.is_empty() || self.statuses.contains(&d.status))
+            && query_matches(
+                self.query.as_deref(),
+                [Some(d.name.as_str()), d.manufacturer.as_deref()]
+                    .into_iter()
+                    .chain(
+                        d.driver
+                            .iter()
+                            .flat_map(|x| [Some(x.provider.as_str()), Some(x.inf_name.as_str())]),
+                    )
+                    .chain([Some(d.id.as_str())])
+                    .chain(d.hardware_ids.iter().map(|h| Some(h.as_str())))
+                    .flatten(),
+            )
+    }
+}
+
+/// Which updates `updates` shows, like [`DeviceFilter`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UpdateFilter {
+    /// Any of these categories (empty: all).
+    pub categories: BTreeSet<Category>,
+    /// Text in the device name, title, provider, update id or device id; case
+    /// doesn't matter.
+    pub query: Option<String>,
+}
+
+impl UpdateFilter {
+    /// Whether `o` is shown.
+    #[must_use]
+    pub fn matches(&self, o: &OfferedUpdate) -> bool {
+        let c = &o.candidate;
+        (self.categories.is_empty() || self.categories.contains(&o.category))
+            && query_matches(
+                self.query.as_deref(),
+                [
+                    Some(o.device_name.as_str()),
+                    Some(c.title.as_str()),
+                    c.provider.as_deref(),
+                    Some(c.id.as_str()),
+                    Some(c.device.as_str()),
+                ]
+                .into_iter()
+                .flatten(),
+            )
+    }
+}
+
+fn query_matches<'a>(query: Option<&str>, texts: impl IntoIterator<Item = &'a str>) -> bool {
+    let Some(q) = query
+        .map(|q| q.trim().to_lowercase())
+        .filter(|q| !q.is_empty())
+    else {
+        return true;
+    };
+    texts.into_iter().any(|t| t.to_lowercase().contains(&q))
+}
+
+/// Every present device that `filter` lets through, and how many there are.
+pub async fn scan(backend: &dyn Backend, filter: &DeviceFilter) -> Result<ScanData, CliError> {
+    let all = devices(backend).await?;
+    Ok(ScanData {
+        total_devices: all.len(),
+        devices: all
+            .iter()
+            .map(DeviceJson::from)
+            .filter(|d| filter.matches(d))
+            .collect(),
+    })
+}
+
+/// How far a search is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SearchProgress {
+    /// Sources that have finished.
+    pub done: usize,
+    /// Sources asked.
+    pub total: usize,
+    /// The sources still searching, in words (Detent's own text).
+    pub waiting: Vec<&'static str>,
+}
+
+/// How long an earlier search still says what is offered.
+pub const SEARCH_TTL: Duration = Duration::from_secs(15 * 60);
+
 /// Result of a full search.
 #[derive(Debug, Clone)]
 pub struct Search {
@@ -52,18 +159,35 @@ pub struct Search {
     /// Offers for devices on the settings' ignored list.
     pub ignored: Vec<OfferedUpdate>,
     pub warnings: Vec<WarningJson>,
+    /// When the search finished.
+    pub finished: Instant,
+    /// The settings it was made with.
+    pub settings: Settings,
 }
 
 impl Search {
+    /// Whether it still says what is offered: younger than [`SEARCH_TTL`], and
+    /// the person has not changed the sources, the ignored devices or the
+    /// driver server since (`now`).
+    #[must_use]
+    pub fn is_fresh(&self, now: &Settings) -> bool {
+        self.finished.elapsed() < SEARCH_TTL
+            && self.settings.sources == now.sources
+            && self.settings.ignored == now.ignored
+            && self.settings.depot == now.depot
+    }
+
     /// The `updates` document.
     #[must_use]
-    pub fn updates_data(&self) -> UpdatesData {
-        let updates: Vec<UpdateJson> = self
-            .evaluation
-            .offered
-            .iter()
-            .map(UpdateJson::from)
-            .collect();
+    pub fn updates_data(&self, filter: &UpdateFilter) -> UpdatesData {
+        let shown = |offers: &[OfferedUpdate]| -> Vec<UpdateJson> {
+            offers
+                .iter()
+                .filter(|o| filter.matches(o))
+                .map(UpdateJson::from)
+                .collect()
+        };
+        let updates = shown(&self.evaluation.offered);
         UpdatesData {
             total_bytes: updates.iter().map(|u| u.size_bytes).sum(),
             updates,
@@ -74,6 +198,9 @@ impl Search {
                 .map(|(id, r)| NotOfferedJson::new(id, r))
                 .collect(),
             warnings: self.warnings.clone(),
+            total_updates: self.evaluation.offered.len(),
+            ignored: shown(&self.ignored),
+            age_seconds: self.finished.elapsed().as_secs(),
         }
     }
 }
@@ -127,10 +254,29 @@ fn timing_line(t: std::time::Duration, ev: &ScanEvent) -> String {
 /// A failing source becomes a warning; if every source fails and nothing was
 /// found, the search fails.
 pub async fn search(backend: &dyn Backend) -> Result<Search, CliError> {
+    search_with(backend, |_| {}).await
+}
+
+/// [`search`], calling `on_progress` when it starts and as each source
+/// finishes.
+pub async fn search_with(
+    backend: &dyn Backend,
+    mut on_progress: impl FnMut(SearchProgress),
+) -> Result<Search, CliError> {
     let devices = devices(backend).await?;
     let sources = backend.sources()?;
     let settings = backend.settings();
     let total = sources.len();
+    let mut waiting: Vec<SourceKind> = sources.iter().map(|s| s.kind()).collect();
+    let progress = |waiting: &[SourceKind]| SearchProgress {
+        done: total - waiting.len(),
+        total,
+        waiting: waiting
+            .iter()
+            .map(|k| detent_sources::source_name(*k))
+            .collect(),
+    };
+    on_progress(progress(&waiting));
     let mut candidates = Vec::new();
     let mut warnings = Vec::new();
     let mut failed = HashSet::new();
@@ -152,7 +298,12 @@ pub async fn search(backend: &dyn Backend) -> Result<Search, CliError> {
                     message: crate::views::sanitize_untrusted(&failure.message),
                 });
             }
-            ScanEvent::SourceDone(_) => {}
+            ScanEvent::SourceDone(kind) => {
+                if let Some(i) = waiting.iter().position(|k| *k == kind) {
+                    waiting.remove(i);
+                }
+                on_progress(progress(&waiting));
+            }
         }
     }
     if candidates.is_empty() && total > 0 && failed.len() == total {
@@ -175,6 +326,8 @@ pub async fn search(backend: &dyn Backend) -> Result<Search, CliError> {
         evaluation,
         ignored,
         warnings,
+        finished: Instant::now(),
+        settings,
     })
 }
 
@@ -196,6 +349,25 @@ pub fn parse_category(s: &str) -> Option<Category> {
     Category::ALL
         .into_iter()
         .find(|c| c.label().eq_ignore_ascii_case(s.trim()))
+}
+
+/// Category names as people type them.
+///
+/// # Errors
+/// An unknown category (exit 2), naming the ones there are.
+pub fn parse_categories<S: AsRef<str>>(names: &[S]) -> Result<BTreeSet<Category>, CliError> {
+    names
+        .iter()
+        .map(|n| {
+            let n = n.as_ref();
+            parse_category(n).ok_or_else(|| {
+                CliError::usage(format!(
+                    "Unknown category {n:?}. Categories: {}",
+                    category_names()
+                ))
+            })
+        })
+        .collect()
 }
 
 fn category_names() -> String {
@@ -246,16 +418,7 @@ pub fn plan(offers: &[OfferedUpdate], req: &Request) -> Result<BatchPlan, CliErr
     }
     let mut skip = SkipSet::default();
     if !req.categories.is_empty() {
-        let mut wanted = BTreeSet::new();
-        for name in &req.categories {
-            let c = parse_category(name).ok_or_else(|| {
-                CliError::usage(format!(
-                    "Unknown category {name:?}. Categories: {}",
-                    category_names()
-                ))
-            })?;
-            wanted.insert(c);
-        }
+        let wanted = parse_categories(&req.categories)?;
         skip.categories = Category::ALL
             .into_iter()
             .filter(|c| !wanted.contains(c))
@@ -276,6 +439,14 @@ pub fn plan(offers: &[OfferedUpdate], req: &Request) -> Result<BatchPlan, CliErr
         }
     }
     Ok(batch::plan(offers, &Selection::All, &skip))
+}
+
+/// The `plan` document for `req` over what `search` found: what an install
+/// would do. Starts nothing and needs no helper.
+pub fn plan_data(search: &Search, req: &Request) -> Result<PlanData, CliError> {
+    let offers = &search.evaluation.offered;
+    let plan = plan(offers, req)?;
+    Ok(PlanData::new(&plan, offers, &search.warnings))
 }
 
 /// Install options.
@@ -646,6 +817,72 @@ mod tests {
             ]
         );
         assert!(s.warnings.is_empty());
+    }
+
+    #[test]
+    fn filters_narrow_and_say_the_total() {
+        let b = fake();
+        let all = block_on(scan(&b, &DeviceFilter::default())).unwrap();
+        assert_eq!(all.devices.len(), all.total_devices);
+        let f = DeviceFilter {
+            statuses: vec![DeviceStatus::NeedsDriver],
+            ..DeviceFilter::default()
+        };
+        let d = block_on(scan(&b, &f)).unwrap();
+        assert_eq!(d.devices.len(), 1);
+        assert_eq!(d.total_devices, all.total_devices);
+        let q = |s: &str| DeviceFilter {
+            query: Some(s.into()),
+            ..DeviceFilter::default()
+        };
+        assert_eq!(
+            block_on(scan(&b, &q(" GEFORCE "))).unwrap().devices.len(),
+            1
+        );
+        assert_eq!(
+            block_on(scan(&b, &q("ven_de7e&dev_0000")))
+                .unwrap()
+                .devices
+                .len(),
+            1
+        );
+        assert!(
+            block_on(scan(&b, &q("nonesuch")))
+                .unwrap()
+                .devices
+                .is_empty()
+        );
+
+        let s = block_on(search(&b)).unwrap();
+        let u = s.updates_data(&UpdateFilter {
+            categories: parse_categories(&["audio"]).unwrap(),
+            query: Some("realtek".into()),
+        });
+        assert_eq!((u.updates.len(), u.total_updates), (1, 5));
+        assert_eq!(u.total_bytes, u.updates[0].size_bytes);
+        assert_eq!(parse_categories(&["gpu"]).unwrap_err().exit, Exit::Usage);
+    }
+
+    #[test]
+    fn a_search_reports_each_source_and_ages_with_the_settings() {
+        let mut seen = Vec::new();
+        let s = block_on(search_with(&fake(), |p| seen.push(p))).unwrap();
+        assert_eq!(seen[0].done, 0);
+        assert_eq!(seen.len(), seen[0].total + 1);
+        let last = seen.last().unwrap();
+        assert_eq!(last.done, last.total);
+        assert!(last.waiting.is_empty());
+
+        let mut now = s.settings.clone();
+        now.restore_point = !now.restore_point;
+        assert!(s.is_fresh(&now), "an unrelated setting");
+        now.ignored.push("x".into());
+        assert!(!s.is_fresh(&now));
+        let mut old = s.clone();
+        if let Some(t) = Instant::now().checked_sub(SEARCH_TTL) {
+            old.finished = t;
+            assert!(!old.is_fresh(&s.settings));
+        }
     }
 
     #[test]

@@ -343,6 +343,7 @@ impl DetentMcp {
             device: DeviceJson::from(device),
             update,
             updates_checked: last.is_some(),
+            ignored: self.backend.settings().is_ignored(device.name.as_str()),
         })
     }
 
@@ -429,14 +430,14 @@ impl DetentMcp {
         Ok(match name {
             names::SCAN => {
                 parse::<NoArgs>(args)?;
-                let r = ops::devices(self.backend.as_ref()).await.map(|d| ScanData {
-                    devices: d.iter().map(DeviceJson::from).collect(),
-                });
-                self.result(r)
+                self.result(ops::scan(self.backend.as_ref(), &ops::DeviceFilter::default()).await)
             }
             names::LIST_UPDATES => {
                 parse::<NoArgs>(args)?;
-                let r = self.search().await.map(|s| s.updates_data());
+                let r = self
+                    .search()
+                    .await
+                    .map(|s| s.updates_data(&ops::UpdateFilter::default()));
                 self.result(r)
             }
             names::GET_DEVICE => {

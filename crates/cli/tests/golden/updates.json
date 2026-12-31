@@ -6,7 +6,10 @@
     "data.updates[].device_name",
     "data.updates[].title",
     "data.updates[].provider",
-    "data.warnings[].message"
+    "data.warnings[].message",
+    "data.ignored[].device_name",
+    "data.ignored[].title",
+    "data.ignored[].provider"
   ],
   "data": {
     "updates": [
@@ -108,6 +111,9 @@
     ],
     "total_bytes": 1025000000,
     "not_offered": [],
-    "warnings": []
+    "warnings": [],
+    "total_updates": 5,
+    "ignored": [],
+    "age_seconds": 0
   }
 }

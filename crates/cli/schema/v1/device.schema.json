@@ -23,6 +23,10 @@
         "device": {
           "$ref": "#/$defs/DeviceJson"
         },
+        "ignored": {
+          "description": "Whether the device is on the ignored list (its updates are not offered,\nso `update` is `null`).",
+          "type": "boolean"
+        },
         "update": {
           "anyOf": [
             {
@@ -41,7 +45,8 @@
       },
       "required": [
         "device",
-        "updates_checked"
+        "updates_checked",
+        "ignored"
       ],
       "type": "object"
     },
@@ -52,7 +57,7 @@
           "$ref": "#/$defs/CategoryJson"
         },
         "class_name": {
-          "description": "Windows setup class name, e.g. `Display`.",
+          "description": "Windows setup class name, e.g. `Display`. Untrusted text (a vendor's\nINF can define its own class).",
           "type": [
             "string",
             "null"
@@ -182,7 +187,10 @@
         "error",
         "depot",
         "notify",
-        "sources"
+        "sources",
+        "plan",
+        "ignored",
+        "pack_folders"
       ],
       "type": "string"
     },

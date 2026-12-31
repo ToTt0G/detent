@@ -5,6 +5,7 @@
   "untrusted_fields": [
     "data.devices[].name",
     "data.devices[].manufacturer",
+    "data.devices[].class_name",
     "data.devices[].driver.provider"
   ],
   "data": {
@@ -364,6 +365,7 @@
           "signer": "whql"
         }
       }
-    ]
+    ],
+    "total_devices": 19
   }
 }

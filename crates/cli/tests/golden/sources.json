@@ -9,73 +9,85 @@
         "name": "windows-update",
         "label": "Windows Update",
         "on": true,
-        "note": "always on"
+        "note": "always on",
+        "channel": null
       },
       {
         "name": "depot",
         "label": "Your driver server",
         "on": false,
-        "note": "not paired; `detent depot pair` to use one"
+        "note": "not paired; `detent depot pair` to use one",
+        "channel": null
       },
       {
         "name": "catalog",
         "label": "Microsoft Update Catalog",
         "on": true,
-        "note": null
+        "note": null,
+        "channel": null
       },
       {
         "name": "nvidia",
         "label": "NVIDIA",
         "on": true,
-        "note": null
+        "note": null,
+        "channel": "game_ready"
       },
       {
         "name": "amd",
         "label": "AMD",
         "on": true,
-        "note": null
+        "note": null,
+        "channel": null
       },
       {
         "name": "intel",
         "label": "Intel",
         "on": true,
-        "note": null
+        "note": null,
+        "channel": null
       },
       {
         "name": "dell",
         "label": "Dell",
         "on": true,
-        "note": "Dell PCs only"
+        "note": "Dell PCs only",
+        "channel": null
       },
       {
         "name": "hp",
         "label": "HP",
         "on": true,
-        "note": "HP PCs only"
+        "note": "HP PCs only",
+        "channel": null
       },
       {
         "name": "lenovo",
         "label": "Lenovo",
         "on": true,
-        "note": "Lenovo PCs only"
+        "note": "Lenovo PCs only",
+        "channel": null
       },
       {
         "name": "asus",
         "label": "ASUS",
         "on": true,
-        "note": "ASUS PCs only"
+        "note": "ASUS PCs only",
+        "channel": null
       },
       {
         "name": "sdio",
         "label": "SDIO packs",
         "on": true,
-        "note": "drivers are downloaded only to install them"
+        "note": "drivers are downloaded only to install them",
+        "channel": null
       },
       {
         "name": "packs",
         "label": "Driver packs",
         "on": true,
-        "note": null
+        "note": null,
+        "channel": null
       }
     ]
   }
