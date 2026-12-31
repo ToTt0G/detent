@@ -31,7 +31,7 @@ changes nothing until you click. Every change is written to a journal so it
 can be rolled back. No ads, no paid tier, no telemetry.
 
 > **Status: pre-release.** Detent already scans real PCs, and its first real
-> installs are being tested now. [Download the 0.2.3 preview](https://github.com/ToTt0G/detent/releases/tag/v0.2.3)
+> installs are being tested now. [Download the 0.2.4 preview](https://github.com/ToTt0G/detent/releases/tag/v0.2.4)
 > (`Detent-win.msi`). It is not code-signed yet, so Windows SmartScreen asks
 > first: **More info → Run anyway**. See [Status](#status) for exactly what works.
 
@@ -355,7 +355,7 @@ A detent is the small click that holds a dial in place.
 
 ## Status
 
-Detent is pre-release software. 0.2.3 is a preview for testing.
+Detent is pre-release software. 0.2.4 is a preview for testing.
 
 - **Works today:** scanning a real Windows 11 PC and finding updates (the
   light screenshots on this page are from one), the app, the CLI and MCP
@@ -374,6 +374,8 @@ Detent is pre-release software. 0.2.3 is a preview for testing.
   account is what vouches for an update ([threat model](docs/THREAT_MODEL.md), T5).
 - **Fixed in 0.2.3:** NVIDIA's driver for older GeForce cards (582.78) was
   refused over files in its package that those cards never use.
+- **Fixed in 0.2.4:** an NVIDIA driver that is already installed is no longer
+  offered again.
 - **Not there yet:** code signing, winget, the signed
   blocklist, and ARM64.
 
