@@ -610,6 +610,7 @@ async fn admin_pair(
     };
     let shown = match st.depot.create_pair_code().await {
         Ok(code) => ShownCode {
+            address: page::typed_address(&st.base_url).to_owned(),
             link: page::pair_link(&st.base_url, &code.code),
             code,
         },

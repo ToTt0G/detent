@@ -138,6 +138,28 @@ impl Endpoint {
         )
     }
 
+    /// The shortest form [`PairLink::typed`] reads back as this address:
+    /// `drivers.example.org`, `192.168.1.20`.
+    #[must_use]
+    pub fn short(&self) -> String {
+        let default = if self.https {
+            443
+        } else {
+            detent_depot_proto::DEFAULT_PORT
+        };
+        // Without a scheme, a private address means http.
+        let scheme = if self.https && plain_http_ok(&self.host) {
+            "https://"
+        } else {
+            ""
+        };
+        if self.port == default {
+            format!("{scheme}{}", self.host)
+        } else {
+            format!("{scheme}{}:{}", self.host, self.port)
+        }
+    }
+
     /// `base` + `path` (`path` starts with `/`).
     #[must_use]
     pub fn url(&self, path: &str) -> String {
@@ -192,7 +214,7 @@ impl PairLink {
     pub const SCHEME: &'static str = "detent://";
 
     /// Parses a `detent://pair?url=<url>&code=<code>` link, or the
-    /// address and the code separated by white space.
+    /// address and the code separated by white space (as [`Self::typed`]).
     ///
     /// # Errors
     /// Neither form, a bad address or a bad code.
@@ -218,9 +240,43 @@ impl PairLink {
         }
         let mut words = s.split_whitespace();
         match (words.next(), words.next(), words.next()) {
-            (Some(url), Some(code), None) => Self::new(url, code),
+            (Some(url), Some(code), None) => Self::typed(url, code),
             _ => Err("Paste the pairing link, or the server address and the code.".into()),
         }
+    }
+
+    /// The address and the code as a person types them. The address needs
+    /// no scheme (`https://`, or `http://` for this PC and private network
+    /// addresses) and may be the status page's, path included.
+    ///
+    /// # Errors
+    /// A missing or bad address or code.
+    pub fn typed(address: &str, code: &str) -> Result<Self, String> {
+        let address = address.trim();
+        let (scheme, rest) = match address.split_once("://") {
+            Some((s, r)) => (Some(s), r),
+            None => (None, address),
+        };
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+        if authority.is_empty() {
+            return Err("Type your server's address.".into());
+        }
+        let code: String = code.split_whitespace().collect();
+        if code.is_empty() {
+            return Err("Type the code from your server's page.".into());
+        }
+        let url = match scheme {
+            Some(s) => format!("{s}://{authority}"),
+            None => {
+                let plain = format!("http://{authority}");
+                if Endpoint::parse(&plain).is_ok() {
+                    plain
+                } else {
+                    format!("https://{authority}")
+                }
+            }
+        };
+        Self::new(&url, &code)
     }
 
     /// Checks an address and a code.
@@ -451,6 +507,63 @@ mod tests {
         assert!(PairLink::parse("detent://pair?url=%ZZ&code=x").is_err());
         assert!(PairLink::parse("http://depot").is_err());
         assert!(PairLink::parse("http://depot a b").is_err());
+    }
+
+    #[test]
+    fn typed_addresses_need_no_scheme() {
+        for (typed, base, short) in [
+            (
+                "drivers.example.org",
+                "https://drivers.example.org:443",
+                "drivers.example.org",
+            ),
+            (
+                " Drivers.Example.org:8443/ ",
+                "https://drivers.example.org:8443",
+                "drivers.example.org:8443",
+            ),
+            // The status page's address, as the browser shows it.
+            (
+                "https://drivers.example.org/pair?x=1#y",
+                "https://drivers.example.org:443",
+                "drivers.example.org",
+            ),
+            ("192.168.1.20", "http://192.168.1.20:8740", "192.168.1.20"),
+            ("localhost:9000", "http://localhost:9000", "localhost:9000"),
+            (
+                "https://100.64.0.7",
+                "https://100.64.0.7:443",
+                "https://100.64.0.7",
+            ),
+            ("8.8.8.8", "https://8.8.8.8:443", "8.8.8.8"),
+        ] {
+            let l = PairLink::typed(typed, "k7q2 9xpm").unwrap();
+            assert_eq!(l.endpoint.base(), base, "{typed}");
+            assert_eq!(l.code, "k7q29xpm");
+            assert_eq!(l.endpoint.short(), short, "{typed}");
+            assert_eq!(PairLink::typed(short, "X").unwrap().endpoint, l.endpoint);
+        }
+        for bad in [
+            "",
+            "  ",
+            "https://",
+            "user@server",
+            "ser ver",
+            // Plain http stays refused for a name.
+            "http://drivers.example.org",
+            "ftp://server",
+            "server:0",
+        ] {
+            assert!(PairLink::typed(bad, "K7Q2").is_err(), "{bad:?}");
+        }
+        assert!(PairLink::typed("server", " ").is_err());
+        assert_eq!(
+            PairLink::parse("drivers.example.org K7Q2-9XPM")
+                .unwrap()
+                .endpoint
+                .base(),
+            "https://drivers.example.org:443"
+        );
     }
 
     #[test]

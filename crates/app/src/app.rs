@@ -36,6 +36,7 @@ use crate::{
     backend::{Backend, CheckKind, UpdateFound},
     geom::{self, Columns, Dims, Key, LabelPos, Layout, LayoutParams, Level, Side},
     model::{Activate, Effect, KnobAction, Mode, Model, St},
+    pair::PairCard,
     states::DevState,
     theme::{Scheme, Theme},
 };
@@ -50,7 +51,7 @@ pub(crate) struct Options {
     /// Use this scheme instead of following the OS (screenshots).
     pub scheme: Option<Scheme>,
     /// A `detent://pair` link Windows opened the app with: Settings opens
-    /// with it ready for Pair.
+    /// with the pairing card filled in from it.
     pub pair_link: Option<String>,
     /// Detent quit for an update that then failed: say so.
     pub update_failed: bool,
@@ -416,8 +417,8 @@ pub(crate) struct DetentApp {
     pub sw_flip: Option<(&'static str, f64)>,
     /// The helper's own pack-folder list (`None`: the fake trusts all).
     pub trusted_packs: Option<Vec<std::path::PathBuf>>,
-    /// A pairing link to use for Pair (from `--url`), else the clipboard.
-    pub pair_link: Option<String>,
+    /// The pairing card under "Driver server", while open.
+    pub pair_card: Option<PairCard>,
     /// Pairing, unpairing or switching notifications is under way.
     pub server_busy: bool,
     /// Why the last driver-server action did not happen.
@@ -607,7 +608,7 @@ impl DetentApp {
             backup_busy: false,
             sw_flip: None,
             trusted_packs,
-            pair_link: opts.pair_link.clone(),
+            pair_card: None,
             server_busy: false,
             server_note: None,
             app_update: AppUpdate::None,
@@ -638,9 +639,14 @@ impl DetentApp {
             }
             None => app.at(0.25, Timer::AutoScan),
         }
-        if opts.pair_link.is_some() && opts.state.is_none() {
-            // A pairing link: Settings, with it ready for Pair.
+        if let Some(link) = &opts.pair_link
+            && opts.state.is_none()
+        {
+            // A pairing link: Settings, filled in and ready for Pair.
             app.open_panel(Some(Panel::Settings), None);
+            if app.settings.depot.is_none() {
+                app.pair_card = Some(PairCard::from_link(link).unwrap_or_default());
+            }
         }
         if opts.update_failed && opts.state.is_none() {
             // Detent quit to update and came back as the old version.
@@ -2338,6 +2344,7 @@ impl DetentApp {
         self.tip = None;
         self.hist_ask = None;
         self.panel_scroll = ScrollHandle::new();
+        self.pair_card = None;
         match p {
             Some(Panel::List) => {
                 self.list_scroll = ScrollHandle::new();
@@ -2565,6 +2572,8 @@ impl DetentApp {
                 if self.reveal {
                     self.set_reveal(false);
                     self.reveal_dismissed = self.knob_hot;
+                } else if self.pair_card.is_some() && !self.server_busy {
+                    self.close_pair_card(window, cx);
                 } else if self.panel.is_some() {
                     self.open_panel(None, None);
                     self.focus.knob.focus(window, cx);

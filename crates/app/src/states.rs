@@ -15,6 +15,7 @@ use crate::{
     app::{AppUpdate, DetentApp, Panel, UpdateCheck},
     geom::{self, Key, Level},
     model::{Mode, St},
+    pair::PairCard,
 };
 
 /// One still.
@@ -36,6 +37,8 @@ pub(crate) enum DevState {
     List,
     Group,
     Skip,
+    /// Settings with the pairing card open and filled in.
+    Pair,
     /// Settings after "Check for updates" found nothing.
     SettingsUpToDate,
     /// Settings with a newer release this build can only link to.
@@ -48,7 +51,7 @@ pub(crate) enum DevState {
 
 impl DevState {
     /// Every state, in the prototype's order.
-    pub(crate) const ALL: [Self; 20] = [
+    pub(crate) const ALL: [Self; 21] = [
         Self::Idle,
         Self::Scanning,
         Self::Results,
@@ -65,6 +68,7 @@ impl DevState {
         Self::List,
         Self::Group,
         Self::Skip,
+        Self::Pair,
         Self::SettingsUpToDate,
         Self::SettingsGet,
         Self::SettingsUpdate,
@@ -90,6 +94,7 @@ impl DevState {
             Self::List => "list",
             Self::Group => "group",
             Self::Skip => "skip",
+            Self::Pair => "pair",
             Self::SettingsUpToDate => "settings-uptodate",
             Self::SettingsGet => "settings-get",
             Self::SettingsUpdate => "settings-update",
@@ -174,6 +179,10 @@ impl DetentApp {
                 }
             }
             DevState::Settings => self.open_panel(Some(Panel::Settings), None),
+            DevState::Pair => {
+                self.open_panel(Some(Panel::Settings), None);
+                self.pair_card = Some(PairCard::filled("drivers.example.org", "K7Q29XPM"));
+            }
             DevState::SettingsUpToDate
             | DevState::SettingsGet
             | DevState::SettingsUpdate

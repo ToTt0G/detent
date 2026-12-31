@@ -128,7 +128,8 @@ pub enum DepotCommand {
     /// address and pairing code. Detent's helper asks you to allow the
     /// server.
     Pair {
-        /// `detent://pair?url=…&code=…`, or the address then the code.
+        /// The address then the code (`drivers.example.com ABCD-EFGH`), or
+        /// `detent://pair?url=…&code=…`.
         #[arg(value_name = "LINK | URL CODE", num_args = 1..=2, required = true)]
         link: Vec<String>,
     },

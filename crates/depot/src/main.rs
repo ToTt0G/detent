@@ -71,7 +71,7 @@ enum Command {
         #[arg(long)]
         rotate: bool,
     },
-    /// Prints a one-time pairing code and link (valid 10 minutes).
+    /// Prints the address and a one-time code to pair a PC (valid 10 minutes).
     Pair {
         /// The URL PCs use (default: as `serve` would advertise).
         #[arg(long, env = "DETENT_DEPOT_URL")]
@@ -202,9 +202,10 @@ fn run(cli: Cli) -> Res<()> {
             let base = advertised_url(&cfg, url)?;
             let store = open_store(&cfg)?;
             let code = new_pair_code(&store, now()).map_err(|e| e.to_string())?;
-            println!("Pairing code: {}", code.code);
-            println!("Link:         {}", page::pair_link(&base, &code.code));
-            println!("Depot URL:    {base}");
+            println!("In Detent, open Settings, press Pair and type these:");
+            println!("Address: {}", page::typed_address(&base));
+            println!("Code:    {}", code.code);
+            println!("Or open: {}", page::pair_link(&base, &code.code));
             println!("Works once, until {}.", rfc3339(code.expires_at));
             Ok(())
         }

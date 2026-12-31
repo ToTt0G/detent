@@ -10,7 +10,7 @@ detent install <id>...            install these updates
 detent install --all [--skip <id|category>]... [--category <name>]...
 detent undo [<entry>]             roll back the last change (or history entry <entry>)
 detent history                    what Detent has changed
-detent depot pair <link | url code>   use your own driver server
+detent depot pair <address code | link>   use your own driver server
 detent depot status | unpair
 detent sources list | enable <name> | disable <name>
 detent notify [--install-task | --remove-task]
@@ -141,11 +141,12 @@ from Windows and whether a restore point exists.
 Your own driver server (docs/DEPOT.md) keeps drivers for your PCs; Detent
 asks it alongside Windows Update.
 
-- `pair <link>` takes the `detent://pair?url=…&code=…` link the server
-  printed, or its address and code (`detent depot pair https://<server>
-  ABCD-1234`). The address must be `https://`; plain `http://` is accepted
-  only for this PC or a private network address (10/8, 172.16/12,
-  192.168/16, 100.64/10, fd00::/8). The code works once. Detent's helper
+- `pair <address> <code>` takes what the server's web page shows
+  (`detent depot pair drivers.example.com ABCD-EFGH`), or its
+  `detent://pair?url=…&code=…` link. Without a scheme the address means
+  `https://`, or `http://` for this PC and private network addresses (10/8,
+  172.16/12, 192.168/16, 100.64/10, fd00::/8), the only ones where plain
+  `http://` is accepted. The code works once. Detent's helper
   then asks you, in its own window, to allow the server; declining pairs nothing (exit 4). Pairing
   turns the Update Catalog, NVIDIA and driver packs off in the settings file
   (the server covers them; turn them back on there or in the app) and sets up

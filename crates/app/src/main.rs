@@ -13,7 +13,7 @@
 //! - `--state <name>`: open on a still of one screen, with fake data unless
 //!   `--real` is given (the prototype's hash states: idle, scanning,
 //!   results, detail, installing, queue, done, restart, error, uptodate,
-//!   settings, history, appupdate, list, group, skip; and Settings' update
+//!   settings, history, appupdate, list, group, skip, pair; and Settings' update
 //!   button: settings-uptodate, settings-get, settings-update,
 //!   settings-not-updated).
 //! - `--real`: this PC even with `--state`.
@@ -42,12 +42,14 @@ mod app;
 mod backend;
 mod chrome;
 mod dial;
+mod field;
 mod fonts;
 mod geom;
 mod icons;
 mod model;
 mod os;
 mod paint;
+mod pair;
 mod panels;
 mod states;
 mod theme;
@@ -85,7 +87,7 @@ detent-app [options]: Detent's desktop app (this PC by default on Windows)
                                unless --real): idle, scanning, results,
                                detail, installing, queue, done, restart,
                                error, uptodate, settings, history,
-                               appupdate, list, group, skip,
+                               appupdate, list, group, skip, pair,
                                settings-uptodate, settings-get,
                                settings-update, settings-not-updated
   --real                       this PC even with --state
@@ -93,7 +95,7 @@ detent-app [options]: Detent's desktop app (this PC by default on Windows)
   --theme=light|dark           instead of following Windows
   --size WxH                   initial window size in logical px
   --notify                     check the driver server, notify, exit
-  --url <detent://…>           open a link (pairing opens Settings)
+  --url <detent://…>           open a link (pairing opens Settings, filled in)
   --update-failed              after an update that failed: say so
   -h, --help                   this text";
 

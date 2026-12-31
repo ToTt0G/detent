@@ -219,11 +219,15 @@ impl DetentApp {
                 } else {
                     0.0
                 };
-                // The driver server: its row, the notification switch
-                // while paired, a line for a note.
+                // The driver server: its row, the pairing card while open,
+                // the notification switch while paired, a line for a note.
                 let server =
                     46.0 + if self.settings.depot.is_some() {
                         46.0
+                    } else {
+                        0.0
+                    } + if self.pair_card.is_some() {
+                        crate::pair::CARD_H
                     } else {
                         0.0
                     } + if self.server_note.is_some() {
@@ -258,7 +262,7 @@ impl DetentApp {
         cx: &mut Context<'_, Self>,
     ) -> AnyElement {
         let body = match p {
-            Panel::Settings => self.render_settings(cx).into_any_element(),
+            Panel::Settings => self.render_settings(window, cx).into_any_element(),
             Panel::History => self.render_history(cx).into_any_element(),
             Panel::List => self.render_list(window, cx).into_any_element(),
         };
@@ -296,7 +300,11 @@ impl DetentApp {
         }
     }
 
-    fn render_settings(&mut self, cx: &mut Context<'_, Self>) -> impl IntoElement + use<> {
+    fn render_settings(
+        &mut self,
+        window: &Window,
+        cx: &mut Context<'_, Self>,
+    ) -> impl IntoElement + use<> {
         let t = self.theme;
         let mut col = div()
             .id("settings")
@@ -350,7 +358,9 @@ impl DetentApp {
         if self.show_pack_folders() {
             col = col.child(self.render_pack_folders(cx));
         }
-        col = col.child(self.render_server(cx));
+        col = col
+            .child(self.render_server(cx))
+            .children(self.render_pair_card(window, cx));
         if let Some(d) = &self.settings.depot {
             col = col.child(sw(self, NOTIFY_SWITCH, d.notify, cx));
         }
@@ -535,12 +545,12 @@ impl DetentApp {
         )
     }
 
-    /// The "Driver server" row: Pair when none is paired (the link Windows
-    /// opened Detent with, else the one on the clipboard); its host and
-    /// Unpair when one is.
+    /// The "Driver server" row: Pair when none is paired (it opens the
+    /// pairing card); its host and Unpair when one is.
     fn render_server(&mut self, cx: &mut Context<'_, Self>) -> impl IntoElement + use<> {
         let t = self.theme;
         let busy = self.server_busy;
+        let open = self.pair_card.is_some();
         let pill = |id: &'static str, label: &'static str, f: &gpui::FocusHandle| {
             div()
                 .id(id)
@@ -568,6 +578,7 @@ impl DetentApp {
             None => row("server", &t)
                 .role(Role::Button)
                 .aria_label("Pair with a driver server")
+                .aria_expanded(open)
                 .track_focus(&f)
                 .map(|e| explain(e, SERVER_ROW, &t))
                 .child(SERVER_ROW)
@@ -583,9 +594,9 @@ impl DetentApp {
                         .font_weight(FontWeight::SEMIBOLD)
                         .bg(t.p_wash)
                         .opacity(if busy { 0.5 } else { 1.0 })
-                        .child(if busy { "Pairing…" } else { "Pair" }),
+                        .child(if open { "Cancel" } else { "Pair" }),
                 )
-                .on_click(cx.listener(|this, _, _, cx| this.pair_server(cx)))
+                .on_click(cx.listener(|this, _, window, cx| this.toggle_pair_card(window, cx)))
                 .into_any_element(),
             Some(url) => {
                 let host = detent_sources::depot::Endpoint::parse(&url)
@@ -618,47 +629,6 @@ impl DetentApp {
                     .into_any_element()
             }
         }
-    }
-
-    /// Pairs with the driver server in the `--url` link or on the
-    /// clipboard. The helper's own window asks the person to allow it.
-    pub(crate) fn pair_server(&mut self, cx: &mut Context<'_, Self>) {
-        if self.server_busy {
-            return;
-        }
-        let text = self
-            .pair_link
-            .clone()
-            .or_else(|| cx.read_from_clipboard().and_then(|c| c.text()));
-        let Some(Ok(link)) = text
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(detent_sources::depot::PairLink::parse)
-        else {
-            self.server_note = Some(COPY_LINK.into());
-            cx.notify();
-            return;
-        };
-        self.server_busy = true;
-        self.server_note = None;
-        let f = self.backend.pair_depot(link, self.settings.clone());
-        cx.spawn(async move |this, cx| {
-            let r = f.await;
-            let _ = this.update(cx, |this, cx| {
-                this.server_busy = false;
-                match r {
-                    Ok(s) => {
-                        this.settings = s;
-                        this.pair_link = None;
-                    }
-                    Err(e) => this.server_note = Some(note(&e)),
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
     }
 
     /// Unpairs the driver server.
@@ -1780,10 +1750,9 @@ fn dot(kind: Dot, t: &Theme) -> impl IntoElement + use<> {
 /// The driver server's Settings row and switch (SPEC §7).
 const SERVER_ROW: &str = "Driver server";
 const NOTIFY_SWITCH: &str = "Notify me about new drivers";
-const COPY_LINK: &str = "Copy the pairing link, then press Pair.";
 
 /// A driver-server error as one short line (it may quote the server).
-fn note(e: &str) -> String {
+pub(crate) fn note(e: &str) -> String {
     detent_core::UntrustedText::new(e).as_str().to_owned()
 }
 

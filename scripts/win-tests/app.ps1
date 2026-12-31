@@ -69,7 +69,7 @@ function Shot($p, [string]$file) {
 }
 
 # 1. Every prototype state, light and dark, at 960x640 logical px.
-$states = 'idle','scanning','results','detail','installing','queue','done','restart','error','uptodate','settings','history','appupdate','list','group','skip'
+$states = 'idle','scanning','results','detail','installing','queue','done','restart','error','uptodate','settings','history','appupdate','list','group','skip','pair'
 foreach ($theme in 'light','dark') {
     foreach ($s in $states) {
         $p = Start-App @('--fake', '--state', $s, "--theme=$theme", '--size', '960x640')

@@ -5,18 +5,19 @@
 use std::fmt::Write as _;
 
 use detent_core::device::UntrustedText;
-use qrcode::{QrCode, render::svg};
 
 use crate::{
     config::upstream_name,
     depot::{PageStatus, PairCode, now, rfc3339},
 };
 
-/// A pairing code to show, with its link.
+/// A pairing code to show, with the address and the link it goes with.
 #[derive(Debug, Clone)]
 pub struct ShownCode {
     /// The code.
     pub code: PairCode,
+    /// The depot's address, as [`typed_address`] shortens it.
+    pub address: String,
     /// `detent://pair?url=…&code=…`.
     pub link: String,
 }
@@ -62,23 +63,22 @@ pub fn pair_link(base_url: &str, code: &str) -> String {
     )
 }
 
-/// The link as an inline SVG QR code.
+/// The depot's address as a person types it in Detent: without the scheme
+/// where Detent adds the same one (`http` for this PC and private
+/// addresses, else `https`; `PairLink::typed` in `detent-sources`).
 #[must_use]
-pub fn qr_svg(link: &str) -> String {
-    let Ok(code) = QrCode::new(link.as_bytes()) else {
-        return String::new();
+pub fn typed_address(base_url: &str) -> &str {
+    let base = base_url.trim_end_matches('/');
+    let is_name = |host: &str| {
+        host.split(':')
+            .next()
+            .is_some_and(|h| h != "localhost" && h.parse::<std::net::Ipv4Addr>().is_err())
+            && !host.starts_with('[')
     };
-    let svg = code
-        .render::<svg::Color<'_>>()
-        .min_dimensions(184, 184)
-        .quiet_zone(true)
-        .dark_color(svg::Color("#1e2320"))
-        .light_color(svg::Color("#fbfaf6"))
-        .build();
-    // Inline: drop the XML declaration.
-    match svg.find("<svg") {
-        Some(i) => svg[i..].to_owned(),
-        None => svg,
+    match base.split_once("://") {
+        Some(("https", host)) if is_name(host) => host,
+        Some(("http", host)) if !is_name(host) => host,
+        _ => base,
     }
 }
 
@@ -138,11 +138,11 @@ button{font:600 14px var(--sans);background:var(--ink);color:var(--plate);border
 button.quiet{background:none;color:var(--mute);border:1px solid var(--line);padding:4px 12px;font-size:13px}
 form{margin:0}.acts{display:flex;gap:10px;align-items:center}
 input[type=password]{font:15px ui-monospace,monospace;width:100%;padding:10px 12px;border:1px solid var(--line);border-radius:10px;background:#fff;margin:6px 0 14px}
-.pair{display:flex;gap:24px;align-items:center;flex-wrap:wrap}
-.pair>div{flex:1;min-width:260px}
-.pair svg{width:184px;height:184px;border-radius:8px}
-.code{font:500 44px/1 var(--num);letter-spacing:.04em}
-.link{font:13px ui-monospace,monospace;word-break:break-all;color:var(--mute)}
+.pair{display:grid;grid-template-columns:auto 1fr;gap:14px 20px;align-items:baseline;margin:18px 0}
+.pair dt{color:var(--mute)}.pair dd{margin:0;min-width:0}
+.addr{font:500 22px/1.2 var(--num);letter-spacing:-.01em;word-break:break-all;user-select:all}
+.code{font:500 44px/1 var(--num);letter-spacing:.04em;user-select:all}
+a.button{display:inline-block;font:600 14px var(--sans);background:var(--ink);color:var(--plate);border-radius:999px;padding:10px 18px;text-decoration:none}
 "#;
 
 /// A form posting to `action` with the session's CSRF token, `fields`
@@ -182,12 +182,14 @@ pub fn render(s: &PageStatus, shown: Option<&ShownCode>, csrf: &str) -> String {
         let mins = (c.code.expires_at - t).max(0) / 60;
         let _ = write!(
             h,
-            "<section><h2>Pair a PC</h2><div class=pair>{qr}<div>\
-             <div class=code>{code}</div>\
-             <p class=mute>In Detent: Settings → Driver server. Scan or paste the link, \
-             or type the code. Works once, for {mins} more minutes.</p>\
-             <p class=link>{link}</p></div></div></section>",
-            qr = qr_svg(&c.link),
+            "<section><h2>Pair a PC</h2>\
+             <div>In Detent, open <b>Settings</b>, press <b>Pair</b> and type these:</div>\
+             <dl class=pair><dt>Address<dd><div class=addr>{address}</div>\
+             <dt>Code<dd><div class=code>{code}</div></dl>\
+             <div class=acts><a class=button href=\"{link}\">Open in Detent</a>\
+             <span class=mute>if it's on this PC. The code works once, for {mins} more minutes.</span></div>\
+             </section>",
+            address = esc(&c.address),
             code = esc(&c.code.code),
             link = esc(&c.link),
         );
@@ -356,6 +358,25 @@ mod tests {
     }
 
     #[test]
+    fn addresses_are_shown_as_typed() {
+        for (base, shown) in [
+            ("https://drivers.example.org", "drivers.example.org"),
+            (
+                "https://drivers.example.org:8443/",
+                "drivers.example.org:8443",
+            ),
+            ("http://100.64.0.1:8740", "100.64.0.1:8740"),
+            ("http://localhost:8740", "localhost:8740"),
+            ("http://[fd7a::1]:8740", "[fd7a::1]:8740"),
+            // Detent would add the other scheme.
+            ("https://100.64.0.1", "https://100.64.0.1"),
+            ("http://drivers.lan:8740", "http://drivers.lan:8740"),
+        ] {
+            assert_eq!(typed_address(base), shown);
+        }
+    }
+
+    #[test]
     fn page_escapes_untrusted_text() {
         let s = PageStatus {
             status: DepotStatus {
@@ -392,6 +413,7 @@ mod tests {
                 code: "ABCD-EFGH".into(),
                 expires_at: now() + 600,
             },
+            address: "a<b".into(),
             link: pair_link("http://127.0.0.1:8740", "ABCD-EFGH"),
         };
         let html = render(&s, Some(&shown), "c\"srf");
@@ -401,7 +423,10 @@ mod tests {
         assert!(!html.contains("<img src=x>"));
         assert!(!html.contains("Home <b>"));
         assert!(html.contains("ABCD-EFGH"));
-        assert!(html.contains("<svg"));
+        assert!(html.contains("<div class=addr>a&lt;b</div>"));
+        assert!(html.contains(
+            "href=\"detent://pair?url=http%3A%2F%2F127.0.0.1%3A8740&amp;code=ABCD-EFGH\""
+        ));
         let l = login(Some("<b>no</b>"));
         assert!(l.contains("&lt;b&gt;no") && l.contains("type=password"));
     }

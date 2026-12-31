@@ -1,5 +1,9 @@
 # Detent Depot: a self-hosted driver server
 
+**Setting one up? Follow the short guide:
+[`crates/depot/README.md`](../crates/depot/README.md).** This page is the design
+and the reference.
+
 Status: design, 2026-12-21. The research behind it is in
 [`research/sdio-packs-distribution.md`](research/sdio-packs-distribution.md)
 and [`research/vendor-driver-catalogs.md`](research/vendor-driver-catalogs.md).
@@ -174,10 +178,13 @@ changes **and** the new bundles are ready.
     SHA-256 and unzips it with path and size limits.
   - It then runs the existing `PackageCheck` path: INF, catalog, Microsoft
     signature from the certificate, policy and read-back.
-- **Pairing:** `detent-depot pair` on the server prints a one-time code and a
-  link, `detent://pair?url=…&code=…`. The link is also shown as a QR code on
-  the status page. In Detent, Settings → "Driver server" takes the link, or
-  the URL plus the code (`detent depot pair` on the command line). The code
+- **Pairing:** the status page's "Pair a PC" (or `detent-depot pair` on the
+  server) shows the depot's address and a one-time code. In Detent, Settings
+  → "Driver server" → Pair opens a card to type both in (`detent depot pair`
+  on the command line). The address needs no scheme: Detent uses `https://`,
+  or `http://` for this PC and private network addresses. On the same PC,
+  "Open in Detent" is a `detent://pair?url=…&code=…` link that fills the card
+  in. The code
   is exchanged for a device token with `POST /v1/pair`; then the helper is
   asked to keep the depot, then the settings file is saved. If either step
   fails the new token is revoked (`DELETE /v1/device`) and nothing changes.
@@ -307,8 +314,8 @@ database directly, so they work while the server runs.
 
 `<depot URL>/` shows the sources (offers, last index, last error, "Index
 now"), the paired PCs (last seen, ready and pending drivers, "Revoke"), the
-shelf and the torrent. Its "Pair a PC" button shows a pairing code, its
-link and a QR code.
+shelf and the torrent. Its "Pair a PC" button shows the address and the
+code to type in Detent, and an "Open in Detent" link.
 
 Sign in with the admin token. The server prints it once, at its first
 start; `detent-depot admin-token` shows it again, and
