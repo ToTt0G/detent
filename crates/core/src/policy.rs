@@ -51,6 +51,11 @@
 //!   driver's vendor: then its version decides (Intel's feed has versions
 //!   but no `DriverVer` dates). The vendor is the provider's first word,
 //!   so "Intel" and "Intel Corporation" are one vendor.
+//! - **NVIDIA's dates are release dates**, up to months after the INF's own
+//!   `DriverVer` date: the driver that is installed would look older than
+//!   the very same one on offer. A later date from NVIDIA's own list
+//!   (directly or through a depot) therefore proves nothing; over an
+//!   installed NVIDIA driver the version decides.
 //! - Unknown or missing signatures are never offered. An installed driver
 //!   whose signature Detent could not read (`Unknown`) does not make every
 //!   candidate "better signed": the signature step is then a tie.
@@ -74,7 +79,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     category::Category,
-    device::{Candidate, Device, InstalledDriver, MatchRank, SignerClass, SourceKind},
+    device::{
+        Candidate, CandidateSource, Device, InstalledDriver, MatchRank, SignerClass, SourceKind,
+    },
     ids::{CandidateId, DeviceInstanceId, HardwareId},
     version::{DriverDate, DriverVersion},
 };
@@ -334,6 +341,16 @@ pub fn rank_on(device: &Device, installed: &InstalledDriver, c: &Candidate) -> V
     rank_kinds(installed, c, Some(device))
 }
 
+/// Whether the candidate's date is when NVIDIA released it, not its INF's
+/// date (module docs).
+fn has_release_date(c: &Candidate) -> bool {
+    match &c.source {
+        CandidateSource::Nvidia { .. } => true,
+        CandidateSource::Depot { upstream, .. } => upstream == "nvidia",
+        _ => false,
+    }
+}
+
 fn rank_kinds(installed: &InstalledDriver, c: &Candidate, device: Option<&Device>) -> Verdict {
     use std::cmp::Ordering::{Equal, Greater, Less};
 
@@ -447,6 +464,7 @@ fn rank_kinds(installed: &InstalledDriver, c: &Candidate, device: Option<&Device
             let i_date = installed.date.unwrap_or(c_date);
             match c_date.cmp(&i_date) {
                 Less => Err(RejectReason::Older),
+                Greater if same_provider && has_release_date(c) => compare_versions(false),
                 Greater => Ok(OfferReason::Newer),
                 Equal => compare_versions(true),
             }
@@ -595,8 +613,8 @@ pub fn evaluate_all(
 mod tests {
     use super::*;
     use crate::{
-        device::{CandidateSource, MatchRank, UntrustedText},
-        ids::{ClassGuid, ManifestId, UpdateId},
+        device::{MatchRank, UntrustedText},
+        ids::{ClassGuid, DepotOfferId, ManifestId, UpdateId},
         version::DriverDate,
     };
 
@@ -791,6 +809,50 @@ mod tests {
         assert_eq!(
             rank(&i, &wu(Some("2024-01-01"), Some("1.0"), W)),
             Err(RejectReason::NotNewer)
+        );
+    }
+
+    #[test]
+    fn nvidias_release_date_does_not_make_the_installed_driver_newer() {
+        // GTX 1060: 582.78's INF is dated 2026-06-25, NVIDIA released it on
+        // 2026-09-30. Once installed, it was offered again and again.
+        let mut i = installed("2026-06-25", "32.0.15.8278", W);
+        i.provider = "NVIDIA".into();
+        let offer = |v: &str| {
+            let mut c = wu(Some("2026-09-30"), Some(v), W);
+            c.provider = Some("NVIDIA".into());
+            c
+        };
+        let through_depot = |v: &str| {
+            let mut c = offer(v);
+            c.source = CandidateSource::Depot {
+                offer_id: DepotOfferId::new("nvidia:280034:grd").unwrap(),
+                bundle_sha256: None,
+                hardware_id: HardwareId::new(r"PCI\VEN_1234&DEV_5678").unwrap(),
+                upstream: "nvidia".into(),
+            };
+            c
+        };
+        for list in [
+            &(|v: &str| nvidia(offer(v))) as &dyn Fn(&str) -> Candidate,
+            &through_depot,
+        ] {
+            assert_eq!(rank(&i, &list("32.0.15.8278")), Err(RejectReason::NotNewer));
+            // Released later, but an older version (a hotfix is installed).
+            assert_eq!(rank(&i, &list("32.0.15.8266")), Err(RejectReason::NotNewer));
+            assert_eq!(rank(&i, &list("32.0.15.8290")), Ok(OfferReason::Newer));
+        }
+        // A depot can't always tell the Windows version.
+        let mut unknown = through_depot("1.0");
+        unknown.version = None;
+        assert_eq!(rank(&i, &unknown), Err(RejectReason::UnknownDate));
+        // Windows Update has the INF's own date, which still decides.
+        assert_eq!(rank(&i, &offer("32.0.15.8278")), Ok(OfferReason::Newer));
+        // Another vendor's installed driver has other version numbers.
+        i.provider = "Contoso".into();
+        assert_eq!(
+            rank(&i, &nvidia(offer("32.0.15.8278"))),
+            Ok(OfferReason::Newer)
         );
     }
 

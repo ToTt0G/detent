@@ -721,6 +721,10 @@ mod tests {
         let mut dated = installed.clone();
         dated.date = Some(detent_core::version::DriverDate::new(2026, 6, 9).unwrap());
         assert!(detent_core::policy::rank(&dated, c).is_ok());
+        // Once installed, it is not offered again: its INF is older than its release.
+        dated.version = c.version;
+        dated.date = Some(detent_core::version::DriverDate::new(2026, 6, 25).unwrap());
+        assert!(detent_core::policy::rank(&dated, c).is_err());
         assert_eq!(t.requests().len(), 2);
         // Not a GPU: nothing asked.
         let mut audio = gtx1060(None);
