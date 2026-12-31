@@ -1,7 +1,7 @@
 on  Windows Update             windows-update  (always on)
 off Your driver server         depot  (not paired; `detent depot pair` to use one)
 on  Microsoft Update Catalog   catalog
-on  NVIDIA                     nvidia
+on  NVIDIA                     nvidia  (Game Ready drivers)
 on  AMD                        amd
 on  Intel                      intel
 on  Dell                       dell  (Dell PCs only)

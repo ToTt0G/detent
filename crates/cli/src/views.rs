@@ -1463,6 +1463,9 @@ pub struct PackFoldersData {
     /// Whether scans search them (`detent sources enable packs`).
     pub on: bool,
     pub folders: Vec<PackFolderJson>,
+    /// A step that could not be done (the helper could not be told about a
+    /// removal). Untrusted text (may quote Windows).
+    pub notes: Vec<String>,
 }
 
 /// One driver-pack folder.
@@ -1476,8 +1479,10 @@ pub struct PackFolderJson {
 
 impl Document for PackFoldersData {
     const KIND: Kind = Kind::PackFolders;
-    const UNTRUSTED: &'static [&'static str] = &[];
-    fn sanitize(&mut self) {}
+    const UNTRUSTED: &'static [&'static str] = &["data.notes[]"];
+    fn sanitize(&mut self) {
+        self.notes.iter_mut().for_each(sanitize_str);
+    }
 }
 
 /// `v` with every object's keys in sorted order. `serde_json` keeps

@@ -46,6 +46,13 @@
           },
           "type": "array"
         },
+        "notes": {
+          "description": "A step that could not be done (the helper could not be told about a\nremoval). Untrusted text (may quote Windows).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "on": {
           "description": "Whether scans search them (`detent sources enable packs`).",
           "type": "boolean"
@@ -53,7 +60,8 @@
       },
       "required": [
         "on",
-        "folders"
+        "folders",
+        "notes"
       ],
       "type": "object"
     }

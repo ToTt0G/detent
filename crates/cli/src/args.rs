@@ -118,6 +118,9 @@ pub enum Command {
     /// Where Detent looks for drivers: list them, switch one on or off.
     #[command(subcommand)]
     Sources(SourcesCommand),
+    /// Devices whose updates are never offered: list them, add or remove one.
+    #[command(subcommand)]
+    Ignored(IgnoredCommand),
     /// Tell you about new drivers on your driver server (one Windows
     /// notification); --install-task runs this at logon and every 4 hours.
     Notify(NotifyArgs),
@@ -222,6 +225,61 @@ pub enum SourcesCommand {
     Disable {
         /// The source's name, as `detent sources list` shows it.
         name: String,
+    },
+    /// Choose NVIDIA's drivers: Game Ready, Studio, or none.
+    Nvidia {
+        #[arg(value_enum)]
+        channel: NvidiaArg,
+    },
+    /// Folders of driver packs on this PC: list them, add or remove one.
+    #[command(subcommand)]
+    Packs(PacksCommand),
+}
+
+/// What `detent sources nvidia` takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum NvidiaArg {
+    /// Game Ready drivers.
+    #[value(alias = "game_ready")]
+    GameReady,
+    /// Studio drivers.
+    Studio,
+    /// Don't ask NVIDIA.
+    Off,
+}
+
+/// `detent sources packs` subcommands.
+#[derive(Subcommand, Debug, Clone, PartialEq, Eq)]
+pub enum PacksCommand {
+    /// Every folder, and whether you approved it.
+    List,
+    /// Search a folder of driver packs. Detent's own window asks you to
+    /// approve it first.
+    Add {
+        /// A folder on this PC, holding `drivers` and `indexes`.
+        folder: String,
+    },
+    /// Stop searching a folder, and take your approval back.
+    Remove {
+        /// The folder, as `detent sources packs list` shows it.
+        folder: String,
+    },
+}
+
+/// `detent ignored` subcommands.
+#[derive(Subcommand, Debug, Clone, PartialEq, Eq)]
+pub enum IgnoredCommand {
+    /// The ignored devices.
+    List,
+    /// Never offer updates for a device (and any other with the same name).
+    Add {
+        /// The device's name or id, as `detent scan` shows it.
+        device: String,
+    },
+    /// Offer a device's updates again.
+    Remove {
+        /// The device's name, as `detent ignored list` shows it.
+        device: String,
     },
 }
 
@@ -510,6 +568,73 @@ mod tests {
             })
         ));
         assert!(parse(&["notify", "--install-task", "--remove-task"]).is_err());
+    }
+
+    #[test]
+    fn sources_nvidia_and_packs() {
+        for (arg, want) in [
+            ("game-ready", NvidiaArg::GameReady),
+            ("game_ready", NvidiaArg::GameReady),
+            ("studio", NvidiaArg::Studio),
+            ("off", NvidiaArg::Off),
+        ] {
+            assert_eq!(
+                parse(&["sources", "nvidia", arg]).unwrap().command,
+                Command::Sources(SourcesCommand::Nvidia { channel: want })
+            );
+        }
+        assert!(parse(&["sources", "nvidia"]).is_err());
+        assert!(parse(&["sources", "nvidia", "beta"]).is_err());
+        let packs = |args: &[&str]| {
+            parse(&[&["sources", "packs"], args].concat()).map(|c| match c.command {
+                Command::Sources(SourcesCommand::Packs(p)) => p,
+                other => panic!("not packs: {other:?}"),
+            })
+        };
+        let folder = String::from(r"D:\Driver packs");
+        assert_eq!(packs(&["list"]).unwrap(), PacksCommand::List);
+        assert_eq!(
+            packs(&["add", &folder]).unwrap(),
+            PacksCommand::Add {
+                folder: folder.clone()
+            }
+        );
+        assert_eq!(
+            packs(&["remove", &folder]).unwrap(),
+            PacksCommand::Remove {
+                folder: folder.clone()
+            }
+        );
+        assert!(packs(&[]).is_err());
+        assert!(packs(&["add"]).is_err());
+        assert!(packs(&["remove"]).is_err());
+    }
+
+    #[test]
+    fn ignored() {
+        assert_eq!(
+            parse(&["ignored", "list"]).unwrap().command,
+            Command::Ignored(IgnoredCommand::List)
+        );
+        assert_eq!(
+            parse(&["ignored", "add", "USB Receiver", "--json"])
+                .unwrap()
+                .command,
+            Command::Ignored(IgnoredCommand::Add {
+                device: "USB Receiver".into()
+            })
+        );
+        assert_eq!(
+            parse(&["ignored", "remove", "USB Receiver"])
+                .unwrap()
+                .command,
+            Command::Ignored(IgnoredCommand::Remove {
+                device: "USB Receiver".into()
+            })
+        );
+        assert!(parse(&["ignored"]).is_err());
+        assert!(parse(&["ignored", "add"]).is_err());
+        assert!(parse(&["ignored", "remove"]).is_err());
     }
 
     #[test]

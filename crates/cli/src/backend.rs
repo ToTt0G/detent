@@ -36,7 +36,7 @@ use detent_core::{
 };
 use detent_ipc::{ClientKind, DepotLogin};
 use detent_sdio::matcher::Target;
-use detent_sources::Settings;
+use detent_sources::{Settings, settings::LoadProblem};
 use detent_wu::system::SystemFacts;
 use futures::{FutureExt, StreamExt, channel::mpsc, future::BoxFuture};
 
@@ -82,8 +82,8 @@ pub trait Backend: Send + Sync {
         client: ClientKind,
     ) -> BoxFuture<'_, Result<Vec<DeviceUndo>, CliError>>;
 
-    /// The settings file `detent depot` and `detent notify` read and
-    /// change; `None` when there is none to change (fakes without
+    /// The settings file `detent depot`, `notify`, `sources` and `ignored`
+    /// read and change; `None` when there is none to change (fakes without
     /// `DETENT_SETTINGS`).
     fn settings_file(&self) -> Option<PathBuf> {
         None
@@ -96,6 +96,21 @@ pub trait Backend: Send + Sync {
         Err(CliError::unavailable(
             "No helper to keep a driver server here",
         ))
+    }
+
+    /// Replaces the driver-pack folders Detent's helper installs from (its
+    /// own list) with `folders`, after the person approves the new ones in
+    /// its window. Returns the list it kept. Blocks.
+    fn set_pack_folders(&self, _folders: Vec<PathBuf>) -> Result<Vec<PathBuf>, CliError> {
+        Err(CliError::unavailable(
+            "No helper to keep driver-pack folders here",
+        ))
+    }
+
+    /// The driver-pack folders the helper installs from, read without
+    /// starting it.
+    fn trusted_pack_folders(&self) -> Vec<PathBuf> {
+        Vec::new()
     }
 
     /// This PC as the driver server sees it: the matching target and the
@@ -143,10 +158,13 @@ pub struct FakeBackend {
     /// Install, undo and read history through the helper's test mode
     /// instead of in-process fakes.
     test_helper: bool,
-    /// The settings file for `depot` and `notify` (`DETENT_SETTINGS`).
+    /// The settings file for `depot`, `notify`, `sources` and `ignored`
+    /// (`DETENT_SETTINGS`).
     settings_file: Option<PathBuf>,
     /// The helper's driver server, when there is no test helper.
     depot: Mutex<Option<String>>,
+    /// The helper's driver-pack folders.
+    packs: Mutex<Vec<PathBuf>>,
 }
 
 impl std::fmt::Debug for FakeBackend {
@@ -187,14 +205,18 @@ impl FakeBackend {
             test_helper: false,
             settings_file: None,
             depot: Mutex::new(None),
+            // The made-up folder of `fake_settings` counts as approved.
+            packs: Mutex::new(fake_settings().sources.pack_folders),
         }
     }
 
-    /// Lets `detent depot` and `detent notify` use the settings file at
-    /// `path` (the fakes' other commands never read it).
+    /// Lets `detent depot`, `notify`, `sources` and `ignored` use the
+    /// settings file at `path` (the fakes' other commands never read it).
+    /// No driver-pack folder is approved yet.
     #[must_use]
     pub fn with_settings_file(mut self, path: PathBuf) -> Self {
         self.settings_file = Some(path);
+        self.packs = Mutex::default();
         self
     }
 
@@ -327,6 +349,24 @@ impl Backend for FakeBackend {
             .map_err(|_| CliError::error("the fake helper is unusable after a crash"))? =
             url.clone();
         Ok(url)
+    }
+
+    fn set_pack_folders(&self, folders: Vec<PathBuf>) -> Result<Vec<PathBuf>, CliError> {
+        let kept = if self.test_helper {
+            helper_set_pack_folders(HelperMode::TestUnelevated, &folders)?
+        } else {
+            detent_ipc::files::clean_pack_folders(folders)
+        };
+        *self
+            .packs
+            .lock()
+            .map_err(|_| CliError::error("the fake helper is unusable after a crash"))? =
+            kept.clone();
+        Ok(kept)
+    }
+
+    fn trusted_pack_folders(&self) -> Vec<PathBuf> {
+        self.packs.lock().map(|p| p.clone()).unwrap_or_default()
     }
 }
 
@@ -678,6 +718,31 @@ fn helper_set_depot(
     Err(not_windows())
 }
 
+/// Sends the helper its whole driver-pack folder list (its window asks the
+/// person first about new ones).
+#[cfg(windows)]
+fn helper_set_pack_folders(
+    mode: HelperMode,
+    folders: &[PathBuf],
+) -> Result<Vec<PathBuf>, CliError> {
+    let list = folders
+        .iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect();
+    helper_client(mode, ClientKind::Cli)?
+        .set_pack_folders(list)
+        .map(|kept| kept.into_iter().map(PathBuf::from).collect())
+        .map_err(|e| helper_error(&e))
+}
+
+#[cfg(not(windows))]
+fn helper_set_pack_folders(
+    _mode: HelperMode,
+    _folders: &[PathBuf],
+) -> Result<Vec<PathBuf>, CliError> {
+    Err(not_windows())
+}
+
 /// The journal the helper writes: `%ProgramData%\Detent\journal.json`
 /// (admin-only writable, readable by users), or the test helper's copy.
 fn helper_journal(mode: HelperMode) -> Result<Journal, CliError> {
@@ -726,6 +791,18 @@ fn not_windows() -> CliError {
 
 // ------------------------------------------------------------------ system
 
+/// Loaded settings: a broken file is reported on stderr and ignored (the
+/// defaults).
+pub(crate) fn or_defaults((s, problem): (Settings, Option<LoadProblem>)) -> Settings {
+    if let Some(p) = problem {
+        eprintln!(
+            "detent: ignoring the settings file {}",
+            crate::human::clean(&p.to_string())
+        );
+    }
+    s
+}
+
 /// This PC: `detent-wu` for devices and updates, the real helper for
 /// installs and rollbacks, its journal for history.
 #[derive(Debug, Default)]
@@ -763,14 +840,7 @@ impl Backend for SystemBackend {
     /// `%LOCALAPPDATA%\Detent\settings.json`, the app's file (defaults if
     /// there is none; a broken one is reported on stderr and ignored).
     fn settings(&self) -> Settings {
-        let (s, problem) = Settings::load_default();
-        if let Some(p) = problem {
-            eprintln!(
-                "detent: ignoring the settings file {}",
-                crate::human::clean(&p.to_string())
-            );
-        }
-        s
+        or_defaults(Settings::load_default())
     }
 
     #[cfg(windows)]
@@ -806,6 +876,16 @@ impl Backend for SystemBackend {
 
     fn set_depot(&self, login: Option<DepotLogin>) -> Result<Option<String>, CliError> {
         helper_set_depot(HelperMode::Real, login)
+    }
+
+    fn set_pack_folders(&self, folders: Vec<PathBuf>) -> Result<Vec<PathBuf>, CliError> {
+        helper_set_pack_folders(HelperMode::Real, &folders)
+    }
+
+    fn trusted_pack_folders(&self) -> Vec<PathBuf> {
+        detent_ipc::files::data_dir()
+            .map(|d| detent_ipc::files::read_pack_folders(&d))
+            .unwrap_or_default()
     }
 
     fn this_pc(&self) -> (Target, SystemFacts) {

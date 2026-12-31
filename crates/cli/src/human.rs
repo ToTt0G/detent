@@ -355,10 +355,57 @@ pub fn sources(d: &crate::views::SourcesData) -> String {
         );
         if let Some(n) = &s.note {
             let _ = write!(out, "  ({})", clean(n));
+        } else if s.channel.as_deref() == Some("game_ready") {
+            // Studio has a note.
+            out.push_str("  (Game Ready drivers)");
         }
         out.push('\n');
     }
     out
+}
+
+/// `detent sources packs list | add | remove`.
+#[must_use]
+pub fn pack_folders(d: &crate::views::PackFoldersData) -> String {
+    let mut out = String::new();
+    for f in &d.folders {
+        let _ = writeln!(
+            out,
+            "{:<12} {}",
+            if f.approved {
+                "approved"
+            } else {
+                "not approved"
+            },
+            clean(&f.path)
+        );
+    }
+    if d.folders.is_empty() {
+        out.push_str("No driver-pack folders.\n");
+    } else {
+        if d.folders.iter().any(|f| !f.approved) {
+            out.push_str(
+                "Detent won't install from a folder you haven't approved: \
+                 `detent sources packs add <folder>` asks you.\n",
+            );
+        }
+        if !d.on {
+            out.push_str("Driver packs are off: `detent sources enable packs`.\n");
+        }
+    }
+    for n in &d.notes {
+        let _ = writeln!(out, "Note: {}", clean(n));
+    }
+    out
+}
+
+/// `detent ignored list | add | remove`.
+#[must_use]
+pub fn ignored(d: &crate::views::IgnoredData) -> String {
+    if d.devices.is_empty() {
+        return "No devices are ignored.\n".into();
+    }
+    d.devices.iter().map(|n| clean(n) + "\n").collect()
 }
 
 /// Which `detent depot` command printed [`DepotData`].
