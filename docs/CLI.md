@@ -81,21 +81,28 @@ and ignored, so a hand edit can't stop Detent.
 - Windows Update is always asked.
 - `catalog`: the Microsoft Update Catalog, searched by hardware id.
 - `nvidia`: `game_ready`, `studio` or `off`: NVIDIA's own driver lookup for
-  GeForce/RTX/Quadro GPUs.
+  GeForce/RTX/Quadro GPUs (`detent sources nvidia`).
 - `driver_packs` + `pack_folders`: SDIO driver packs already on this PC
   (folders holding `drivers\` and `indexes\SDIO\`), offered only for devices
   without a working driver. Nothing is searched until a folder is listed.
+  Change them with `detent sources packs`: a folder typed into the file is
+  searched, but Detent installs nothing from it until you approve it.
 - `upstreams`: the vendors and SDIO, searched by Detent itself (no driver
   server needed; docs/SOURCES.md, *Without a driver server*). Dell, HP,
   Lenovo and ASUS answer only on their own PCs and boards. SDIO downloads a
   pack only to install a driver from it. All on by default; pairing a
   driver server turns them off (`detent sources enable` turns one back on).
-- `ignored`: device names never offered (Settings › Ignored in the app).
+- `ignored`: device names never offered (Settings › Ignored in the app,
+  `detent ignored` here). A name must be exactly the one Windows has.
 - `depot`: the paired driver server (written by `detent depot pair` or the
   app; see below). While it is set, the server is asked too.
 
+The commands that change the file refuse a broken one, or one written by a
+newer Detent, and leave it as it is (exit 1).
+
 With `--fake` the file is neither read nor written, except by `depot`,
-`sources enable|disable` and `notify` when `DETENT_SETTINGS` names a file.
+`sources`, `ignored` and `notify` when `DETENT_SETTINGS` names a file.
+Without it, the commands that change settings exit 6.
 
 When two sources offer the same driver for a device, one is kept: Windows
 Update, then the driver server, then the catalog, then the vendors (NVIDIA,
@@ -166,6 +173,56 @@ it is on, its name and what `enable`/`disable` call it (`catalog`,
 or `vendors` for AMD through SDIO at once). Windows Update is always on;
 the driver server is on while paired (`detent depot`). `enable` and
 `disable` change the settings file and print the new list.
+
+### `detent sources nvidia <game-ready|studio|off>`
+
+Which NVIDIA drivers to look for (`game_ready` works too). `enable nvidia`
+turns NVIDIA back on with Game Ready drivers, and leaves the choice alone if
+it is already on. Prints the new list, which names the choice.
+
+### `detent sources packs list | add <folder> | remove <folder>`
+
+The folders of SDIO driver packs on this PC that Detent searches, and whether
+you approved each one.
+
+- `add` takes a folder on this PC (a relative path counts from the current
+  folder; network folders are refused, exit 2, and a missing one is exit 5).
+  Detent's helper keeps its own list of folders it installs from, and asks
+  you in its own window before a new one goes on it. The window lists every
+  folder in your settings that isn't approved yet. Declining changes nothing
+  (exit 4). After that the folder goes in the settings file and driver packs
+  are switched on, also while a driver server is paired; unpairing puts that
+  switch back as it was before pairing. If the folder is approved already,
+  nothing is asked. At most 16 folders.
+- `remove` takes the folder off the settings file, and off the helper's list
+  if it is there. The helper doesn't ask, but Windows may (UAC) to start it.
+  If the helper can't be told, the folder is still off your settings and no
+  longer searched: the exit code is 0 and `notes` (`Note:` in the text) says
+  the approval is still there. Run the same command again to take it back.
+  Removing the last folder switches driver packs off. A folder on neither
+  list is exit 5.
+- `list` shows the folders in the settings file. One marked `not approved`
+  is searched, but Detent won't install from it; `add` it again to be asked.
+
+`--json` prints the `pack_folders` document: `on` (whether scans search
+them), `folders[]` (`path`, `approved`) and `notes[]`. With `--fake`,
+approvals last for one command.
+
+### `detent ignored list | add <device> | remove <device>`
+
+Devices whose updates are never offered.
+
+- `add` takes a device's name (upper or lower case doesn't matter) or its id
+  from `detent scan --json`, and stores the name exactly as Windows has it.
+  **Ignoring is by name:** every device with that name is ignored, also when
+  you gave the id of one. No such device is exit 5. Adding one that is
+  already ignored changes nothing.
+- `remove` takes a name from `detent ignored list`; the device may be
+  unplugged. The id of a device that is here works too. Not on the list is
+  exit 5.
+
+All three print the list as it is now (`--json`: the `ignored` document,
+`devices[]`).
 
 ### `detent notify [--install-task | --remove-task]`
 
@@ -400,8 +457,10 @@ To try it without touching drivers, add `"--fake"` to the arguments.
 - `get_device` only knows an update after `list_updates` ran in the same MCP
   session.
 - The fake backend's devices don't change after an install (its history does).
-- Driver pack folders are set in the settings file (or the app); the CLI has
-  no command to change settings yet.
+- A driver-pack folder can't be approved by a script: `detent sources packs
+  add` waits for you to allow the folder in Detent's own window.
+- The restore point and automatic update settings are changed in the app or
+  the settings file; the CLI has no command for them.
 
 ## For contributors
 

@@ -17,6 +17,8 @@
 //! - [`mcp`]: `detent mcp`, an MCP server on stdio (`rmcp`).
 //! - [`depot`]: `detent depot` and `detent notify` (the person's own driver
 //!   server; not offered over MCP).
+//! - [`sources`] and [`ignored`]: the settings the command line can change
+//!   (not offered over MCP).
 //!
 //! The CLI never runs elevated and never installs anything itself: installs
 //! and rollbacks are requests to the elevated helper, which shows its own
@@ -29,6 +31,7 @@ pub mod backend;
 pub mod depot;
 pub mod error;
 pub mod human;
+pub mod ignored;
 pub mod mcp;
 pub mod ops;
 pub mod sources;
@@ -38,9 +41,10 @@ pub mod views;
 use std::{io::Write, sync::Arc};
 
 use detent_ipc::ClientKind;
+use detent_sources::NvidiaChannel;
 
 use crate::{
-    args::{Cli, Command, DepotCommand, SourcesCommand},
+    args::{Cli, Command, DepotCommand, IgnoredCommand, NvidiaArg, PacksCommand, SourcesCommand},
     backend::{Backend, FakeBackend, SystemBackend},
     error::{CliError, Exit},
     ops::{InstallOptions, Request},
@@ -73,7 +77,8 @@ pub fn backend_for(cli: &Cli) -> Arc<dyn Backend> {
             if cli.test_helper {
                 b = b.with_test_helper();
             }
-            // `depot` and `notify` change only this file with --fake.
+            // `depot`, `notify`, `sources` and `ignored` change only this
+            // file with --fake.
             if let Some(p) = std::env::var_os("DETENT_SETTINGS") {
                 b = b.with_settings_file(p.into());
             }
@@ -269,11 +274,45 @@ async fn command(cli: &Cli, backend: &dyn Backend, io: &mut Io<'_>) -> Result<Ex
             }
             Ok(Exit::Ok)
         }
+        Command::Ignored(c) => {
+            let data = match c {
+                IgnoredCommand::List => ignored::list(backend),
+                IgnoredCommand::Add { device } => ignored::add(backend, device).await?,
+                IgnoredCommand::Remove { device } => ignored::remove(backend, device).await?,
+            };
+            if cli.json {
+                print_doc(io.out, &label, data, true)?;
+            } else {
+                write(io.out, &human::ignored(&data))?;
+            }
+            Ok(Exit::Ok)
+        }
         Command::Sources(c) => {
             let data = match c {
                 SourcesCommand::List => sources::list(backend),
                 SourcesCommand::Enable { name } => sources::set(backend, name, true)?,
                 SourcesCommand::Disable { name } => sources::set(backend, name, false)?,
+                SourcesCommand::Nvidia { channel } => {
+                    let channel = match channel {
+                        NvidiaArg::GameReady => NvidiaChannel::GameReady,
+                        NvidiaArg::Studio => NvidiaChannel::Studio,
+                        NvidiaArg::Off => NvidiaChannel::Off,
+                    };
+                    sources::set_nvidia(backend, channel)?
+                }
+                SourcesCommand::Packs(c) => {
+                    let data = match c {
+                        PacksCommand::List => sources::packs(backend),
+                        PacksCommand::Add { folder } => sources::add_pack(backend, folder)?,
+                        PacksCommand::Remove { folder } => sources::remove_pack(backend, folder)?,
+                    };
+                    if cli.json {
+                        print_doc(io.out, &label, data, true)?;
+                    } else {
+                        write(io.out, &human::pack_folders(&data))?;
+                    }
+                    return Ok(Exit::Ok);
+                }
             };
             if cli.json {
                 print_doc(io.out, &label, data, true)?;
