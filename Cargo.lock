@@ -1664,6 +1664,7 @@ dependencies = [
 name = "detent-cli"
 version = "0.2.5"
 dependencies = [
+ "anstyle-query",
  "clap",
  "clap_complete",
  "detent-core",

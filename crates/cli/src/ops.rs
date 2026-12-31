@@ -486,11 +486,8 @@ pub async fn install(
 
     let (driver, mut handle) = runner.run(plan.clone());
     let mut retried: HashSet<CandidateId> = HashSet::new();
-    // Items that really started (downloading or later). A failure of an item
-    // that never started means the batch itself didn't start: the person
-    // chose Cancel in Detent's window, refused UAC, or a preflight check
-    // failed. Retrying that automatically would ask the person again, so the
-    // CLI only retries items that failed while being worked on.
+    // Items that really started (downloading or later); only those are tried
+    // again.
     let mut started: HashSet<CandidateId> = HashSet::new();
     let mut last_progress: Option<Instant> = None;
     let mut report: Option<BatchReport> = None;
@@ -548,7 +545,12 @@ pub async fn install(
                 }
                 BatchEvent::Idle(r) => {
                     let mut sent = false;
-                    if opts.retry_once {
+                    // The batch itself didn't start: the person chose Cancel in
+                    // Detent's window, refused UAC, or a check failed. Trying
+                    // again would ask the person again. This holds even for
+                    // items seen downloading: vendor drivers and driver packs
+                    // are prepared before the helper asks.
+                    if opts.retry_once && start_failure(&r).is_none() {
                         for it in &r.items {
                             let retryable = matches!(
                                 it.state,
@@ -593,9 +595,10 @@ pub async fn install(
             .map(|e| e.id.0)
     });
     let mut data = install_data(plan, &report, batch);
-    let never_started = started.is_empty() && data.summary.installed == 0;
+    let nothing_installed = data.summary.installed == 0;
     // The helper client says why a batch never started; older runners don't.
-    let reason = never_started.then(|| start_failure(&report)).flatten();
+    let reason = nothing_installed.then(|| start_failure(&report)).flatten();
+    let never_started = nothing_installed && started.is_empty();
     data.not_started = reason.map(Into::into);
     let exit = if let Some(r) = reason {
         start_failure_exit(r)

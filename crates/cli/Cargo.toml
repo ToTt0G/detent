@@ -27,6 +27,8 @@ detent-wu.workspace = true
 # "string": the completions command is rebuilt from names known at run time.
 clap = { workspace = true, features = ["string"] }
 clap_complete.workspace = true
+# Turns on escape codes in a Windows console (clap uses it too).
+anstyle-query = "1"
 futures.workspace = true
 serde.workspace = true
 serde_json.workspace = true

@@ -4,7 +4,7 @@
       "description": "`detent depot pair | status | unpair`: the driver server this PC uses.",
       "properties": {
         "device_id": {
-          "description": "This PC's id at the driver server.",
+          "description": "This PC's id at the driver server, which chose it. Untrusted text.",
           "type": [
             "string",
             "null"

@@ -24,8 +24,8 @@ use detent_core::{
     fake::FakeScenario,
     ids::EntryId,
     journal::Journal,
-    pipeline::{ItemState, ItemView, Stage, StartFailure, summarize},
-    runner::{BatchEvent, BatchReport},
+    pipeline::{FailureAction, ItemState, ItemView, Stage, StartFailure, summarize},
+    runner::{BatchEvent, BatchReport, Control},
     source::{BatchHandle, BatchRunner, Failure, Inventory, ProgressFn, Source, Staged},
     version::DriverDate,
 };
@@ -324,6 +324,8 @@ enum Runner {
     Missing,
     /// The batch never starts, for this reason.
     NeverStarts(StartFailure),
+    /// The person chooses Cancel, after every driver was prepared.
+    DeclinedPrepared,
     /// Waits for the person, until the lock is free.
     Waits(Arc<tokio::sync::Mutex<()>>),
 }
@@ -382,6 +384,7 @@ impl Backend for TestPc {
             Runner::Fake => self.fake.runner(client),
             Runner::Missing => Err(CliError::unavailable("no helper")),
             Runner::NeverStarts(why) => Ok(Arc::new(NeverStarts(why))),
+            Runner::DeclinedPrepared => Ok(Arc::new(DeclinedPrepared)),
             Runner::Waits(gate) => Ok(Arc::new(Waits(self.fake.runner(client)?, gate))),
         }
     }
@@ -427,6 +430,55 @@ impl BatchRunner for NeverStarts {
             restore_point: None,
         }));
         (async {}.boxed(), BatchHandle { events, control })
+    }
+}
+
+/// As the app's runner does with vendor drivers and driver packs: downloads
+/// first, then asks. Asking twice is a bug.
+struct DeclinedPrepared;
+
+impl BatchRunner for DeclinedPrepared {
+    fn run(&self, plan: BatchPlan) -> (BoxFuture<'static, ()>, BatchHandle) {
+        let (tx, events) = futures::channel::mpsc::unbounded();
+        let (control, mut controls) = futures::channel::mpsc::unbounded();
+        let work = async move {
+            let mut items = vec![];
+            for o in &plan.items {
+                let mut v = ItemView {
+                    id: o.candidate.id.clone(),
+                    tier: o.tier,
+                    size_bytes: o.candidate.size_bytes,
+                    state: ItemState::Downloading { done: 0, total: 0 },
+                    failures: 0,
+                    failure_action: None,
+                };
+                tx.unbounded_send(BatchEvent::Item(v.clone())).unwrap();
+                v.state = ItemState::Queued;
+                tx.unbounded_send(BatchEvent::Item(v.clone())).unwrap();
+                v.state = ItemState::Failed {
+                    stage: Stage::Start(StartFailure::Declined),
+                    retryable: true,
+                    message: "declined".into(),
+                };
+                v.failures = 1;
+                v.failure_action = Some(FailureAction::Retry);
+                items.push(v);
+            }
+            for v in &items {
+                tx.unbounded_send(BatchEvent::Item(v.clone())).unwrap();
+            }
+            let report = BatchReport {
+                summary: summarize(&items),
+                items,
+                installed: vec![],
+                restore_point: None,
+            };
+            tx.unbounded_send(BatchEvent::Idle(report.clone())).unwrap();
+            let next = controls.next().await;
+            assert!(matches!(next, Some(Control::Close)), "asked again");
+            tx.unbounded_send(BatchEvent::Finished(report)).unwrap();
+        };
+        (work.boxed(), BatchHandle { events, control })
     }
 }
 
@@ -739,6 +791,56 @@ async fn an_install_drops_the_search_only_if_it_can_have_changed_the_offers() {
 }
 
 #[tokio::test]
+async fn declining_prepared_drivers_is_final() {
+    let watcher = Watcher::default();
+    let pc = Arc::new(TestPc::new(Runner::DeclinedPrepared));
+    let c = connect_to(pc.clone(), true, watcher.clone()).await;
+    let r = ok(
+        &c,
+        names::INSTALL_UPDATES,
+        json!({"categories": ["audio"]}),
+        "install",
+    )
+    .await;
+    assert_eq!(r["not_started"], "declined");
+    let m = watcher.take();
+    let at = |what: &str| m.iter().rposition(|m| m.starts_with(what)).unwrap();
+    assert!(at("Downloading") < at("Waiting for confirmation"), "{m:#?}");
+    // Nothing changed: the search is still good.
+    ok(&c, names::PLAN_INSTALL, json!({"all": true}), "plan").await;
+    assert_eq!(pc.searches(), 1);
+    c.cancel().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_search_that_overlaps_an_undo_is_not_kept() {
+    let (source, gate, mut said) = slow_source(vec![]);
+    let mut pc = TestPc::new(Runner::Fake);
+    pc.source = Some(source);
+    let pc = Arc::new(pc);
+    let c = connect_to(pc.clone(), true, ()).await;
+    let search = c
+        .send_cancellable_request(
+            request(names::LIST_UPDATES, json!({})),
+            PeerRequestOptions::no_options(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(said.recv().await, Some("started"));
+    ok(&c, names::UNDO_LAST, json!({}), "undo").await;
+    gate.notify_one();
+    search.await_response().await.unwrap();
+    assert_eq!(pc.searches(), 1);
+    gate.notify_one();
+    ok(&c, names::PLAN_INSTALL, json!({"all": true}), "plan").await;
+    assert_eq!(pc.searches(), 2);
+    // Nothing changed since: this one is kept.
+    ok(&c, names::PLAN_INSTALL, json!({"all": true}), "plan").await;
+    assert_eq!(pc.searches(), 2);
+    c.cancel().await.unwrap();
+}
+
+#[tokio::test]
 async fn history_limit_and_undo_by_entry() {
     let c = connect(true).await;
     let m = fails(&c, names::UNDO_LAST, json!({"entry": 99}), "not_found").await;
@@ -796,6 +898,19 @@ async fn sources_and_the_driver_server() {
     );
     assert_eq!(d["name"], "Mock [token]");
     assert!(!d.to_string().contains("s3cret"), "{d:#}");
+
+    // Where the name is cut off, no part of the token is left.
+    let mut long = paired(depot.url());
+    let d = long.depot.as_mut().unwrap();
+    d.name = format!("{}s3cret-token", "x".repeat(250));
+    d.device_id = "pc\u{202e}-1\n".into();
+    long.save(&file).unwrap();
+    let r = call(&c, names::DEPOT_STATUS, json!({})).await.unwrap();
+    let doc = structured(&r);
+    assert_eq!(doc["data"]["device_id"], "pc-1");
+    let untrusted = doc["untrusted_fields"].as_array().unwrap();
+    assert!(untrusted.contains(&json!("data.device_id")));
+    assert!(!doc.to_string().contains("s3cre"), "{doc:#}");
 
     // Hand edits: the token in the address, or where parsing fails.
     paired("https://s3cret-token@host".into())

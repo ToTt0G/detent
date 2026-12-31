@@ -87,7 +87,7 @@ pub fn pair<E>(
     let new = DepotSettings {
         url,
         token: answer.token.clone(),
-        device_id: answer.device_id,
+        device_id: UntrustedText::new(&answer.device_id).as_str().to_owned(),
         name: UntrustedText::new(&answer.depot_name).as_str().to_owned(),
         notify: false,
         sources_before: None,

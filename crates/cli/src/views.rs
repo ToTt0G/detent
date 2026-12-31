@@ -46,6 +46,11 @@ const MAX_UNTRUSTED_LEN: usize = 256;
 /// the `untrusted_fields` promise in `docs/CLI.md`.
 #[must_use]
 pub(crate) fn sanitize_untrusted(s: &str) -> String {
+    visible(s).take(MAX_UNTRUSTED_LEN).collect()
+}
+
+/// `s` without control and invisible characters, at any length.
+pub(crate) fn visible(s: &str) -> impl Iterator<Item = char> {
     s.chars()
         .filter(|&c| !c.is_control() && !detent_core::is_invisible(c))
         .map(|c| {
@@ -55,8 +60,6 @@ pub(crate) fn sanitize_untrusted(s: &str) -> String {
                 c
             }
         })
-        .take(MAX_UNTRUSTED_LEN)
-        .collect()
 }
 
 fn sanitize_str(s: &mut String) {
@@ -1365,7 +1368,7 @@ pub struct DepotData {
     pub url: Option<String>,
     /// Its name, as it said when pairing. Untrusted text.
     pub name: Option<String>,
-    /// This PC's id at the driver server.
+    /// This PC's id at the driver server, which chose it. Untrusted text.
     pub device_id: Option<String>,
     /// Whether new drivers are announced (the scheduled `detent notify`).
     pub notify: bool,
@@ -1380,9 +1383,15 @@ pub struct DepotData {
 
 impl Document for DepotData {
     const KIND: Kind = Kind::Depot;
-    const UNTRUSTED: &'static [&'static str] = &["data.name", "data.version", "data.notes[]"];
+    const UNTRUSTED: &'static [&'static str] = &[
+        "data.name",
+        "data.device_id",
+        "data.version",
+        "data.notes[]",
+    ];
     fn sanitize(&mut self) {
         sanitize_opt(&mut self.name);
+        sanitize_opt(&mut self.device_id);
         sanitize_opt(&mut self.version);
         self.notes.iter_mut().for_each(sanitize_str);
     }

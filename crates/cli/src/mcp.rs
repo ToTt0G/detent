@@ -52,7 +52,7 @@ use crate::{
     views::{
         DepotData, DeviceData, DeviceJson, DeviceStatus, Document, Envelope, ErrorData,
         HistoryData, InstallData, PlanData, ScanData, SourcesData, StartFailureJson, UndoData,
-        UpdateJson, UpdatesData,
+        UpdateJson, UpdatesData, visible,
     },
 };
 
@@ -214,9 +214,17 @@ pub struct DetentMcp {
     backend: Arc<dyn Backend>,
     allow_install: bool,
     /// The last `list_updates` result (also used by `get_device` and installs).
-    last_search: Mutex<Option<Search>>,
+    last_search: Mutex<LastSearch>,
     /// One install or undo at a time.
     busy: Mutex<()>,
+}
+
+#[derive(Default)]
+struct LastSearch {
+    search: Option<Search>,
+    /// How often drivers may have changed: a search that was running
+    /// meanwhile has seen the drivers from before, so it isn't kept.
+    changes: u64,
 }
 
 impl std::fmt::Debug for DetentMcp {
@@ -265,7 +273,7 @@ impl DetentMcp {
         Self {
             backend,
             allow_install,
-            last_search: Mutex::new(None),
+            last_search: Mutex::default(),
             busy: Mutex::new(()),
         }
     }
@@ -398,20 +406,33 @@ impl DetentMcp {
     /// Searches now. Also how many progress steps that took.
     async fn search(&self, report: &Reporter) -> Result<(Search, f64), CliError> {
         let mut steps = 0.0;
+        let changes = self.last_search.lock().await.changes;
         let s = ops::search_with(self.backend.as_ref(), |p| {
             let u = search_progress(&p);
             steps = u.total;
             report.step(u);
         })
         .await?;
-        *self.last_search.lock().await = Some(s.clone());
+        let mut last = self.last_search.lock().await;
+        if last.changes == changes {
+            last.search = Some(s.clone());
+        }
         Ok((s, steps))
+    }
+
+    /// Drivers may have changed: the last search, and any still running, no
+    /// longer say what is offered.
+    async fn drivers_changed(&self) {
+        let mut last = self.last_search.lock().await;
+        last.search = None;
+        last.changes += 1;
     }
 
     /// The session's last search, while it still says what is offered.
     async fn fresh_search(&self) -> Option<Search> {
         let last = self.last_search.lock().await;
-        last.as_ref()
+        last.search
+            .as_ref()
             .filter(|s| s.is_fresh(&self.backend.settings()))
             .cloned()
     }
@@ -540,7 +561,7 @@ impl DetentMcp {
         report.commit();
         let r = self.run_install(plan, searched, report).await;
         if r.as_ref().map_or(true, may_change_offers) {
-            *self.last_search.lock().await = None;
+            self.drivers_changed().await;
         }
         r.map(|r| r.data)
     }
@@ -606,7 +627,7 @@ impl DetentMcp {
         let r = ops::undo(self.backend.as_ref(), a.entry, ClientKind::Mcp).await;
         // Declined, or nothing to undo: nothing changed.
         if !matches!(&r, Err(e) if matches!(e.exit, Exit::Declined | Exit::NotFound)) {
-            *self.last_search.lock().await = None;
+            self.drivers_changed().await;
         }
         r.map(|(data, _)| data)
     }
@@ -758,17 +779,18 @@ fn without_token(mut d: DepotData, backend: &dyn Backend) -> DepotData {
             path.display()
         )];
     }
-    // As sent: a token split by invisible characters is whole again.
-    d.sanitize();
     if let Some(token) = settings.depot.map(|d| d.token).filter(|t| !t.is_empty()) {
         for s in [&mut d.url, &mut d.name, &mut d.device_id, &mut d.version]
             .into_iter()
             .flatten()
             .chain(&mut d.notes)
         {
-            *s = s.replace(&token, "[token]");
+            // As sent, a token split by invisible characters is whole again.
+            // Not shortened yet: that could leave a part of the token.
+            *s = visible(s).collect::<String>().replace(&token, "[token]");
         }
     }
+    d.sanitize();
     d
 }
 

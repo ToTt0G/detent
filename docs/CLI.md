@@ -229,7 +229,8 @@ The folders of SDIO driver packs on this PC that Detent searches, and whether
 you approved each one.
 
 - `add` takes a folder on this PC (a relative path counts from the current
-  folder; network folders are refused, exit 2, and a missing one is exit 5).
+  folder; network paths like `\\server\share` are refused, exit 2, and a
+  missing one is exit 5).
   Detent's helper keeps its own list of folders it installs from, and asks
   you in its own window before a new one goes on it. The window lists every
   folder in your settings that isn't approved yet. Declining changes nothing
@@ -414,7 +415,8 @@ values keep their spelling. Anything else bumps the version.
 - `device` (MCP `get_device` only) → `device`, `update` (from the session's
   last `list_updates`), `updates_checked`, `ignored` (the device is on the
   ignored list, so `update` is `null`).
-- `depot` → `paired`, `url`, `name`, `device_id`, `notify`, `reachable`
+- `depot` → `paired`, `url`, `name`, `device_id` (chosen by the server),
+  `notify`, `reachable`
   and `version` (`status` only), `notes[]` (a step that could not be done,
   e.g. the server could not be told about an unpair).
 - `sources` → `data.sources[]`: `name`, `label`, `on`, `note`, `channel`

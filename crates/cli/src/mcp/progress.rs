@@ -68,7 +68,11 @@ pub struct InstallProgress {
     before: f64,
     total: f64,
     sent: Option<f64>,
+    /// Said that a prepared driver waits for the confirmation.
+    waiting: bool,
 }
+
+const CONFIRM: &str = "Waiting for confirmation in Detent's window";
 
 impl InstallProgress {
     /// Counts on from `before` finished steps (the search's sources).
@@ -93,7 +97,19 @@ impl InstallProgress {
                     .collect();
                 self.total = self.before + count(items.len());
                 same_progress = true;
-                "Waiting for confirmation in Detent's window".to_owned()
+                CONFIRM.to_owned()
+            }
+            // Vendor drivers and driver packs are prepared first; then they
+            // queue again while Detent's window asks.
+            InstallEventJson::Item {
+                id,
+                state: ItemStateJson::Queued,
+                failures: 0,
+                ..
+            } if self.share.get(id).is_some_and(|s| *s > 0.0) => {
+                same_progress = true;
+                self.waiting = true;
+                CONFIRM.to_owned()
             }
             InstallEventJson::Retrying { id } => {
                 // Without this, a last driver tried again would sit at the
@@ -117,6 +133,9 @@ impl InstallProgress {
                 };
                 let s = self.share.entry(id.clone()).or_insert(0.0);
                 *s = s.max(share);
+                if !matches!(state, ItemStateJson::Queued) {
+                    same_progress = std::mem::take(&mut self.waiting);
+                }
                 format!("{verb} {}", self.name(id))
             }
             _ => return None,
@@ -318,7 +337,14 @@ mod tests {
         let u = p.on(&item("a", ItemStateJson::Downloading)).unwrap();
         assert_eq!(u.message, "Downloading GPU");
         // No rise, no notification.
-        assert!(p.on(&item("a", ItemStateJson::Queued)).is_none());
+        assert!(p.on(&item("a", ItemStateJson::Downloading)).is_none());
+        // Prepared: now the person is asked, and then it goes on.
+        let u = p.on(&item("a", ItemStateJson::Queued)).unwrap();
+        assert_eq!(u.message, CONFIRM);
+        assert!(p.on(&item("b", ItemStateJson::Queued)).is_none());
+        let u = p.on(&item("a", ItemStateJson::Downloading)).unwrap();
+        assert_eq!(u.message, "Downloading GPU");
+        assert!(p.on(&item("a", ItemStateJson::Downloading)).is_none());
         let u = p.on(&item("a", ItemStateJson::Installing)).unwrap();
         assert_eq!(u.message, "Installing GPU");
         let done = p.on(&item("a", ItemStateJson::Done)).unwrap();
