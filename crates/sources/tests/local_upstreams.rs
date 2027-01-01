@@ -304,6 +304,151 @@ fn local_upstreams_stream_cache_and_prepare() {
     assert!(!path.exists());
 }
 
+#[test]
+fn prepared_bundle_inf_facts_prevent_reoffering_a_release_dated_driver() {
+    /// A fake AMD-like upstream whose feed gives a release date and no
+    /// version, while the sliced bundle's INF carries an earlier DriverVer.
+    struct ReleaseDated {
+        locator: std::sync::Mutex<serde_json::Value>,
+    }
+
+    impl Indexer for ReleaseDated {
+        fn upstream(&self) -> UpstreamKind {
+            UpstreamKind::Amd
+        }
+
+        fn refresh<'a>(&'a self, _ctx: &'a Ctx) -> BoxFuture<'a, Result<IndexBatch, SourceError>> {
+            let locator = self.locator.lock().unwrap().clone();
+            let mut o = offer(UpstreamKind::Amd, "amd:consumer_legacy:26.12.1", GPU);
+            o.version = None;
+            o.provider = None;
+            o.date = DriverDate::new(2026, 12, 2).ok();
+            o.payload.locator = locator;
+            futures::future::ready(Ok(IndexBatch {
+                offers: vec![o],
+                replace_all: true,
+            }))
+            .boxed()
+        }
+
+        fn for_inventory<'a>(
+            &'a self,
+            _ctx: &'a Ctx,
+            _inventory: &'a Inventory,
+        ) -> BoxFuture<'a, Result<IndexBatch, SourceError>> {
+            futures::future::ready(Ok(IndexBatch::default())).boxed()
+        }
+    }
+
+    impl Fetcher for ReleaseDated {
+        fn upstream(&self) -> UpstreamKind {
+            UpstreamKind::Amd
+        }
+
+        fn fetch<'a>(
+            &'a self,
+            ctx: &'a Ctx,
+            offer: &'a IndexedOffer,
+        ) -> BoxFuture<'a, Result<Bundle, SourceError>> {
+            let pkg = ctx.temp_dir.join("amd-pkg");
+            std::fs::create_dir_all(pkg.join("B026847")).unwrap();
+            std::fs::write(
+                pkg.join("u0206598.inf"),
+                "[Version]\r\n\
+                 Signature=\"$Windows NT$\"\r\n\
+                 Provider=\"Advanced Micro Devices, Inc.\"\r\n\
+                 DriverVer=11/30/2026, 31.0.21927.6001\r\n\
+                 CatalogFile=u0206598.cat\r\n\
+                 [SourceDisksNames.amd64]\r\n\
+                 1 = Disk,,,.\\B026847\r\n\
+                 [SourceDisksFiles]\r\n\
+                 amdkmdag.sys=1\r\n",
+            )
+            .unwrap();
+            std::fs::write(pkg.join("u0206598.cat"), b"cat").unwrap();
+            std::fs::write(pkg.join("B026847/amdkmdag.sys"), b"kmd").unwrap();
+            let b = detent_depot::bundle::write_bundle(
+                &ctx.shelf_dir,
+                &pkg.join("u0206598.inf"),
+                &offer.offer_id,
+                UpstreamKind::Amd,
+                Provenance {
+                    source: "fake".into(),
+                    upstream_sha256: None,
+                    fetched_at: String::new(),
+                },
+            );
+            let _ = std::fs::remove_dir_all(&pkg);
+            futures::future::ready(b).boxed()
+        }
+    }
+
+    let dir = TempDir::new();
+    let amd = Arc::new(ReleaseDated {
+        locator: std::sync::Mutex::new(serde_json::json!({ "url": "https://www2.ati.com/v1.exe" })),
+    });
+    let u = Arc::new(
+        LocalUpstreams::new(
+            vec![Upstream {
+                kind: UpstreamKind::Amd,
+                find: Find::Feed(amd.clone(), Duration::ZERO),
+                fetcher: amd.clone(),
+            }],
+            detent_sources::target::this_pc(),
+            dir.path().join("cache"),
+            dir.path().join("intake"),
+        )
+        .with_system(SystemFacts::default()),
+    );
+
+    // Before installing: offered by release date (2026-12-02 > 2023-03-30).
+    let mut gpu = device(r"PCI\VEN_1002&DEV_73BF\4&1&0&0008", GPU);
+    if let Some(i) = gpu.installed.as_mut() {
+        i.provider = "Advanced Micro Devices, Inc.".into();
+        i.version = Some("31.0.12027.9001".parse().unwrap());
+        i.date = DriverDate::new(2023, 3, 30).ok();
+    }
+    let found: Vec<_> = scan(&u, std::slice::from_ref(&gpu))
+        .into_iter()
+        .filter_map(|(_, e)| match e {
+            ScanEvent::Found(c) => Some(c),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(found.len(), 1);
+    let sha = block_on(u.prepare(&found[0], detent_depot::source::Progress::default())).unwrap();
+    u.discard(&sha);
+
+    // Once installed (INF DriverVer 2026-11-30, 31.0.21927.6001), the same
+    // offer must not be offered again even though its feed date is 2026-12-02.
+    if let Some(i) = gpu.installed.as_mut() {
+        i.version = Some("31.0.21927.6001".parse().unwrap());
+        i.date = DriverDate::new(2026, 11, 30).ok();
+    }
+    let again: Vec<_> = scan(&u, std::slice::from_ref(&gpu))
+        .into_iter()
+        .filter_map(|(_, e)| match e {
+            ScanEvent::Found(c) => Some(c),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        again.is_empty(),
+        "re-offered already-installed driver: {again:?}"
+    );
+
+    // If AMD replaces the payload URL for the offer, cached facts expire.
+    *amd.locator.lock().unwrap() = serde_json::json!({ "url": "https://www2.ati.com/v2.exe" });
+    let refreshed: Vec<_> = scan(&u, std::slice::from_ref(&gpu))
+        .into_iter()
+        .filter_map(|(_, e)| match e {
+            ScanEvent::Found(c) => Some(c),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(refreshed.len(), 1);
+}
+
 fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }

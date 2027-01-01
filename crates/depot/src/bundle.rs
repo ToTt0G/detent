@@ -35,7 +35,7 @@
 //! work is blocking file I/O: call it from `tokio::task::spawn_blocking`.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     fs::File,
     io::{self, Read, Write},
     path::{Path, PathBuf},
@@ -184,7 +184,8 @@ type InfFiles = (String, Vec<(String, PathBuf, u64)>);
 
 /// The INF at `inf_path` (below `root`, scanned as `tree`) and every file
 /// it names that the package has: (the INF's zip name, (zip name, path,
-/// size) of each file, the INF first). An error if it names no catalog.
+/// size) of each file, the INF first). An error if it names no catalog, or
+/// if `[SourceDisksFiles*]` names files and none of them are in the package.
 fn inf_files(root: &Path, tree: &Tree, inf_path: &Path) -> Result<InfFiles, SourceError> {
     let shown = inf_path.display().to_string();
     let meta = std::fs::symlink_metadata(inf_path)?;
@@ -210,11 +211,20 @@ fn inf_files(root: &Path, tree: &Tree, inf_path: &Path) -> Result<InfFiles, Sour
     let inf = Inf::parse(&decode(&std::fs::read(inf_path)?));
     let mut out = vec![(name.clone(), inf_path.to_path_buf(), meta.len())];
     let mut catalogs = 0usize;
-    for (rel, is_catalog) in references(&inf)? {
+    let mut source_named = 0usize;
+    let mut source_found = 0usize;
+    for (rel, kind) in references(&inf)? {
+        if kind == RefKind::SourceFile {
+            source_named += 1;
+        }
         let mut full = folder.clone();
         full.extend(rel);
         if let Some((zip, path, size)) = tree.find(&full) {
-            catalogs += usize::from(is_catalog);
+            match kind {
+                RefKind::Catalog => catalogs += 1,
+                RefKind::SourceFile => source_found += 1,
+                RefKind::CopiedFile => {}
+            }
             out.push((zip, path, size));
         }
     }
@@ -223,23 +233,35 @@ fn inf_files(root: &Path, tree: &Tree, inf_path: &Path) -> Result<InfFiles, Sour
             "{name}: no catalog (.cat) it names is in the package"
         )));
     }
+    if source_named > 0 && source_found == 0 {
+        return Err(bad(format!(
+            "{name}: none of the source files it names are in the package"
+        )));
+    }
     Ok((name, out))
 }
 
 /// A package-relative path a directive names, as safe components.
 type Rel = Vec<String>;
 
-/// Everything the INF references: `(path, is a catalog)`, in no particular
-/// order and possibly with repeats.
-fn references(inf: &Inf) -> Result<Vec<(Rel, bool)>, SourceError> {
-    fn push(rel: Rel, cat: bool, out: &mut Vec<(Rel, bool)>) -> Result<(), SourceError> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RefKind {
+    Catalog,
+    SourceFile,
+    CopiedFile,
+}
+
+/// Everything the INF references: `(path, kind)`, in no particular order
+/// and possibly with repeats.
+fn references(inf: &Inf) -> Result<Vec<(Rel, RefKind)>, SourceError> {
+    fn push(rel: Rel, kind: RefKind, out: &mut Vec<(Rel, RefKind)>) -> Result<(), SourceError> {
         if out.len() >= MAX_BUNDLE_FILES * 4 {
             return Err(bad("the INF names too many files"));
         }
-        out.push((rel, cat));
+        out.push((rel, kind));
         Ok(())
     }
-    let mut out: Vec<(Rel, bool)> = Vec::new();
+    let mut out: Vec<(Rel, RefKind)> = Vec::new();
 
     for l in inf.section("Version") {
         let Some(k) = l.key.as_deref() else { continue };
@@ -251,15 +273,16 @@ fn references(inf: &Inf) -> Result<Vec<(Rel, bool)>, SourceError> {
         let rel =
             safe_components(&name).ok_or_else(|| bad(format!("unsafe catalog name {name:?}")))?;
         if !rel.is_empty() {
-            push(rel, true, &mut out)?;
+            push(rel, RefKind::Catalog, &mut out)?;
         }
     }
 
     // `[SourceDisksNames(.arch)]`: (arch, disk id) → folder.
     let mut disks: HashMap<(String, String), String> = HashMap::new();
-    let mut by_name: HashMap<String, Rel> = HashMap::new();
-    let decorations = std::iter::once(String::new()).chain(ARCHES.iter().map(|a| format!(".{a}")));
-    let decorations: Vec<String> = decorations.collect();
+    let mut by_name: HashSet<String> = HashSet::new();
+    let decorations: Vec<String> = std::iter::once(String::new())
+        .chain(ARCHES.iter().map(|a| format!(".{a}")))
+        .collect();
     for deco in &decorations {
         for l in inf.section(&format!("SourceDisksNames{deco}")) {
             if let Some(k) = l.key.as_deref() {
@@ -285,30 +308,50 @@ fn references(inf: &Inf) -> Result<Vec<(Rel, bool)>, SourceError> {
                 .map_or("", String::as_str)
                 .trim()
                 .to_ascii_lowercase();
-            let folder = disks
-                .get(&(deco.clone(), disk.clone()))
-                .or_else(|| disks.get(&(String::new(), disk)))
-                .cloned()
-                .unwrap_or_default();
+            // Undecorated `[SourceDisksFiles]` applies on every architecture,
+            // where Windows looks up `disk` in `[SourceDisksNames.<arch>]`
+            // before `[SourceDisksNames]` (AMD's display INF puts all files
+            // in `[SourceDisksFiles]` and their folder in
+            // `[SourceDisksNames.amd64]`).
+            let mut folders: Vec<&str> = Vec::new();
+            if deco.is_empty() {
+                for d in &decorations {
+                    if let Some(f) = disks.get(&(d.clone(), disk.clone()))
+                        && !folders.iter().any(|p| p.eq_ignore_ascii_case(f))
+                    {
+                        folders.push(f.as_str());
+                    }
+                }
+                if folders.is_empty() {
+                    folders.push("");
+                }
+            } else {
+                let f = disks
+                    .get(&(deco.clone(), disk.clone()))
+                    .or_else(|| disks.get(&(String::new(), disk)))
+                    .map_or("", String::as_str);
+                folders.push(f);
+            }
             let sub = l
                 .values
                 .get(1)
                 .map(|s| inf.substitute(s))
                 .unwrap_or_default();
             let unsafe_name = || bad(format!("unsafe source file {name:?}"));
-            let mut rel = safe_components(&folder).ok_or_else(unsafe_name)?;
-            rel.extend(safe_components(&sub).ok_or_else(unsafe_name)?);
+            let sub_rel = safe_components(&sub).ok_or_else(unsafe_name)?;
             let file = safe_components(&name).ok_or_else(unsafe_name)?;
             if file.is_empty() {
                 continue;
             }
-            rel.extend(file);
-            if let Some(last) = rel.last() {
-                by_name
-                    .entry(last.to_ascii_lowercase())
-                    .or_insert_with(|| rel.clone());
+            if let Some(last) = file.last() {
+                by_name.insert(last.to_ascii_lowercase());
             }
-            push(rel, false, &mut out)?;
+            for folder in folders {
+                let mut rel = safe_components(folder).ok_or_else(unsafe_name)?;
+                rel.extend(sub_rel.iter().cloned());
+                rel.extend(file.iter().cloned());
+                push(rel, RefKind::SourceFile, &mut out)?;
+            }
         }
     }
 
@@ -356,11 +399,12 @@ fn references(inf: &Inf) -> Result<Vec<(Rel, bool)>, SourceError> {
         let file =
             safe_components(&name).ok_or_else(|| bad(format!("unsafe copied file {name:?}")))?;
         let Some(last) = file.last() else { continue };
-        let rel = by_name
-            .get(&last.to_ascii_lowercase())
-            .cloned()
-            .unwrap_or(file);
-        push(rel, false, &mut out)?;
+        // Files listed in `[SourceDisksFiles*]` were already resolved with
+        // every architecture's disk folder above; `CopyFiles` only adds
+        // files that sit next to the INF without a `SourceDisksFiles` line.
+        if !by_name.contains(&last.to_ascii_lowercase()) {
+            push(file, RefKind::CopiedFile, &mut out)?;
+        }
     }
     Ok(out)
 }
@@ -818,5 +862,157 @@ Disk=\"Disk\"\r
         let d = package(&format!("{INF}[X]\r\nCopyFiles=@Detent-Bundle.json\r\n"));
         put(&d.path().join("pkg"), "detent-bundle.json", b"{}");
         assert!(write(d.path(), &d.path().join("shelf")).is_err());
+    }
+
+    #[test]
+    fn undecorated_source_disks_files_uses_decorated_disk_names() {
+        // Shape of AMD's display INF (u0206598.inf): `[SourceDisksNames.amd64]`
+        // points disk 1 at `.\B026847`, while `[SourceDisksFiles]` is
+        // undecorated. Also checks multi-arch `[SourceDisksNames.<arch>]`
+        // (amdfendr.inf, print drivers) and undecorated + arch override.
+        let amd_inf = "\
+[Version]\r\n\
+Signature=\"$Windows NT$\"\r\n\
+Provider=%ATI%\r\n\
+DriverVer=11/30/2026, 31.0.21927.6001\r\n\
+CatalogFile=u0206598.cat\r\n\
+[SourceDisksNames.amd64]\r\n\
+1 = %DiskId%,,,.\\B026847\r\n\
+[SourceDisksFiles]\r\n\
+amdkmdag.sys=1\r\n\
+aticfxstub32.dll=1\r\n\
+[DS.Graphics]\r\n\
+amdkmdag.sys\r\n\
+[Install]\r\n\
+CopyFiles=DS.Graphics\r\n\
+[Strings]\r\n\
+ATI=\"Advanced Micro Devices, Inc.\"\r\n\
+DiskId=\"AMD Disk\"\r\n";
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("pkg");
+        put(&root, "u0206598.inf", amd_inf.as_bytes());
+        put(&root, "u0206598.cat", b"cat");
+        put(&root, "B026847/amdkmdag.sys", b"kmd");
+        put(&root, "B026847/aticfxstub32.dll", b"cfx");
+        put(&root, "B026847/ccc2_install.exe", b"unreferenced installer");
+        let shelf = d.path().join("shelf");
+        let b = write_bundle(
+            &shelf,
+            &root.join("u0206598.inf"),
+            "amd:consumer_legacy:26.12.1",
+            UpstreamKind::Amd,
+            prov(),
+        )
+        .unwrap();
+        assert_eq!(
+            names(&b),
+            [
+                "B026847/amdkmdag.sys",
+                "B026847/aticfxstub32.dll",
+                "u0206598.cat",
+                "u0206598.inf",
+                "detent-bundle.json",
+            ]
+        );
+
+        // Multi-arch disk names with undecorated `[SourceDisksFiles]` and an
+        // undecorated default overridden for one architecture.
+        let multi_inf = "\
+[Version]\r\n\
+Signature=\"$Windows NT$\"\r\n\
+CatalogFile=m.cat\r\n\
+[SourceDisksNames]\r\n\
+2 = Disk,,,common\r\n\
+[SourceDisksNames.x86]\r\n\
+1 = Disk,,,x86\r\n\
+[SourceDisksNames.amd64]\r\n\
+1 = Disk,,,amd64\r\n\
+2 = Disk,,,amd64_override\r\n\
+[SourceDisksFiles]\r\n\
+drv.sys = 1\r\n\
+shared.dll = 2\r\n";
+        let d2 = tempfile::tempdir().unwrap();
+        let r2 = d2.path().join("pkg");
+        put(&r2, "m.inf", multi_inf.as_bytes());
+        put(&r2, "m.cat", b"cat");
+        put(&r2, "x86/drv.sys", b"32");
+        put(&r2, "amd64/drv.sys", b"64");
+        put(&r2, "common/shared.dll", b"c");
+        put(&r2, "amd64_override/shared.dll", b"o");
+        let b2 = write_bundle(
+            &d2.path().join("shelf"),
+            &r2.join("m.inf"),
+            "sdio:x/m.inf",
+            UpstreamKind::Sdio,
+            prov(),
+        )
+        .unwrap();
+        assert_eq!(
+            names(&b2),
+            [
+                "amd64/drv.sys",
+                "amd64_override/shared.dll",
+                "common/shared.dll",
+                "m.cat",
+                "m.inf",
+                "x86/drv.sys",
+                "detent-bundle.json",
+            ]
+        );
+
+        // Traversal in a decorated `[SourceDisksNames.amd64]` referenced from
+        // undecorated `[SourceDisksFiles]` is still refused.
+        let evil = amd_inf.replace(".\\B026847", "..\\..");
+        let d3 = tempfile::tempdir().unwrap();
+        let r3 = d3.path().join("pkg");
+        put(&r3, "u0206598.inf", evil.as_bytes());
+        put(&r3, "u0206598.cat", b"cat");
+        let err = write_bundle(
+            &d3.path().join("shelf"),
+            &r3.join("u0206598.inf"),
+            "amd:evil",
+            UpstreamKind::Amd,
+            prov(),
+        )
+        .unwrap_err();
+        assert!(matches!(err, SourceError::BadData(_)), "{err}");
+    }
+
+    #[test]
+    fn a_package_missing_all_its_source_files_is_refused() {
+        let inf = "\
+[Version]\r\n\
+Signature=\"$Windows NT$\"\r\n\
+CatalogFile=x.cat\r\n\
+[SourceDisksNames.amd64]\r\n\
+1 = Disk,,,B026847\r\n\
+[SourceDisksFiles]\r\n\
+amdkmdag.sys = 1\r\n";
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("pkg");
+        put(&root, "x.inf", inf.as_bytes());
+        put(&root, "x.cat", b"cat");
+        let err = write_bundle(
+            &d.path().join("shelf"),
+            &root.join("x.inf"),
+            "amd:broken",
+            UpstreamKind::Amd,
+            prov(),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("source files"), "{err}");
+
+        // A registry-only INF with no `[SourceDisksFiles]` still bundles fine.
+        let reg_only = "[Version]\r\nSignature=\"$Windows NT$\"\r\nCatalogFile=x.cat\r\n";
+        put(&root, "reg.inf", reg_only.as_bytes());
+        let b = write_bundle(
+            &d.path().join("shelf"),
+            &root.join("reg.inf"),
+            "amd:reg",
+            UpstreamKind::Amd,
+            prov(),
+        )
+        .unwrap();
+        assert_eq!(names(&b), ["reg.inf", "x.cat", "detent-bundle.json"]);
     }
 }
