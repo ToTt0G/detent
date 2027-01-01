@@ -40,7 +40,7 @@ pub mod prepare;
 pub mod tidy;
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, OnceLock},
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -52,6 +52,7 @@ use detent_core::{
     source::{Failure, FailureKind, ProgressFn, Source, Staged},
 };
 use detent_depot::{
+    bundle::{InfFacts, inf_facts},
     plan,
     source::{Ctx, Fetcher, IndexedOffer, Indexer, Progress, SourceError, upstream_name},
     sources::{
@@ -64,7 +65,7 @@ use detent_depot::{
         sdio::{SdioUpstream, swarm::SwarmConfig},
     },
 };
-use detent_depot_proto::{Inventory, UpstreamKind};
+use detent_depot_proto::{BUNDLE_MANIFEST, BundleManifest, Inventory, UpstreamKind};
 use detent_sdio::matcher::Target;
 use detent_wu::system::SystemFacts;
 use futures::{
@@ -94,6 +95,10 @@ pub const LOCAL_UPSTREAMS: [UpstreamKind; 7] = [
 
 /// Largest feed cache read back (Intel's is a few MB).
 const MAX_FEED_FILE: u64 = 256 * 1024 * 1024;
+/// Largest INF-facts cache read back (one entry per prepared offer).
+const MAX_FACTS_FILE: u64 = 1024 * 1024;
+/// Most offers remembered in one upstream's INF-facts cache.
+const MAX_FACTS_ENTRIES: usize = 256;
 
 /// The name a person knows an upstream by.
 #[must_use]
@@ -263,6 +268,103 @@ fn write_feed(dir: &Path, offers: &[IndexedOffer]) -> Result<(), SourceError> {
     Ok(())
 }
 
+/// One prepared offer's INF `[Version]` facts, cached beside the upstream's
+/// feed so a source that lists only release dates (AMD) does not keep
+/// re-offering a driver that was just installed once its real `DriverVer`
+/// is known. Keyed by `locator` so a changed payload invalidates the entry.
+#[derive(Clone, Serialize, Deserialize)]
+struct CachedFacts {
+    locator: serde_json::Value,
+    facts: InfFacts,
+}
+
+fn read_facts(dir: &Path) -> BTreeMap<String, CachedFacts> {
+    use std::io::Read as _;
+    let mut bytes = Vec::new();
+    let Ok(_) = std::fs::File::open(dir.join("facts.json"))
+        .and_then(|f| f.take(MAX_FACTS_FILE + 1).read_to_end(&mut bytes))
+    else {
+        return BTreeMap::new();
+    };
+    if bytes.len() as u64 > MAX_FACTS_FILE {
+        return BTreeMap::new();
+    }
+    serde_json::from_slice(&bytes).unwrap_or_default()
+}
+
+fn record_facts(dir: &Path, offer_id: &str, locator: serde_json::Value, facts: InfFacts) {
+    let mut map = read_facts(dir);
+    map.insert(offer_id.to_owned(), CachedFacts { locator, facts });
+    while map.len() > MAX_FACTS_ENTRIES {
+        let Some(first) = map.keys().next().cloned() else {
+            break;
+        };
+        map.remove(&first);
+    }
+    if std::fs::create_dir_all(dir).is_err() {
+        return;
+    }
+    let Ok(bytes) = serde_json::to_vec(&map) else {
+        return;
+    };
+    let tmp = dir.join(format!("facts.json.{}.tmp", std::process::id()));
+    if std::fs::write(&tmp, bytes).is_ok() && std::fs::rename(&tmp, dir.join("facts.json")).is_err()
+    {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+/// Reads `InfFacts` from a single-INF bundle zip. Multi-INF vendor bundles
+/// hold several device families with different `DriverVer`s, so their
+/// manifest's first INF is not applied to the whole offer.
+fn single_inf_facts(zip_path: &Path) -> Option<InfFacts> {
+    use std::io::Read as _;
+    let mut z = zip::ZipArchive::new(std::fs::File::open(zip_path).ok()?).ok()?;
+    let mut buf = Vec::new();
+    z.by_name(BUNDLE_MANIFEST)
+        .ok()?
+        .take(64 * 1024)
+        .read_to_end(&mut buf)
+        .ok()?;
+    let manifest: BundleManifest = serde_json::from_slice(&buf).ok()?;
+    if manifest.infs.len() > 1 {
+        return None;
+    }
+    let facts = inf_facts(zip_path).ok()?;
+    (facts.version.is_some() || facts.date.is_some() || facts.provider.is_some()).then_some(facts)
+}
+
+/// Applies cached INF facts (when the payload locator still matches), the
+/// same way the depot's `apply_facts` does once a bundle is on the shelf.
+fn apply_cached_facts(dir: &Path, offers: &mut [IndexedOffer]) {
+    let map = read_facts(dir);
+    if map.is_empty() {
+        return;
+    }
+    for o in offers {
+        let Some(entry) = map.get(&o.offer_id) else {
+            continue;
+        };
+        if entry.locator != o.payload.locator {
+            continue;
+        }
+        if entry.facts.version.is_some() {
+            o.version = entry.facts.version;
+        }
+        if entry.facts.date.is_some() {
+            o.date = entry.facts.date;
+        }
+        if o.provider.is_none() {
+            o.provider = entry
+                .facts
+                .provider
+                .as_deref()
+                .map(|p| UntrustedText::new(p).as_str().to_owned())
+                .filter(|p| !p.is_empty());
+        }
+    }
+}
+
 /// Every id of every device in `inv`.
 fn wanted_ids(inv: &Inventory) -> HashSet<String> {
     plan::inventory_ids(inv).into_iter().collect()
@@ -276,7 +378,7 @@ async fn find(
     ids: &HashSet<String>,
 ) -> Result<Vec<IndexedOffer>, SourceError> {
     let lists_one = |o: &IndexedOffer| o.hardware_ids.iter().any(|h| ids.contains(h.as_str()));
-    match find {
+    let mut matched = match find {
         Find::Feed(indexer, ttl) => {
             let cached = read_feed(&ctx.work_dir, *ttl);
             let offers = match cached {
@@ -293,17 +395,22 @@ async fn find(
                     },
                 },
             };
-            Ok(offers.into_iter().filter(|o| lists_one(o)).collect())
+            offers
+                .into_iter()
+                .filter(|o| lists_one(o))
+                .collect::<Vec<_>>()
         }
-        Find::PerPc(indexer) => Ok(indexer
+        Find::PerPc(indexer) => indexer
             .for_inventory(ctx, inv)
             .await?
             .offers
             .into_iter()
             .filter(|o| lists_one(o))
-            .collect()),
-        Find::Sdio(sdio) => sdio.offers_for_ids(ctx, ids.clone()).await,
-    }
+            .collect::<Vec<_>>(),
+        Find::Sdio(sdio) => sdio.offers_for_ids(ctx, ids.clone()).await?,
+    };
+    apply_cached_facts(&ctx.work_dir, &mut matched);
+    Ok(matched)
 }
 
 /// Each device's best offers among `offers` (one upstream's), as
@@ -389,6 +496,8 @@ pub struct LocalUpstreams {
     runtime: OnceLock<Result<Arc<tokio::runtime::Runtime>, String>>,
     /// The offers behind the last scan's candidates, by offer id.
     offers: Mutex<HashMap<String, IndexedOffer>>,
+    /// Serialises updates to `<cache>/<upstream>/facts.json`.
+    facts_lock: Arc<Mutex<()>>,
     /// [`tidy::tidy`] runs before the first scan.
     tidied: std::sync::Once,
 }
@@ -436,6 +545,7 @@ impl LocalUpstreams {
             system: None,
             runtime: OnceLock::new(),
             offers: Mutex::new(HashMap::new()),
+            facts_lock: Arc::new(Mutex::new(())),
             tidied: std::sync::Once::new(),
         }
     }
@@ -627,7 +737,24 @@ impl LocalUpstreams {
             Err(f) => return futures::future::ready(Err(f)).boxed(),
         };
         let kind = up.kind;
-        let task = rt.spawn(async move { up.fetcher.fetch(&ctx, &offer).await });
+        let facts_lock = self.facts_lock.clone();
+        let task = rt.spawn(async move {
+            let bundle = up.fetcher.fetch(&ctx, &offer).await?;
+            let path = bundle.path.clone();
+            let work_dir = ctx.work_dir.clone();
+            let offer_id = offer.offer_id.clone();
+            let locator = offer.payload.locator.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                if let Some(facts) = single_inf_facts(&path) {
+                    let _guard = facts_lock
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    record_facts(&work_dir, &offer_id, locator, facts);
+                }
+            })
+            .await;
+            Ok::<_, SourceError>(bundle)
+        });
         struct AbortOnDrop(tokio::task::AbortHandle);
         impl Drop for AbortOnDrop {
             fn drop(&mut self) {
