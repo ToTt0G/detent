@@ -48,6 +48,8 @@ pub(crate) fn fixture_offer(n: u32, date: &str) -> IndexedOffer {
         title: format!("Intel Wi-Fi {n}"),
         model_titles: Default::default(),
         firmware: false,
+        effect: Default::default(),
+        name_only_ids: Default::default(),
         score_hint: Some(1),
         payload: PayloadRef {
             locator: serde_json::json!({ "n": n }),

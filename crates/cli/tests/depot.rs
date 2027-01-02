@@ -80,6 +80,7 @@ fn pair_status_notify_unpair() {
         class_guid: d.class_guid.clone(),
         title: "Acme driver".into(),
         firmware: false,
+        effect: Default::default(),
         payload: Payload::Ready {
             sha256: "ab".repeat(32),
             size_bytes: 10,

@@ -264,9 +264,13 @@ impl BatchRunner for PreparingRunner {
                 let _ = ev_tx.unbounded_send(e);
             };
             // Phase 1: bundles, one at a time; Cancel stops here.
+            // Multiple devices sharing one upstream offer (same `offer_id`)
+            // prepare the bundle once and reuse its SHA-256.
             let mut ready: Vec<OfferedUpdate> = Vec::new();
             let mut done_here: Vec<ItemView> = Vec::new();
             let mut sha_made: Vec<Sha256Digest> = Vec::new();
+            let mut prepared: std::collections::HashMap<String, Sha256Digest> =
+                std::collections::HashMap::new();
             let mut cancelled = false;
             let mut started = false;
             let mut dequeued: Vec<CandidateId> = Vec::new();
@@ -280,6 +284,19 @@ impl BatchRunner for PreparingRunner {
                 }
                 if !needs_bundle(&o) {
                     ready.push(o);
+                    continue;
+                }
+                let offer_key = match &o.candidate.source {
+                    CandidateSource::Upstream { offer_id, .. } => Some(offer_id.as_str().to_owned()),
+                    _ => None,
+                };
+                if let Some(sha) = offer_key.as_deref().and_then(|k| prepared.get(k)).cloned() {
+                    meter
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .finished(&o.candidate.id, o.candidate.size_bytes, false);
+                    send(BatchEvent::Item(view(&o, ItemState::Queued)));
+                    ready.push(with_bundle(o, sha));
                     continue;
                 }
                 if !started {
@@ -328,7 +345,12 @@ impl BatchRunner for PreparingRunner {
                     );
                 match outcome {
                     Some(Ok(sha)) => {
-                        sha_made.push(sha.clone());
+                        if let Some(k) = offer_key {
+                            prepared.insert(k, sha.clone());
+                        }
+                        if !sha_made.contains(&sha) {
+                            sha_made.push(sha.clone());
+                        }
                         send(BatchEvent::Item(view(&o, ItemState::Queued)));
                         ready.push(with_bundle(o, sha));
                     }

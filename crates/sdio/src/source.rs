@@ -310,15 +310,22 @@ fn candidate(device: &Device, m: &Match<'_>) -> Result<Candidate, Failure> {
     let e = &m.entry;
     let manifest_id = ManifestId::new(format!("{}-{}", m.pack_name, e.hwid_index()))
         .map_err(|err| Failure::new(FailureKind::Other, err.to_string(), false))?;
+    let inf_path = format!("{}{}", text(e.inf_path()), text(e.inf_name()));
     let source = CandidateSource::Pack {
         pack: m.pack_name.to_owned(),
-        inf_path: format!("{}{}", text(e.inf_path()), text(e.inf_name())),
+        inf_path: inf_path.clone(),
         manifest_id,
     };
     let pos = u8::try_from(m.dev_pos).unwrap_or(u8::MAX);
     let provider = Some(e.field(field::PROVIDER))
         .filter(|p| !p.is_empty())
         .map(text);
+    let install_sec = text(e.install());
+    let effect = if detent_core::effect::is_null_install_section(&install_sec) {
+        detent_core::PackageEffect::NameOnly
+    } else {
+        detent_core::effect::known_effect(&inf_path, provider.as_deref())
+    };
     Ok(Candidate {
         id: source.candidate_id(),
         device: device.instance_id.clone(),
@@ -345,6 +352,7 @@ fn candidate(device: &Device, m: &Match<'_>) -> Result<Candidate, Failure> {
         class_guid: ClassGuid::new(text(e.field(field::CLASS_GUID))).ok(),
         title: UntrustedText::new(text(e.desc())),
         reboot_likely: false,
+        effect,
     })
 }
 

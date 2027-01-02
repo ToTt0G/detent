@@ -237,6 +237,7 @@ mod tests {
             class_guid: None,
             title: "Title\u{202e}".into(),
             firmware: false,
+            effect: Default::default(),
             payload: Payload::Ready {
                 sha256: "ab".repeat(32),
                 size_bytes: 10,

@@ -118,6 +118,7 @@ mod tests {
             class_guid: None,
             title: UntrustedText::new("t"),
             reboot_likely: false,
+            effect: detent_core::PackageEffect::Unknown,
         }
     }
 

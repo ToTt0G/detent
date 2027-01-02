@@ -261,6 +261,8 @@ fn reference_offers(
             title: format!("{name} {version_text}"),
             model_titles: Default::default(),
             firmware,
+            effect: Default::default(),
+            name_only_ids: Default::default(),
             score_hint: None,
             payload: PayloadRef {
                 locator: serde_json::json!({

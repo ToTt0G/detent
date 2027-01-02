@@ -176,6 +176,8 @@ fn offer(
         title,
         model_titles: Default::default(),
         firmware: class.eq_ignore_ascii_case("Firmware") || det.classification.contains("Firmware"),
+        effect: Default::default(),
+        name_only_ids: Default::default(),
         score_hint: None,
         payload: PayloadRef {
             locator: serde_json::json!({ "update_id": update.as_str() }),

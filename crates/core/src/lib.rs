@@ -24,6 +24,7 @@
 pub mod batch;
 pub mod category;
 pub mod device;
+pub mod effect;
 pub mod eta;
 #[cfg(any(test, feature = "fake"))]
 pub mod fake;
@@ -40,6 +41,7 @@ pub use category::Category;
 pub use device::{
     Candidate, CandidateSource, Device, InstalledDriver, SignerClass, UntrustedText, is_invisible,
 };
+pub use effect::{LeftOut, PackageEffect};
 pub use ids::{CandidateId, DeviceInstanceId, HardwareId, ManifestId, UpdateId};
 pub use pipeline::{Scheduler, SchedulerConfig};
 pub use policy::{OfferedUpdate, Tier};

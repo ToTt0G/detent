@@ -642,6 +642,7 @@ fn candidate(
             .and_then(|_| ClassGuid::new(EXTENSION_CLASS_GUID).ok()),
         title: UntrustedText::new(&update.title),
         reboot_likely: update.reboot_behavior != reboot_behavior::NEVER,
+        effect: detent_core::PackageEffect::Unknown,
     }
 }
 

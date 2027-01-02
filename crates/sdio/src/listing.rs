@@ -131,6 +131,8 @@ pub struct ListedHwid {
     pub decoration: String,
     /// The model's device description.
     pub description: String,
+    /// The model's install section name (e.g. `NO_DRV`, `Install`).
+    pub install: String,
     /// The install section's `FeatureScore` (`0xFF` = none).
     pub feature: u32,
 }
@@ -229,6 +231,7 @@ pub fn list_infs(index: &Index) -> Vec<ListedInf> {
             inf_pos: h.inf_pos,
             decoration,
             description: decode_cp1252(index.str_at(d.desc)),
+            install: decode_cp1252(index.str_at(d.install)),
             feature: d.feature,
         });
     }

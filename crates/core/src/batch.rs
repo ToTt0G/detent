@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     category::Category,
+    effect::LeftOut,
     ids::CandidateId,
     policy::{OfferedUpdate, Tier},
 };
@@ -76,6 +77,9 @@ pub enum Exclusion {
     Skipped,
     /// Firmware needs an explicit, separate choice.
     FirmwareNeedsExplicitChoice,
+    /// Wraps Windows' inbox driver only to add vendor software; skipped by
+    /// default unless chosen explicitly.
+    AddsSoftware,
     /// Not in the explicit selection.
     NotSelected,
 }
@@ -113,7 +117,7 @@ impl BatchPlan {
     /// Whether anything in the plan is likely to need a restart.
     #[must_use]
     pub fn reboot_likely(&self) -> bool {
-        self.items.iter().any(|i| i.candidate.reboot_likely)
+        self.items.iter().any(OfferedUpdate::reboot_likely)
     }
 }
 
@@ -125,11 +129,12 @@ pub fn plan(offers: &[OfferedUpdate], selection: &Selection, skip: &SkipSet) -> 
     let mut excluded = Vec::new();
     for o in offers {
         let why = match selection {
-            Selection::All if o.tier == Tier::Firmware => {
-                Some(Exclusion::FirmwareNeedsExplicitChoice)
-            }
-            Selection::All if skip.skips(o) => Some(Exclusion::Skipped),
-            Selection::All => None,
+            Selection::All => match o.left_out() {
+                Some(LeftOut::Firmware) => Some(Exclusion::FirmwareNeedsExplicitChoice),
+                Some(LeftOut::AddsSoftware) => Some(Exclusion::AddsSoftware),
+                None if skip.skips(o) => Some(Exclusion::Skipped),
+                None => None,
+            },
             Selection::Only(ids) if ids.contains(&o.candidate.id) => None,
             Selection::Only(_) => Some(Exclusion::NotSelected),
         };
@@ -189,6 +194,7 @@ mod tests {
                 class_guid: None,
                 title: UntrustedText::new(format!("driver {n}")),
                 reboot_likely: n == 1,
+                effect: crate::effect::PackageEffect::Unknown,
             },
             device_name: UntrustedText::new(format!("device {n}")),
             installed_version: None,
@@ -269,5 +275,33 @@ mod tests {
         let p = plan(&[], &Selection::All, &SkipSet::default());
         assert!(p.items.is_empty());
         assert_eq!(p.restore_point, RestorePointRule::Recommended);
+    }
+
+    #[test]
+    fn adds_software_excluded_from_all_but_installable_explicitly() {
+        let mut wrap = offer(7, Category::Input, Tier::Normal);
+        wrap.candidate.effect = crate::effect::PackageEffect::InboxWrapper;
+        wrap.reason = OfferReason::ReplacesGeneric;
+        let normal = offer(8, Category::Audio, Tier::Normal);
+        let offers = vec![wrap.clone(), normal];
+
+        let p = plan(&offers, &Selection::All, &SkipSet::default());
+        assert_eq!(ids(&p), ["device 8"]);
+        assert_eq!(
+            p.excluded,
+            vec![(wrap.candidate.id.clone(), Exclusion::AddsSoftware)]
+        );
+
+        let sel = Selection::Only([wrap.candidate.id.clone()].into());
+        let p = plan(&offers, &sel, &SkipSet::default());
+        assert_eq!(ids(&p), ["device 7"]);
+    }
+
+    #[test]
+    fn display_driver_marks_plan_reboot_likely() {
+        let gpu = offer(3, Category::Display, Tier::Normal);
+        assert!(!gpu.candidate.reboot_likely);
+        let p = plan(&[gpu], &Selection::All, &SkipSet::default());
+        assert!(p.reboot_likely());
     }
 }

@@ -734,6 +734,9 @@ impl Depot {
                     .provider
                     .map(|p| UntrustedText::new(p).as_str().to_owned());
             }
+            if o.effect.is_unknown() && !f.effect.is_unknown() {
+                o.effect = f.effect;
+            }
         }
         Ok(())
     }
@@ -795,6 +798,7 @@ impl Depot {
             class_guid: p.offer.class_guid.clone(),
             title: p.offer.title_for(&p.hardware_id).to_owned(),
             firmware: p.offer.firmware,
+            effect: p.offer.effect_for(&p.hardware_id),
             payload,
         }
     }

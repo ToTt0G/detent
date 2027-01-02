@@ -70,6 +70,7 @@ fn main() {
                 class_guid: d.class_guid.clone(),
                 title: format!("{} (mock)", d.name),
                 firmware: false,
+                effect: Default::default(),
                 payload: Payload::Ready {
                     sha256: "0".repeat(64),
                     size_bytes: 1,

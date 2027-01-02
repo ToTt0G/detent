@@ -119,6 +119,13 @@ pub struct IndexedOffer {
     pub model_titles: BTreeMap<HardwareId, String>,
     /// Firmware package.
     pub firmware: bool,
+    /// Package-wide effect when uniform across every model in the INF.
+    #[serde(default, skip_serializing_if = "detent_core::PackageEffect::is_unknown")]
+    pub effect: detent_core::PackageEffect,
+    /// Hardware ids whose model lines in this INF use a null/no-driver
+    /// install section (kept per id so mixed INFs stay exact).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub name_only_ids: Vec<HardwareId>,
     /// SDIO-style match quality hints, if the upstream has them
     /// (e.g. SDIO's feature score); `None` otherwise.
     pub score_hint: Option<u32>,
@@ -134,6 +141,18 @@ impl IndexedOffer {
         self.model_titles
             .get(hwid)
             .map_or(&self.title, String::as_str)
+    }
+
+    /// The package effect for a device matched on `hwid`.
+    #[must_use]
+    pub fn effect_for(&self, hwid: &HardwareId) -> detent_core::PackageEffect {
+        if self.name_only_ids.contains(hwid) {
+            detent_core::PackageEffect::NameOnly
+        } else if !self.effect.is_unknown() {
+            self.effect
+        } else {
+            detent_core::effect::known_effect(&self.offer_id, self.provider.as_deref())
+        }
     }
 }
 

@@ -510,6 +510,7 @@ impl Inner {
             class_guid: ClassGuid::new(DISPLAY_CLASS).ok(),
             title: UntrustedText::new(format!("{} {}", driver.name, driver.version)),
             reboot_likely: false,
+            effect: detent_core::PackageEffect::Unknown,
         }))
     }
 }

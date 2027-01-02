@@ -1182,6 +1182,8 @@ pub(crate) mod tests {
             title: format!("Acme {version}"),
             model_titles: Default::default(),
             firmware: false,
+            effect: Default::default(),
+            name_only_ids: Default::default(),
             score_hint: None,
             payload: PayloadRef {
                 locator: serde_json::json!({ "id": id }),
