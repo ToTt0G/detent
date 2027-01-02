@@ -53,8 +53,20 @@ pub enum ResolveError {
 }
 
 fn not_found_text(missing: &[InstallItem]) -> String {
+    let what: Vec<String> = missing.iter().take(3).map(describe).collect();
+    let detail = if what.is_empty() {
+        String::new()
+    } else if missing.len() > what.len() {
+        format!(
+            " ({}, +{} more)",
+            what.join(", "),
+            missing.len() - what.len()
+        )
+    } else {
+        format!(" ({})", what.join(", "))
+    };
     let mut t = format!(
-        "{} of the requested drivers are no longer offered; scan again",
+        "{} of the requested drivers are no longer offered; scan again{detail}",
         missing.len()
     );
     if missing

@@ -257,12 +257,21 @@ impl DepotSource {
         c: &Candidate,
         cancel: &AtomicBool,
     ) -> Result<(Sha256Digest, u64), DepotError> {
-        let (id, _) = parts(c).map_err(|f| DepotError::Protocol(f.message))?;
+        let CandidateSource::Depot {
+            offer_id: id,
+            hardware_id,
+            ..
+        } = &c.source
+        else {
+            return Err(DepotError::Protocol(
+                "Not a driver from the driver server.".into(),
+            ));
+        };
         let start = Instant::now();
         loop {
             let offer = self
                 .client
-                .offer(id)?
+                .offer_for(id, Some(&c.device), Some(hardware_id))?
                 .ok_or_else(|| DepotError::NotFound("this driver".into()))?;
             if !still_matches(c, &offer) {
                 return Err(DepotError::Verification(

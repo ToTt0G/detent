@@ -317,43 +317,100 @@ impl DepotStore for TrustedDepot {
     }
 }
 
+/// Whether `offer` matches the requested depot item (`offer_id`,
+/// `hardware_id` and, when pinned, bundle SHA-256).
+fn matches_requested(item: &InstallItem, offer: &detent_depot_proto::Offer) -> bool {
+    let InstallItem::InstallDepotDriver {
+        offer_id,
+        bundle_sha256,
+        hardware_id,
+    } = item
+    else {
+        return false;
+    };
+    if offer.offer_id != offer_id.as_str() || offer.hardware_id != *hardware_id {
+        return false;
+    }
+    if let Some(want) = bundle_sha256 {
+        matches!(&offer.payload, Payload::Ready { sha256, .. }
+            if Sha256Digest::new(sha256).is_ok_and(|s| s == *want))
+    } else {
+        true
+    }
+}
+
 /// The offers for `items` that are depot items, as candidates for
-/// `devices`, asked of the depot now (blocking). An offer that is gone,
-/// unavailable, for another hardware id or with another bundle than the
-/// request named yields nothing, so the request fails as "no longer
-/// offered".
+/// `devices`, asked of the depot now (blocking).
+///
+/// Uses `POST /v1/match` with the helper's own device list first so one
+/// offer that applies to several devices (or several hardware ids, such as
+/// AMD PCI `DEV_1455` and `DEV_145A`) resolves every matching device in one
+/// request, even against older driver servers. Any requested item not
+/// returned by `/v1/match` falls back to `GET /v1/offers/{id}?hardware_id=…`.
+/// An offer that is gone, unavailable, for another hardware id or with
+/// another bundle than the request named yields nothing, so the request
+/// fails as "no longer offered".
 ///
 /// # Errors
 /// The depot could not be asked.
 pub fn lookup_blocking(
     client: &Client,
+    target: &Target,
     items: &[InstallItem],
     devices: &[Device],
 ) -> Result<Vec<Candidate>, Failure> {
+    let depot_items: Vec<&InstallItem> = items
+        .iter()
+        .filter(|i| matches!(i, InstallItem::InstallDepotDriver { .. }))
+        .collect();
+    if depot_items.is_empty() {
+        return Ok(Vec::new());
+    }
+    let facts = detent_wu::system::system_facts_blocking();
+    let inv = detent_sources::depot::inventory::build(devices, target, &facts);
+    let matched = client
+        .match_inventory(&inv)
+        .map_err(DepotError::into_failure)?;
+
     let mut out = Vec::new();
-    for item in items {
+    let mut seen = std::collections::HashSet::new();
+    let mut push_offer = |offer: &detent_depot_proto::Offer| {
+        if let Some(c) = candidate_for(offer, devices)
+            && seen.insert((c.device.clone(), c.id.clone()))
+        {
+            out.push(c);
+        }
+    };
+    let mut covered = vec![false; depot_items.len()];
+    for offer in &matched.offers {
+        for (idx, item) in depot_items.iter().enumerate() {
+            if matches_requested(item, offer) {
+                covered[idx] = true;
+                push_offer(offer);
+            }
+        }
+    }
+    for (idx, item) in depot_items.iter().enumerate() {
+        if covered[idx] {
+            continue;
+        }
         let InstallItem::InstallDepotDriver {
             offer_id,
-            bundle_sha256,
             hardware_id,
+            ..
         } = item
         else {
             continue;
         };
-        let Some(offer) = client.offer(offer_id).map_err(DepotError::into_failure)? else {
+        let Some(offer) = client
+            .offer_for(offer_id, None, Some(hardware_id))
+            .map_err(DepotError::into_failure)?
+        else {
             continue;
         };
-        if offer.offer_id != offer_id.as_str() || offer.hardware_id != *hardware_id {
-            continue;
+        if matches_requested(item, &offer) {
+            push_offer(&offer);
         }
-        if let Some(want) = bundle_sha256 {
-            let same = matches!(&offer.payload, Payload::Ready { sha256, .. }
-                if Sha256Digest::new(sha256).is_ok_and(|s| s == *want));
-            if !same {
-                continue;
-            }
-        }
-        out.extend(candidate_for(&offer, devices));
     }
     Ok(out)
 }
@@ -371,9 +428,9 @@ impl ItemLookup for TrustedDepot {
         let Some(src) = self.current() else {
             return futures::future::ready(Err(Self::none())).boxed();
         };
-        let (items, devices) = (items.to_vec(), devices.to_vec());
+        let (target, items, devices) = (self.target.clone(), items.to_vec(), devices.to_vec());
         on_thread("detent-depot-lookup", move |_| {
-            lookup_blocking(src.client(), &items, &devices)
+            lookup_blocking(src.client(), &target, &items, &devices)
         })
     }
 }
@@ -571,9 +628,10 @@ mod tests {
         })
         .unwrap();
         let client = Client::new(Endpoint::parse(&m.url()).unwrap(), Some("tok".into()));
+        let target = Target::windows_x64(26100);
         let devices = [d.clone()];
         let found = |i: &InstallItem| -> Vec<Candidate> {
-            lookup_blocking(&client, std::slice::from_ref(i), &devices)
+            lookup_blocking(&client, &target, std::slice::from_ref(i), &devices)
                 .unwrap()
                 .into_iter()
                 .filter(|c| crate::resolve::matches(i, c))
@@ -614,21 +672,75 @@ mod tests {
         assert!(found(&item("sdio:nope", None, narrow)).is_empty());
         // An offer for a device this PC doesn't have: nothing.
         assert!(
-            lookup_blocking(&client, std::slice::from_ref(&ok), &[])
+            lookup_blocking(&client, &target, std::slice::from_ref(&ok), &[])
                 .unwrap()
                 .is_empty()
         );
-        // The offer was asked by id, URL-encoded.
+        // Requests resolve through POST /v1/match (and fallback to GET /v1/offers/{id}
+        // for any item not returned by /v1/match).
         assert!(
-            m.state()
-                .requests
-                .iter()
-                .any(|r| r == "GET /v1/offers/sdio%3Aa"),
+            m.state().requests.iter().any(|r| r == "POST /v1/match"),
             "{:?}",
             m.state().requests
         );
         // A wrong token is a failure, not "not offered".
         let bad = Client::new(Endpoint::parse(&m.url()).unwrap(), Some("nope".into()));
-        assert!(lookup_blocking(&bad, &[ok], &devices).is_err());
+        assert!(lookup_blocking(&bad, &target, &[ok], &devices).is_err());
+    }
+
+    #[test]
+    fn multi_device_offers_resolve_every_matching_device_and_hwid() {
+        let mut d1 = device();
+        d1.instance_id = detent_core::ids::DeviceInstanceId::new(r"PCI\DEV_1455\1").unwrap();
+        d1.hardware_ids = vec![HardwareId::new(r"PCI\VEN_1022&DEV_1455").unwrap()];
+        let mut d2 = device();
+        d2.instance_id = detent_core::ids::DeviceInstanceId::new(r"PCI\DEV_145A\2").unwrap();
+        d2.hardware_ids = vec![HardwareId::new(r"PCI\VEN_1022&DEV_145A").unwrap()];
+        let mut d3 = device();
+        d3.instance_id = detent_core::ids::DeviceInstanceId::new(r"PCI\DEV_1452\3").unwrap();
+        d3.hardware_ids = vec![HardwareId::new(r"PCI\VEN_1022&DEV_1452").unwrap()];
+        let mut d4 = device();
+        d4.instance_id = detent_core::ids::DeviceInstanceId::new(r"PCI\DEV_1452\4").unwrap();
+        d4.hardware_ids = vec![HardwareId::new(r"PCI\VEN_1022&DEV_1452").unwrap()];
+
+        let m = MockDepot::start(MockState {
+            token: "tok".into(),
+            offers: vec![
+                offer(&d1, "catalog:amd-pci", r"PCI\VEN_1022&DEV_1455", ready(SHA)),
+                offer(&d2, "catalog:amd-pci", r"PCI\VEN_1022&DEV_145A", ready(SHA)),
+                offer(&d3, "sdio:bridge", r"PCI\VEN_1022&DEV_1452", ready(SHA)),
+                offer(&d4, "sdio:bridge", r"PCI\VEN_1022&DEV_1452", ready(SHA)),
+            ],
+            ..MockState::default()
+        })
+        .unwrap();
+        let client = Client::new(Endpoint::parse(&m.url()).unwrap(), Some("tok".into()));
+        let target = Target::windows_x64(26100);
+        let devices = [d1.clone(), d2.clone(), d3.clone(), d4.clone()];
+        let items = [
+            item("catalog:amd-pci", Some(SHA), r"PCI\VEN_1022&DEV_1455"),
+            item("catalog:amd-pci", Some(SHA), r"PCI\VEN_1022&DEV_145A"),
+            item("sdio:bridge", Some(SHA), r"PCI\VEN_1022&DEV_1452"),
+        ];
+        let found = lookup_blocking(&client, &target, &items, &devices).unwrap();
+        assert_eq!(found.len(), 4, "{found:#?}");
+        for d in [&d1, &d2, &d3, &d4] {
+            assert!(
+                found.iter().any(|c| c.device == d.instance_id),
+                "missing {}",
+                d.instance_id
+            );
+        }
+        // Single-offer lookup narrowed by hardware_id picks the second device.
+        let second = client
+            .offer_for(
+                &DepotOfferId::new("catalog:amd-pci").unwrap(),
+                None,
+                Some(&HardwareId::new(r"PCI\VEN_1022&DEV_145A").unwrap()),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(second.device, d2.instance_id);
+        assert_eq!(second.hardware_id.as_str(), r"PCI\VEN_1022&DEV_145A");
     }
 }

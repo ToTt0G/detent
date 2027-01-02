@@ -338,12 +338,26 @@ async fn updates(
     ))
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct OfferQuery {
+    device: Option<String>,
+    hardware_id: Option<String>,
+}
+
 async fn offer(
     State(st): State<AppState>,
     Subscriber(id): Subscriber,
     UrlPath(offer_id): UrlPath<String>,
+    q: Result<Query<OfferQuery>, axum::extract::rejection::QueryRejection>,
 ) -> ApiResult<Json<Offer>> {
-    Ok(Json(st.depot.offer(&id, &offer_id).await?))
+    let q = q
+        .map_err(|e| ApiFail::new(StatusCode::BAD_REQUEST, "bad_request", e.body_text()))?
+        .0;
+    Ok(Json(
+        st.depot
+            .offer_for(&id, &offer_id, q.device.as_deref(), q.hardware_id.as_deref())
+            .await?,
+    ))
 }
 
 async fn bundle(

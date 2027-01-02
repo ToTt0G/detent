@@ -154,7 +154,35 @@ impl Client {
     /// # Errors
     /// See [`DepotError`].
     pub fn offer(&self, id: &DepotOfferId) -> Result<Option<Offer>, DepotError> {
-        match self.get::<Offer>(&format!("/v1/offers/{}", path_segment(id.as_str())), "it") {
+        self.offer_for(id, None, None)
+    }
+
+    /// [`Self::offer`], optionally narrowed to one device instance and/or
+    /// matched hardware id when one offer applies to several devices on the
+    /// PC.
+    ///
+    /// # Errors
+    /// See [`DepotError`].
+    pub fn offer_for(
+        &self,
+        id: &DepotOfferId,
+        device: Option<&detent_core::ids::DeviceInstanceId>,
+        hardware_id: Option<&detent_core::ids::HardwareId>,
+    ) -> Result<Option<Offer>, DepotError> {
+        let mut path = format!("/v1/offers/{}", path_segment(id.as_str()));
+        let mut sep = '?';
+        if let Some(d) = device {
+            path.push(sep);
+            path.push_str("device=");
+            path.push_str(&path_segment(d.as_str()));
+            sep = '&';
+        }
+        if let Some(h) = hardware_id {
+            path.push(sep);
+            path.push_str("hardware_id=");
+            path.push_str(&path_segment(h.as_str()));
+        }
+        match self.get::<Offer>(&path, "it") {
             Ok(o) => Ok(Some(o)),
             Err(DepotError::NotFound(_)) => Ok(None),
             Err(e) => Err(e),
