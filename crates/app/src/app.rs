@@ -22,7 +22,7 @@ use detent_core::{
     journal::{BatchItem, ItemOutcome, Timestamp, UndoTarget},
     pipeline::ItemState,
     runner::{BatchEvent, Control},
-    source::FailureKind,
+    source::{FailureKind, ScanStep},
 };
 use detent_sources::{
     ScanEvent, Settings,
@@ -224,6 +224,18 @@ pub(crate) fn after_check(
     }
 }
 
+/// Progress of local SDIO driver-pack indexing during (or right after) a scan.
+#[derive(Debug, Clone, Copy)]
+struct PackIndexProgress {
+    done: usize,
+    total: usize,
+    bytes_done: u64,
+    bytes_total: u64,
+    background: bool,
+    started_at: f64,
+    eta_low: f64,
+}
+
 /// Focus handles of the fixed controls.
 pub(crate) struct Focus {
     pub root: FocusHandle,
@@ -347,8 +359,8 @@ pub(crate) struct DetentApp {
     control: Option<mpsc::UnboundedSender<Control>>,
     batch_task: Option<Task<()>>,
     batch_entry: Option<EntryId>,
-    /// Journal entry each installed driver was recorded in.
-    entry_of: HashMap<usize, EntryId>,
+    /// Journal entry each installed candidate was recorded in.
+    entry_of: HashMap<CandidateId, EntryId>,
     /// The driver bound before each driver was sent.
     before: HashMap<CandidateId, Option<InstalledDriver>>,
     /// Batch entries written by this app run (History undoes them in one click).
@@ -393,6 +405,13 @@ pub(crate) struct DetentApp {
     /// Offers arrived since the last evaluation.
     scan_eval_dirty: bool,
     scan_done: bool,
+    /// Active local SDIO driver-pack indexing progress (first run / refresh).
+    pack_indexing: Option<PackIndexProgress>,
+    /// True when this scan downloaded SDIO pack indexes (skip recording the
+    /// one-time first-run time into `scan-times.json`).
+    scan_did_pack_index: bool,
+    /// True when SDIO driver-pack indexing failed or only partially finished.
+    pack_index_partial_err: bool,
     pub found: usize,
     last_mode: Mode,
     app_update_armed: bool,
@@ -589,6 +608,9 @@ impl DetentApp {
             scan_late_dirty: false,
             scan_eval_dirty: false,
             scan_done: false,
+            pack_indexing: None,
+            scan_did_pack_index: false,
+            pack_index_partial_err: false,
             found: 0,
             last_mode: Mode::Idle,
             app_update_armed: false,
@@ -771,7 +793,9 @@ impl DetentApp {
             Timer::AskExpire => self.hist_ask = None,
             Timer::ScanName => self.next_scan_name(),
             Timer::ScanEta => {
-                if self.m.mode == Mode::Scanning {
+                if self.m.mode == Mode::Scanning
+                    || (self.scan_late && self.pack_indexing.is_some())
+                {
                     self.at(1.0, Timer::ScanEta);
                 }
             }
@@ -1327,7 +1351,17 @@ impl DetentApp {
         };
         self.xk = xk;
         let xpos = xk.and_then(|x| self.lab_pos.iter().find(|p| p.key == x).copied());
-        let xh = 46.0;
+        let xh = match xk {
+            Some(Key::Driver(i)) => {
+                let dr = &self.m.drivers[i];
+                let extra_line = (dr.st == St::Failed
+                    && dr.from.is_some()
+                    && !self.m.fail_summary(i).starts_with("Windows kept "))
+                    || (dr.st != St::Failed && self.m.is_skip(i) && dr.left_out.is_some());
+                if extra_line { 64.0 } else { 46.0 }
+            }
+            _ => 46.0,
+        };
         let mut want_keys: Vec<Key> = self.lab_pos.iter().map(|p| p.key).collect();
         want_keys.extend(h);
         self.labels
@@ -1395,18 +1429,28 @@ impl DetentApp {
                 .active
                 .map(|i| m.drivers[i].name.clone())
                 .unwrap_or_default(),
-            Mode::Error if n > 1 => {
+            Mode::Error => {
                 let f = m.failed();
-                f.first()
-                    .map(|&i| {
-                        let more = if f.len() > 1 {
-                            format!("\u{1}+{}", f.len() - 1)
-                        } else {
-                            String::new()
-                        };
-                        format!("{}{more}\n{}", m.drivers[i].name, m.still_words(i))
-                    })
-                    .unwrap_or_default()
+                if m.error_needs_rescan() {
+                    "Drivers changed since last scan\nScan again to refresh the list".into()
+                } else if let Some(_sf) = m.shared_start_failure() {
+                    f.first()
+                        .map(|&i| format!("Nothing installed\n{}", m.fail_summary(i)))
+                        .unwrap_or_default()
+                } else if n > 1 {
+                    f.first()
+                        .map(|&i| {
+                            let more = if f.len() > 1 {
+                                format!("\u{1}+{}", f.len() - 1)
+                            } else {
+                                String::new()
+                            };
+                            format!("{}{more}\n{}", m.drivers[i].name, m.fail_line(i))
+                        })
+                        .unwrap_or_default()
+                } else {
+                    String::new()
+                }
             }
             Mode::Restart => {
                 let r: Vec<usize> = (0..n).filter(|&i| m.drivers[i].reboot_required).collect();
@@ -1423,13 +1467,25 @@ impl DetentApp {
                 .zoom
                 .map(|z| m.group_name(z).to_owned())
                 .unwrap_or_default(),
-            // A slow source (the Update Catalog) still searching after the
-            // scan ended: its name, as during the scan.
-            Mode::Results | Mode::UpToDate | Mode::Done if self.scan_late => self
-                .scan_pending
-                .first()
-                .map(|&k| detent_sources::source_name(k).to_owned())
-                .unwrap_or_default(),
+            // Background driver-pack indexing or slow Update Catalog still
+            // searching after the scan ended.
+            Mode::Results | Mode::UpToDate | Mode::Done if self.scan_late => {
+                if self.pack_indexing.is_some() {
+                    "Indexing driver packs".into()
+                } else {
+                    self.scan_pending
+                        .first()
+                        .map(|&k| detent_sources::source_name(k).to_owned())
+                        .unwrap_or_default()
+                }
+            }
+            Mode::Results if m.pend_in(&m.scope()) == 0 && m.only_left_out(&m.scope()) => {
+                let sk = m.skip_in(&m.scope());
+                format!("Up to date, {sk} left out")
+            }
+            Mode::Results | Mode::UpToDate | Mode::Done if self.pack_index_partial_err => {
+                "Couldn\u{2019}t read some driver packs".into()
+            }
             _ => String::new(),
         }
     }
@@ -1565,22 +1621,22 @@ impl DetentApp {
             let ItemState::Done { reboot_required } = it.state else {
                 continue;
             };
-            let Some(i) = self.m.drivers.iter().position(|d| d.id() == &it.id) else {
+            let Some((i, mi)) = self.m.find_member(&it.id) else {
                 continue;
             };
-            if self.entry_of.get(&i) == Some(&entry) {
+            if self.entry_of.get(&it.id) == Some(&entry) {
                 continue;
             }
-            self.entry_of.insert(i, entry);
-            let d = &self.m.drivers[i];
+            self.entry_of.insert(it.id.clone(), entry);
+            let offer = &self.m.drivers[i].members[mi].offer;
             let item = BatchItem {
-                device: d.offer.candidate.device.clone(),
-                device_name: d.offer.device_name.clone(),
+                device: offer.candidate.device.clone(),
+                device_name: offer.device_name.clone(),
                 candidate: it.id.clone(),
                 before: self.before.get(&it.id).cloned().flatten(),
-                after: self.backend.bound(&d.offer.candidate.device),
+                after: self.backend.bound(&offer.candidate.device),
                 outcome: ItemOutcome::Installed { reboot_required },
-                extension: Some(d.offer.candidate.is_extension()),
+                extension: Some(offer.candidate.is_extension()),
             };
             self.backend.update_batch(entry, |b| {
                 b.items.push(item);
@@ -1644,6 +1700,9 @@ impl DetentApp {
         self.scan_devices.clear();
         self.scan_names.clear();
         self.scan_done = false;
+        self.pack_indexing = None;
+        self.scan_did_pack_index = false;
+        self.pack_index_partial_err = false;
         self.scan_asked = None;
         self.scan_eta.clear();
         self.scan_eta_low = f64::INFINITY;
@@ -1742,6 +1801,39 @@ impl DetentApp {
                 if self.now >= self.scan_wu_at {
                     self.scan_t += (self.scan_ceiling() - self.scan_t) * 0.12;
                 }
+                if self.now >= self.scan_wu_at && self.pack_indexing.is_some_and(|p| p.background) {
+                    self.evaluate();
+                    if self.scan_can_end() {
+                        self.finish_scan(cx);
+                    }
+                }
+            }
+            ScanMsg::Source(ScanEvent::Progress {
+                source: SourceKind::Upstream,
+                step:
+                    ScanStep::IndexingPacks {
+                        done,
+                        total,
+                        bytes_done,
+                        bytes_total,
+                    },
+                background,
+            }) => {
+                self.update_pack_indexing(done, total, bytes_done, bytes_total, background);
+                self.scan_slot_name();
+                if self.now >= self.scan_wu_at && bytes_total > 0 {
+                    #[allow(
+                        clippy::cast_precision_loss,
+                        clippy::cast_possible_truncation,
+                        reason = "a 0..=1 fraction"
+                    )]
+                    let frac = (bytes_done as f64 / bytes_total as f64) as f32;
+                    self.scan_t = self.scan_t.max((0.7 + 0.27 * frac).min(0.97));
+                }
+                if self.scan_can_end() && self.now >= self.scan_wu_at {
+                    self.evaluate();
+                    self.finish_scan(cx);
+                }
             }
             ScanMsg::Source(ScanEvent::Progress { .. }) => {}
             ScanMsg::Source(ScanEvent::Failed { source, failure }) => {
@@ -1750,13 +1842,20 @@ impl DetentApp {
                     detent_sources::source_name(source),
                     failure.message
                 );
+                if source == SourceKind::Upstream && failure.message.starts_with("SDIO packs:") {
+                    self.pack_index_partial_err = true;
+                }
                 self.scan_failed_src.push(source);
                 self.scan_failures.push((source, failure.message));
             }
             ScanMsg::Source(ScanEvent::SourceDone(k)) => {
                 self.scan_pending.retain(|&p| p != k);
+                if k == SourceKind::Upstream {
+                    self.pack_indexing = None;
+                }
                 if let Some(t0) = self.scan_asked
                     && !self.scan_failed_src.contains(&k)
+                    && !(k == SourceKind::Upstream && self.scan_did_pack_index)
                 {
                     self.scan_times.record(k, self.now - t0);
                 }
@@ -1776,12 +1875,45 @@ impl DetentApp {
             ScanMsg::Done => {
                 self.scan_done = true;
                 self.scan_pending.clear();
+                self.pack_indexing = None;
                 if self.now >= self.scan_wu_at {
                     self.evaluate();
                     self.finish_scan(cx);
                 }
             }
         }
+    }
+
+    fn update_pack_indexing(
+        &mut self,
+        done: usize,
+        total: usize,
+        bytes_done: u64,
+        bytes_total: u64,
+        background: bool,
+    ) {
+        self.scan_did_pack_index = true;
+        let started_at = self.pack_indexing.map_or(self.now, |p| p.started_at);
+        let mut eta_low = self.pack_indexing.map_or(f64::INFINITY, |p| p.eta_low);
+        let elapsed = (self.now - started_at).max(0.0);
+        if elapsed >= 2.0 && bytes_done > 0 && bytes_total > bytes_done {
+            #[allow(clippy::cast_precision_loss, reason = "byte progress estimate")]
+            let rate = bytes_done as f64 / elapsed;
+            if rate > 1.0 {
+                #[allow(clippy::cast_precision_loss, reason = "byte progress estimate")]
+                let rem = (bytes_total - bytes_done) as f64 / rate;
+                eta_low = eta_low.min(rem);
+            }
+        }
+        self.pack_indexing = Some(PackIndexProgress {
+            done,
+            total,
+            bytes_done,
+            bytes_total,
+            background,
+            started_at,
+            eta_low,
+        });
     }
 
     /// Where stage 2's progress may rise to now: 0.7 plus a share of 0.3 for
@@ -1794,25 +1926,76 @@ impl DetentApp {
         0.7 + 0.27 * share
     }
 
-    /// The scan may end once every source but the slow Update Catalog has
-    /// answered: the catalog's offers join the results as they come.
+    /// The scan may end once every fast source has answered: Update Catalog
+    /// always continues in the background, and SDIO pack indexing continues
+    /// in the background once it is the only remaining upstream AND at least
+    /// one installable driver has already been found (so a PC with 0 other
+    /// updates stays in Scanning rather than flashing "Up to date").
     fn scan_can_end(&self) -> bool {
-        self.scan_pending.iter().all(|&k| k == SourceKind::Catalog)
+        let sdio_bg = self.pack_indexing.is_some_and(|p| p.background);
+        let only_slow = self.scan_pending.iter().all(|&k| {
+            k == SourceKind::Catalog || (k == SourceKind::Upstream && sdio_bg)
+        });
+        if !only_slow {
+            return false;
+        }
+        if self.scan_pending.contains(&SourceKind::Upstream) {
+            self.m.has_installable()
+        } else {
+            true
+        }
     }
 
-    /// Stage 2's slot: the source still searching (Windows Update first).
+    /// Stage 2's slot: the source still searching (Windows Update first, or
+    /// `"Indexing driver packs"` when SDIO pack indexing is the work left).
     fn scan_slot_name(&mut self) {
         if self.m.mode != Mode::Scanning || self.now < self.scan_wu_at {
             return;
         }
-        if let Some(&k) = self.scan_pending.first() {
+        let sdio_only = self.pack_indexing.is_some()
+            && self
+                .scan_pending
+                .iter()
+                .all(|&k| matches!(k, SourceKind::Upstream | SourceKind::Catalog));
+        if sdio_only {
+            "Indexing driver packs".clone_into(&mut self.m.scan_name);
+        } else if let Some(&k) = self.scan_pending.first() {
             detent_sources::source_name(k).clone_into(&mut self.m.scan_name);
         }
     }
 
-    /// How long the scan still needs, for the line under the slot. Never
-    /// rises, and is empty once every source takes longer than usual.
+    /// How long the scan (or background pack indexing) still needs, for the
+    /// line under the slot. Never rises, and stays empty when the slot shows
+    /// a hover caption or two-line error.
     fn scan_eta_words(&mut self) -> String {
+        if self.panel.is_some()
+            || self.bead_hot
+            || self.knob_hot
+            || self.knob_focus_visible
+            || matches!(self.m.mode, Mode::Working | Mode::Error | Mode::Restart)
+        {
+            return String::new();
+        }
+        let show_pack_eta = self.pack_indexing.is_some()
+            && ((self.m.mode == Mode::Scanning
+                && self.now >= self.scan_wu_at
+                && self
+                    .scan_pending
+                    .iter()
+                    .all(|&k| matches!(k, SourceKind::Upstream | SourceKind::Catalog)))
+                || (self.scan_late
+                    && matches!(self.m.mode, Mode::Results | Mode::UpToDate | Mode::Done)));
+        if show_pack_eta
+            && let Some(p) = self.pack_indexing
+        {
+            if p.eta_low.is_finite() {
+                return scan_times::left_text(p.eta_low);
+            }
+            if p.total > 0 {
+                return format!("{} of {} packs", p.done, p.total);
+            }
+            return String::new();
+        }
         if self.m.mode != Mode::Scanning {
             return String::new();
         }
@@ -1837,12 +2020,26 @@ impl DetentApp {
         self.found = self.m.n();
     }
 
-    /// A message after the scan ended (the Update Catalog still searching).
+    /// A message after the scan ended (the Update Catalog or background
+    /// driver-pack indexing still running).
     fn on_late_scan(&mut self, msg: ScanMsg) {
         match msg {
             ScanMsg::Source(ScanEvent::Found(c)) => {
                 self.scan_found.push(*c);
                 self.scan_eval_dirty = true;
+            }
+            ScanMsg::Source(ScanEvent::Progress {
+                source: SourceKind::Upstream,
+                step:
+                    ScanStep::IndexingPacks {
+                        done,
+                        total,
+                        bytes_done,
+                        bytes_total,
+                    },
+                background,
+            }) => {
+                self.update_pack_indexing(done, total, bytes_done, bytes_total, background);
             }
             ScanMsg::Source(ScanEvent::Progress { .. }) => {}
             ScanMsg::Source(ScanEvent::Failed { source, failure }) => {
@@ -1851,15 +2048,22 @@ impl DetentApp {
                     detent_sources::source_name(source),
                     failure.message
                 );
+                if source == SourceKind::Upstream && failure.message.starts_with("SDIO packs:") {
+                    self.pack_index_partial_err = true;
+                }
             }
             ScanMsg::Source(ScanEvent::SourceDone(k)) => {
                 self.scan_pending.retain(|&p| p != k);
+                if k == SourceKind::Upstream {
+                    self.pack_indexing = None;
+                }
                 if self.scan_pending.is_empty() {
                     self.scan_late = false;
                 }
             }
             ScanMsg::Done => {
                 self.scan_pending.clear();
+                self.pack_indexing = None;
                 self.scan_late = false;
             }
             ScanMsg::Devices(_) | ScanMsg::InventoryFailed(_) => {}
@@ -1939,9 +2143,13 @@ impl DetentApp {
         if let Some(s) = &mut self.seeker {
             s.on = false;
         }
-        // Whatever is still searching (the Update Catalog) goes on.
+        // Whatever is still searching (the Update Catalog or background pack
+        // indexing) goes on.
         self.scan_late = !self.scan_done && !self.scan_pending.is_empty();
-        if self.m.n() == 0 && self.scan_failed_entirely() {
+        if self.scan_late && self.pack_indexing.is_some() {
+            self.at(1.0, Timer::ScanEta);
+        }
+        if self.m.n() == 0 && (self.scan_failed_entirely() || self.pack_index_partial_err) {
             // Nothing found and the scan couldn't really check: not "up to
             // date". One short line, Retry on the knob (SPEC Decisions).
             self.m.mode = Mode::Idle;
@@ -1952,8 +2160,13 @@ impl DetentApp {
                 .first()
                 .map(|(_, m)| m.clone())
                 .unwrap_or_default();
-            self.say(format!("Couldn\u{2019}t check for updates. {why}"));
-            self.scan_error = Some("Couldn\u{2019}t check for updates".into());
+            let short = if self.pack_index_partial_err && !self.scan_failed_entirely() {
+                "Couldn\u{2019}t read driver packs"
+            } else {
+                "Couldn\u{2019}t check for updates"
+            };
+            self.say(format!("{short}. {why}"));
+            self.scan_error = Some(short.into());
             return;
         }
         let fx = self.m.scan_end();
@@ -2235,25 +2448,36 @@ impl DetentApp {
         // The real helper journals installs itself: find each driver's entry
         // (the newest batch that installed it) there.
         let journal = (!self.backend.begin_batch_is_local()).then(|| self.backend.journal());
-        let targets: Vec<(usize, Option<UndoTarget>)> = items
+        let targets: Vec<((usize, usize), Option<UndoTarget>)> = items
             .iter()
-            .map(|&i| {
+            .flat_map(|&i| {
                 let d = &self.m.drivers[i];
-                let t = match &journal {
-                    Some(j) => journal_target(j, d.id()),
-                    None => self.entry_of.get(&i).map(|&entry| UndoTarget {
-                        entry,
-                        device: d.offer.candidate.device.clone(),
-                        device_name: d.offer.device_name.clone(),
-                        restores: self.before.get(d.id()).cloned().flatten(),
-                    }),
-                };
-                (i, t)
+                let journal_ref = &journal;
+                let entry_of = &self.entry_of;
+                let before = &self.before;
+                d.members
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, m)| m.st == St::Done)
+                    .map(move |(mi, m)| {
+                        let id = &m.offer.candidate.id;
+                        let t = match journal_ref {
+                            Some(j) => journal_target(j, id),
+                            None => entry_of.get(id).map(|&entry| UndoTarget {
+                                entry,
+                                device: m.offer.candidate.device.clone(),
+                                device_name: m.offer.device_name.clone(),
+                                restores: before.get(id).cloned().flatten(),
+                            }),
+                        };
+                        ((i, mi), t)
+                    })
+                    .collect::<Vec<_>>()
             })
             .collect();
         let backend = self.backend.clone();
         #[allow(clippy::cast_precision_loss, reason = "small counts")]
-        let step = (0.16_f64).min(0.7 / items.len().max(1) as f64);
+        let step = (0.16_f64).min(0.7 / targets.len().max(1) as f64);
         let step = self.ms(step);
         let lead = self.ms(0.3);
         let tail = self.ms(0.42);
@@ -2275,7 +2499,7 @@ impl DetentApp {
                     None => Vec::new(),
                 };
                 // Then the arcs empty one by one.
-                for (i, t) in drivers {
+                for ((i, mi), t) in drivers {
                     let r = t.and_then(|t| results.iter().find(|(d, _)| *d == t.device));
                     let ok = match r {
                         Some((_, Ok(o))) => {
@@ -2293,7 +2517,7 @@ impl DetentApp {
                         .await;
                     if this
                         .update(cx, |app, cx| {
-                            app.m.undo_one(i, ok);
+                            app.m.undo_member(i, mi, ok);
                             cx.notify();
                         })
                         .is_err()
@@ -2810,10 +3034,10 @@ impl Focusable for DetentApp {
 /// install first): consecutive drivers of one entry form one group, so each
 /// entry is one rollback request. Drivers with no target form groups of
 /// their own (`None`).
-type UndoGroup = (Option<EntryId>, Vec<(usize, Option<UndoTarget>)>);
+type UndoGroup<K> = (Option<EntryId>, Vec<(K, Option<UndoTarget>)>);
 
-fn undo_groups(targets: Vec<(usize, Option<UndoTarget>)>) -> Vec<UndoGroup> {
-    let mut out: Vec<UndoGroup> = Vec::new();
+fn undo_groups<K>(targets: Vec<(K, Option<UndoTarget>)>) -> Vec<UndoGroup<K>> {
+    let mut out: Vec<UndoGroup<K>> = Vec::new();
     for (i, t) in targets {
         let entry = t.as_ref().map(|t| t.entry);
         match out.last_mut() {

@@ -832,29 +832,61 @@ impl DetentApp {
                 );
             let mut height = 22.0;
             let mut width = name_w;
+            let mut hover_tip: Option<String> = None;
             if ex {
                 let skippable = m.ids_of(k).iter().any(|&i| m.skippable(i));
                 if let Key::Driver(i) = k {
                     let dr = &m.drivers[i];
-                    let vr_w = measure(
-                        window,
-                        dr.from.as_deref().unwrap_or("\u{2013}"),
-                        12.0,
-                        FontWeight::NORMAL,
-                    ) + 21.0
-                        + measure(window, &dr.to, 12.0, FontWeight::MEDIUM);
-                    let src_w = measure(window, dr.source, 12.0, FontWeight::NORMAL);
-                    // The prototype puts a space and an 8 px margin between
-                    // them (on the source; on the version on the left side).
-                    let gap = 8.0 + measure(window, "x x", 12.0, FontWeight::NORMAL)
-                        - measure(window, "xx", 12.0, FontWeight::NORMAL);
-                    let dv_wraps = !failed && vr_w + gap + src_w > max_w;
-                    let line2: AnyElement = if failed {
-                        div()
-                            .text_color(t.red)
-                            .child(m.still_words(i))
-                            .into_any_element()
+                    if failed {
+                        let summary = m.fail_summary(i);
+                        let fitted =
+                            geom::fit(&summary, max_w, |s| measure(window, s, 12.0, FontWeight::NORMAL));
+                        let sum_w = measure(window, &fitted, 12.0, FontWeight::NORMAL);
+                        width = width.max(sum_w);
+                        lines = lines.child(
+                            div()
+                                .mt(px(1.0))
+                                .text_size(px(12.0))
+                                .line_height(px(16.0))
+                                .font_weight(FontWeight::NORMAL)
+                                .text_color(t.red)
+                                .child(fitted),
+                        );
+                        height += 17.0;
+                        if dr.from.is_some() && !summary.starts_with("Windows kept ") {
+                            let still = m.still_words(i);
+                            let still_w = measure(window, &still, 12.0, FontWeight::NORMAL);
+                            width = width.max(still_w);
+                            lines = lines.child(
+                                div()
+                                    .mt(px(1.0))
+                                    .text_size(px(12.0))
+                                    .line_height(px(16.0))
+                                    .font_weight(FontWeight::NORMAL)
+                                    .text_color(t.mute)
+                                    .child(still),
+                            );
+                            height += 17.0;
+                        }
+                        if let Some(note) = &dr.fail_note
+                            && note != &summary
+                        {
+                            hover_tip = Some(note.clone());
+                        }
                     } else {
+                        let vr_w = measure(
+                            window,
+                            dr.from.as_deref().unwrap_or("\u{2013}"),
+                            12.0,
+                            FontWeight::NORMAL,
+                        ) + 21.0
+                            + measure(window, &dr.to, 12.0, FontWeight::MEDIUM);
+                        let src_w = measure(window, dr.source, 12.0, FontWeight::NORMAL);
+                        // The prototype puts a space and an 8 px margin between
+                        // them (on the source; on the version on the left side).
+                        let gap = 8.0 + measure(window, "x x", 12.0, FontWeight::NORMAL)
+                            - measure(window, "xx", 12.0, FontWeight::NORMAL);
+                        let dv_wraps = vr_w + gap + src_w > max_w;
                         let o = if skip { 0.7 } else { 1.0 };
                         let vr = div()
                             .flex()
@@ -876,10 +908,8 @@ impl DetentApp {
                                     .child(dr.to.clone()),
                             );
                         let src = div().opacity(o).child(dr.source);
-                        // The prototype's version and source wrap onto two
-                        // lines when they don't fit beside each other.
                         let row = div().flex().items_center();
-                        if dv_wraps {
+                        let line2: AnyElement = if dv_wraps {
                             row.flex_col()
                                 .map(|e| {
                                     if p.side == Side::Left {
@@ -893,23 +923,45 @@ impl DetentApp {
                                 .into_any_element()
                         } else {
                             row.gap(px(gap)).child(vr).child(src).into_any_element()
+                        };
+                        width = width.max(if dv_wraps {
+                            vr_w.max(src_w) + 8.0
+                        } else {
+                            vr_w + gap + src_w
+                        });
+                        lines = lines.child(
+                            div()
+                                .mt(px(1.0))
+                                .text_size(px(12.0))
+                                .line_height(px(16.0))
+                                .font_weight(FontWeight::NORMAL)
+                                .text_color(t.mute)
+                                .child(line2),
+                        );
+                        height += if dv_wraps { 33.0 } else { 17.0 };
+
+                        // Quiet one-line explanation for drivers left out by default.
+                        if skip && let Some(lo) = dr.left_out {
+                            let why = geom::fit(lo.short_reason(), max_w, |s| {
+                                measure(window, s, 12.0, FontWeight::NORMAL)
+                            });
+                            let why_w = measure(window, &why, 12.0, FontWeight::NORMAL);
+                            width = width.max(why_w);
+                            lines = lines.child(
+                                div()
+                                    .mt(px(1.0))
+                                    .text_size(px(12.0))
+                                    .line_height(px(16.0))
+                                    .font_weight(FontWeight::NORMAL)
+                                    .text_color(t.mute)
+                                    .child(why),
+                            );
+                            height += 17.0;
+                            hover_tip = Some(lo.detail_reason().to_owned());
+                        } else if dr.base_name != dr.raw_device_name {
+                            hover_tip = Some(format!("Shown in Windows as {}", dr.raw_device_name));
                         }
-                    };
-                    width = width.max(if dv_wraps {
-                        vr_w.max(src_w) + 8.0
-                    } else {
-                        vr_w + gap + src_w
-                    });
-                    lines = lines.child(
-                        div()
-                            .mt(px(1.0))
-                            .text_size(px(12.0))
-                            .line_height(px(16.0))
-                            .font_weight(FontWeight::NORMAL)
-                            .text_color(t.mute)
-                            .child(line2),
-                    );
-                    height += if dv_wraps { 33.0 } else { 17.0 };
+                    }
                 }
                 if hot && skippable && self.panel.is_none() {
                     let all = m
@@ -947,6 +999,9 @@ impl DetentApp {
                     this.activate(k, false, cx);
                     cx.stop_propagation();
                 }));
+            }
+            if let Some(tip) = hover_tip {
+                el = crate::panels::explain_text(el, SharedString::from(tip), &t);
             }
             out.push(el.child(lines).into_any_element());
         }

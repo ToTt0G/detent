@@ -283,8 +283,18 @@ impl DetentApp {
                 d.st = St::Failed;
                 d.failures = 1;
                 d.failure_action = Some(FailureAction::Retry);
+                d.fail_stage = Some(detent_core::pipeline::Stage::Install);
+                if let Some(m) = d.members.first_mut() {
+                    m.st = St::Failed;
+                    m.failures = 1;
+                    m.failure_action = Some(FailureAction::Retry);
+                    m.fail_stage = Some(detent_core::pipeline::Stage::Install);
+                }
                 if flaky != gpu {
                     self.m.drivers[gpu].reboot_required = true;
+                    if let Some(m) = self.m.drivers[gpu].members.first_mut() {
+                        m.reboot_required = true;
+                    }
                     self.m.needs_restart = true;
                 }
                 self.m.stage_sent(flaky);
@@ -322,9 +332,19 @@ impl DetentApp {
         d.dl = dl;
         d.fill = fill;
         d.st = st;
-        if st == St::Pend && fill > 0.0 {
+        let installing_since = (st == St::Pend && fill > 0.0)
+            .then_some(self.now - f64::from(fill) * d.install_secs);
+        if installing_since.is_some() {
             // An install in progress: keep its fill where the still puts it.
-            d.installing_since = Some(self.now - f64::from(fill) * d.install_secs);
+            d.installing_since = installing_since;
+        }
+        for m in &mut d.members {
+            m.dl = dl;
+            m.fill = fill;
+            m.st = st;
+            if installing_since.is_some() {
+                m.installing_since = installing_since;
+            }
         }
     }
 
