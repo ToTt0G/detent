@@ -434,9 +434,11 @@ pub struct UpdateJson {
     pub upstream: Option<String>,
     pub signer: SignerJson,
     pub reason: OfferReasonJson,
-    /// The source says a restart is likely.
+    /// A restart is likely (the source says so, or the driver is Display,
+    /// boot-critical storage, or firmware).
     pub reboot_likely: bool,
-    /// Part of `install --all` (firmware never is).
+    /// Part of `install --all` (firmware and software-wrapping packages are
+    /// left out unless named).
     pub in_install_all: bool,
 }
 
@@ -470,8 +472,8 @@ impl From<&OfferedUpdate> for UpdateJson {
             },
             signer: c.signer.into(),
             reason: o.reason.into(),
-            reboot_likely: c.reboot_likely,
-            in_install_all: o.tier != Tier::Firmware,
+            reboot_likely: o.reboot_likely(),
+            in_install_all: o.left_out().is_none(),
         }
     }
 }
@@ -511,6 +513,7 @@ impl NotOfferedJson {
             RejectReason::NotNewer => ("not_newer", None),
             RejectReason::StorageFromPack => ("storage_from_pack", None),
             RejectReason::PackForWorkingDevice => ("pack_for_working_device", None),
+            RejectReason::NameOnly => ("name_only", None),
         };
         Self {
             id: id.to_string(),
@@ -924,6 +927,9 @@ pub enum ExclusionJson {
     Skipped,
     /// Firmware is installed only when named explicitly.
     FirmwareNeedsExplicitChoice,
+    /// Wraps Windows' inbox driver only to add vendor software; installed
+    /// only when named explicitly.
+    AddsSoftware,
     NotSelected,
 }
 
@@ -932,6 +938,7 @@ impl From<Exclusion> for ExclusionJson {
         match e {
             Exclusion::Skipped => Self::Skipped,
             Exclusion::FirmwareNeedsExplicitChoice => Self::FirmwareNeedsExplicitChoice,
+            Exclusion::AddsSoftware => Self::AddsSoftware,
             Exclusion::NotSelected => Self::NotSelected,
         }
     }

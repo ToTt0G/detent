@@ -341,6 +341,8 @@ fn offers(json: &str, store: bool) -> Result<Vec<IndexedOffer>, SourceError> {
                             title: p.name.clone(),
                             model_titles: Default::default(),
                             firmware: false,
+                            effect: Default::default(),
+                            name_only_ids: Default::default(),
                             score_hint: None,
                             payload: PayloadRef {
                                 locator,

@@ -67,6 +67,8 @@ fn offer(upstream: UpstreamKind, id: &str, hwid: &str) -> IndexedOffer {
         title: format!("{id} driver"),
         model_titles: Default::default(),
         firmware: false,
+        effect: Default::default(),
+        name_only_ids: Default::default(),
         score_hint: None,
         payload: PayloadRef {
             locator: serde_json::json!({}),

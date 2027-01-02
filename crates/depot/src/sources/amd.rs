@@ -221,6 +221,8 @@ fn channel_offers(channel: &str, json: &str) -> Result<Vec<IndexedOffer>, Source
                 .to_owned(),
             model_titles: Default::default(),
             firmware: false,
+            effect: Default::default(),
+            name_only_ids: Default::default(),
             score_hint: None,
             payload: PayloadRef {
                 locator: serde_json::json!({ "url": url }),

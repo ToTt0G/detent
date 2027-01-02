@@ -82,6 +82,7 @@ use crate::{
     device::{
         Candidate, CandidateSource, Device, InstalledDriver, MatchRank, SignerClass, SourceKind,
     },
+    effect::{LeftOut, PackageEffect, is_placeholder_device_name},
     ids::{CandidateId, DeviceInstanceId, HardwareId},
     version::{DriverDate, DriverVersion},
 };
@@ -153,6 +154,8 @@ pub enum RejectReason {
     StorageFromPack,
     /// Driver packs are offered for missing / problem devices only (default).
     PackForWorkingDevice,
+    /// Name-only (null) INF on a device that already has a working driver.
+    NameOnly,
 }
 
 /// Verdict for one candidate.
@@ -274,6 +277,9 @@ pub fn evaluate(
     }
     if from_pack && !options.packs_for_working_devices {
         return Err(RejectReason::PackForWorkingDevice);
+    }
+    if candidate.effect == PackageEffect::NameOnly {
+        return Err(RejectReason::NameOnly);
     }
     match &device.installed {
         Some(installed) => rank_on(device, installed, candidate),
@@ -491,6 +497,58 @@ pub struct OfferedUpdate {
     pub reason: OfferReason,
 }
 
+impl OfferedUpdate {
+    /// Why this offer is left out of "Install all" by default, if it is.
+    /// Explicit choices (`Selection::Only`, or clicking Include in the UI)
+    /// can still install it.
+    #[must_use]
+    pub fn left_out(&self) -> Option<LeftOut> {
+        if self.tier == Tier::Firmware {
+            Some(LeftOut::Firmware)
+        } else if self.candidate.effect == PackageEffect::InboxWrapper
+            && self.reason != OfferReason::MissingDriver
+        {
+            Some(LeftOut::AddsSoftware)
+        } else {
+            None
+        }
+    }
+
+    /// Best human-facing name for this offer: the package's per-model title
+    /// when replacing a generic inbox driver or filling a placeholder
+    /// unknown-device name from a per-model source (SDIO or local packs),
+    /// otherwise Windows' own device name (`device_name`).
+    #[must_use]
+    pub fn display_name(&self) -> &str {
+        let has_model_title = match &self.candidate.source {
+            CandidateSource::Pack { .. } => true,
+            CandidateSource::Depot { upstream, .. }
+            | CandidateSource::Upstream { upstream, .. } => upstream == "sdio",
+            _ => false,
+        };
+        let prefer_title = has_model_title
+            && (self.reason == OfferReason::ReplacesGeneric
+                || (self.reason == OfferReason::MissingDriver
+                    && is_placeholder_device_name(self.device_name.as_str())));
+        let title = self.candidate.title.as_str().trim();
+        if prefer_title && !title.is_empty() {
+            title
+        } else {
+            self.device_name.as_str()
+        }
+    }
+
+    /// Whether installing this offer is likely to require a restart (the
+    /// source's own flag, plus Display drivers, boot-critical storage, and
+    /// firmware).
+    #[must_use]
+    pub fn reboot_likely(&self) -> bool {
+        self.candidate.reboot_likely
+            || self.category == Category::Display
+            || matches!(self.tier, Tier::BootCriticalStorage | Tier::Firmware)
+    }
+}
+
 /// Result of evaluating every candidate from a scan.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Evaluation {
@@ -669,6 +727,7 @@ mod tests {
             class_guid: None::<ClassGuid>,
             title: UntrustedText::new("Contoso - Display - 1.0"),
             reboot_likely: false,
+            effect: PackageEffect::Unknown,
         }
     }
 
@@ -1093,6 +1152,7 @@ mod tests {
             class_guid: None,
             title: UntrustedText::new("offer"),
             reboot_likely: false,
+            effect: PackageEffect::Unknown,
         }
     }
 
@@ -1697,5 +1757,126 @@ mod tests {
                 "vulnerable compatible class".into()
             ))
         );
+    }
+
+    #[test]
+    fn name_only_rejected_on_working_device_kept_when_missing_driver() {
+        let working = device("System", Some(installed("2020-01-01", "1.0", W)));
+        let mut null_cand = wu(Some("2026-07-08"), Some("2.0.0.29"), W);
+        null_cand.effect = PackageEffect::NameOnly;
+        assert_eq!(
+            evaluate(
+                &working,
+                &null_cand,
+                &Blocklist::default(),
+                PolicyOptions::default()
+            ),
+            Err(RejectReason::NameOnly)
+        );
+
+        let missing = device("System", None);
+        assert_eq!(
+            evaluate(
+                &missing,
+                &null_cand,
+                &Blocklist::default(),
+                PolicyOptions::default()
+            ),
+            Ok(OfferReason::MissingDriver)
+        );
+    }
+
+    #[test]
+    fn inbox_wrapper_left_out_on_working_device_not_on_missing() {
+        let working = device(
+            "HIDClass",
+            Some(installed("2006-06-21", "10.0.26100.1", SignerClass::Inbox)),
+        );
+        let mut wrap = wu(Some("2018-10-31"), Some("1.0.29"), W);
+        wrap.effect = PackageEffect::InboxWrapper;
+        wrap.match_rank = Some(MatchRank::HardwareId(0));
+        let ev = evaluate_all(
+            &[working],
+            [wrap.clone()],
+            &Blocklist::default(),
+            PolicyOptions::default(),
+        );
+        assert_eq!(ev.offered.len(), 1);
+        assert_eq!(ev.offered[0].left_out(), Some(LeftOut::AddsSoftware));
+
+        let missing = device("HIDClass", None);
+        let ev = evaluate_all(
+            &[missing],
+            [wrap],
+            &Blocklist::default(),
+            PolicyOptions::default(),
+        );
+        assert_eq!(ev.offered.len(), 1);
+        assert_eq!(ev.offered[0].left_out(), None);
+    }
+
+    #[test]
+    fn display_name_prefers_model_title_for_generic_or_placeholder() {
+        let mut c = wu(Some("2025-01-01"), Some("1.0.29"), W);
+        c.source = CandidateSource::Depot {
+            upstream: "sdio".into(),
+            offer_id: DepotOfferId::new("sdio:DP_Misc.7z/Corsair/Corsair.inf").unwrap(),
+            hardware_id: HardwareId::new(r"USB\VID_1B1C&PID_0C0B").unwrap(),
+        };
+        c.title = UntrustedText::new("Corsair Lighting Node PRO");
+
+        let mut o = OfferedUpdate {
+            candidate: c.clone(),
+            device_name: UntrustedText::new("USB Input Device"),
+            installed_version: None,
+            category: Category::Input,
+            tier: Tier::Normal,
+            reason: OfferReason::ReplacesGeneric,
+        };
+        assert_eq!(o.display_name(), "Corsair Lighting Node PRO");
+
+        // Normal newer update keeps Windows' device name.
+        o.reason = OfferReason::Newer;
+        assert_eq!(o.display_name(), "USB Input Device");
+
+        // Missing driver with placeholder name uses per-model title.
+        o.reason = OfferReason::MissingDriver;
+        o.device_name = UntrustedText::new("PCI Device");
+        assert_eq!(o.display_name(), "Corsair Lighting Node PRO");
+
+        // Missing driver with real name keeps Windows' name.
+        o.device_name = UntrustedText::new("Realtek Gaming 2.5GbE Family Controller");
+        assert_eq!(o.display_name(), "Realtek Gaming 2.5GbE Family Controller");
+
+        // Non-SDIO source (e.g. Catalog) keeps Windows' name even on ReplacesGeneric.
+        o.reason = OfferReason::ReplacesGeneric;
+        o.device_name = UntrustedText::new("USB Input Device");
+        o.candidate.source = CandidateSource::Depot {
+            upstream: "catalog".into(),
+            offer_id: DepotOfferId::new("catalog:abc").unwrap(),
+            hardware_id: HardwareId::new(r"USB\VID_1B1C&PID_0C0B").unwrap(),
+        };
+        assert_eq!(o.display_name(), "USB Input Device");
+    }
+
+    #[test]
+    fn reboot_likely_includes_display_storage_and_firmware() {
+        let make = |category, tier, flag| OfferedUpdate {
+            candidate: {
+                let mut c = wu(Some("2025-01-01"), Some("2.0"), W);
+                c.reboot_likely = flag;
+                c
+            },
+            device_name: UntrustedText::new("Dev"),
+            installed_version: None,
+            category,
+            tier,
+            reason: OfferReason::Newer,
+        };
+        assert!(make(Category::Display, Tier::Normal, false).reboot_likely());
+        assert!(make(Category::Storage, Tier::BootCriticalStorage, false).reboot_likely());
+        assert!(make(Category::System, Tier::Firmware, false).reboot_likely());
+        assert!(make(Category::Audio, Tier::Normal, true).reboot_likely());
+        assert!(!make(Category::Audio, Tier::Normal, false).reboot_likely());
     }
 }

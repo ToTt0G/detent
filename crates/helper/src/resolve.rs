@@ -128,6 +128,9 @@ pub fn reject_text(r: &RejectReason) -> String {
         RejectReason::PackForWorkingDevice => {
             "driver packs are used only for devices without a working driver".into()
         }
+        RejectReason::NameOnly => {
+            "it only renames the device; the current driver already works".into()
+        }
     }
 }
 

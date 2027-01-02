@@ -357,6 +357,10 @@ impl UpstreamIntake {
                     class_guid: pkg.class_guid.clone(),
                     title: UntrustedText::new(&title),
                     reboot_likely: false,
+                    effect: detent_core::effect::known_effect(
+                        offer_id.as_str(),
+                        pkg.provider.as_deref(),
+                    ),
                 });
             }
         }

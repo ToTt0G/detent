@@ -343,6 +343,7 @@ fn candidate(device: &Device, offer: &IndexedOffer, hwid: &HardwareId) -> Option
         class_guid: offer.class_guid.clone(),
         title: UntrustedText::new(offer.title_for(hwid)),
         reboot_likely: false,
+        effect: offer.effect_for(hwid),
     })
 }
 

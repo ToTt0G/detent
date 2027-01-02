@@ -222,6 +222,8 @@ fn descriptor_offer(xml: &str, url: &str) -> Result<Option<IndexedOffer>, Source
         title: format!("{title} {version_text}"),
         model_titles: Default::default(),
         firmware,
+        effect: Default::default(),
+        name_only_ids: Default::default(),
         score_hint: None,
         payload: PayloadRef {
             locator: serde_json::json!({

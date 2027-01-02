@@ -114,6 +114,11 @@ pub fn candidate_for(offer: &Offer, devices: &[Device]) -> Option<Candidate> {
         .as_deref()
         .map(|p| UntrustedText::new(p).as_str().to_owned())
         .filter(|p| !p.is_empty());
+    let effect = if !offer.effect.is_unknown() {
+        offer.effect
+    } else {
+        detent_core::effect::known_effect(&offer.offer_id, provider.as_deref())
+    };
     Some(Candidate {
         id: source.candidate_id(),
         device: offer.device.clone(),
@@ -127,6 +132,7 @@ pub fn candidate_for(offer: &Offer, devices: &[Device]) -> Option<Candidate> {
         class_guid: offer.class_guid.clone(),
         title: UntrustedText::new(&offer.title),
         reboot_likely: false,
+        effect,
     })
 }
 

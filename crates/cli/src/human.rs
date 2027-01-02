@@ -229,8 +229,10 @@ pub fn updates(d: &UpdatesData) -> String {
         let change = change(u.reason, u.installed_version.as_ref(), u.version.as_deref());
         let note = if u.in_install_all {
             ""
-        } else {
+        } else if u.tier == crate::views::TierJson::Firmware {
             "  firmware, install by id"
+        } else {
+            "  adds software, install by id"
         };
         let _ = writeln!(
             out,
@@ -307,6 +309,12 @@ pub fn plan(d: &PlanData) -> String {
             ExclusionJson::Skipped => "skipped by --skip or --category".to_owned(),
             ExclusionJson::FirmwareNeedsExplicitChoice => {
                 format!("firmware, install by id: {}", clean(&x.id))
+            }
+            ExclusionJson::AddsSoftware => {
+                format!(
+                    "adds software, not a newer driver; install by id: {}",
+                    clean(&x.id)
+                )
             }
             ExclusionJson::NotSelected => {
                 not_chosen += 1;

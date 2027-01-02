@@ -206,6 +206,8 @@ fn offers(answers: &[Answer], size_of: &dyn Fn(&str) -> Option<u64>) -> Vec<Inde
                 title: format!("{} {}", d.name, d.version),
                 model_titles: Default::default(),
                 firmware: false,
+                effect: Default::default(),
+                name_only_ids: Default::default(),
                 score_hint: None,
                 payload: PayloadRef {
                     locator: serde_json::json!({

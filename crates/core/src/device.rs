@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     category::{self, Category},
+    effect::PackageEffect,
     ids::{
         CandidateId, ClassGuid, DepotOfferId, DeviceInstanceId, HardwareId, ManifestId,
         Sha256Digest, UpdateId,
@@ -326,6 +327,10 @@ pub struct Candidate {
     pub title: UntrustedText,
     /// Whether the source says a restart is likely.
     pub reboot_likely: bool,
+    /// What the package installs, when known (a real driver, a name-only
+    /// stub, or an inbox-delegating software wrapper).
+    #[serde(default, skip_serializing_if = "PackageEffect::is_unknown")]
+    pub effect: PackageEffect,
 }
 
 impl Candidate {

@@ -52,6 +52,7 @@ fn candidate() -> Candidate {
         class_guid: None,
         title: UntrustedText::new("Realtek audio"),
         reboot_likely: false,
+        effect: detent_core::PackageEffect::Unknown,
     }
 }
 

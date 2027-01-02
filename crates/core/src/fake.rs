@@ -212,6 +212,7 @@ impl FakeScenario {
                 s.to.0
             )),
             reboot_likely: s.reboot,
+            effect: crate::effect::PackageEffect::Unknown,
         };
         self.install_secs.insert(c.id.clone(), s.install_secs);
         if s.flaky {

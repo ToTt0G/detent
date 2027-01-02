@@ -382,6 +382,8 @@ fn listing(json: &str, slug: &str, osid: u32) -> Result<Listing, SourceError> {
                     .collect(),
                 model_titles: Default::default(),
                 firmware: false,
+                effect: Default::default(),
+                name_only_ids: Default::default(),
                 score_hint: None,
                 payload: PayloadRef {
                     locator: serde_json::json!({
@@ -425,6 +427,8 @@ fn content_offers(slug: &str, pkg: &ContentPackage, infs: &[InfRecord]) -> Vec<I
                 title: r.title.clone(),
                 model_titles: Default::default(),
                 firmware: r.firmware,
+                effect: Default::default(),
+                name_only_ids: Default::default(),
                 score_hint: None,
                 payload: PayloadRef {
                     locator: serde_json::json!({

@@ -333,6 +333,8 @@ fn component_offers(comp: Node<'_, '_>) -> Vec<IndexedOffer> {
                 title: format!("{name} {vendor_version} ({dell_version})"),
                 model_titles: Default::default(),
                 firmware,
+                effect: Default::default(),
+                name_only_ids: Default::default(),
                 score_hint: None,
                 payload: PayloadRef {
                     locator: serde_json::json!({

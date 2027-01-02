@@ -696,6 +696,257 @@ pub fn is_published_inf(name: &str) -> bool {
         && l[3..l.len() - 4].bytes().all(|b| b.is_ascii_digit())
 }
 
+/// Classifies what `inf` actually installs by inspecting every model's
+/// install sections (`AddService`, `CopyFiles`, `AddReg`, `Include`/`Needs`,
+/// `.CoInstallers`, `.Software`).
+///
+/// Conservative on purpose: returns a non-`Unknown` effect only when every
+/// model in `[Manufacturer]` agrees and nothing is ambiguous. Mixed or
+/// unreadable INFs return [`PackageEffect::Unknown`] (treated as a real
+/// driver).
+#[must_use]
+pub fn package_effect(inf: &Inf) -> detent_core::PackageEffect {
+    use std::collections::HashSet;
+    use detent_core::PackageEffect;
+
+    // Collect every Models section named by `[Manufacturer]`.
+    let mut model_sections: Vec<String> = Vec::new();
+    for line in inf.section("Manufacturer") {
+        let Some(base) = line.values.first().map(|v| inf.substitute(v)) else {
+            continue;
+        };
+        let base = base.trim();
+        if base.is_empty() {
+            continue;
+        }
+        if line.values.len() <= 1 {
+            model_sections.push(base.to_owned());
+        } else {
+            for dec in &line.values[1..] {
+                let dec = inf.substitute(dec);
+                let dec = dec.trim();
+                if dec.is_empty() {
+                    model_sections.push(base.to_owned());
+                } else {
+                    model_sections.push(format!("{base}.{dec}"));
+                }
+            }
+        }
+    }
+    if model_sections.is_empty() {
+        return PackageEffect::Unknown;
+    }
+
+    // Collect distinct install section names referenced by models.
+    let mut installs: Vec<String> = Vec::new();
+    let mut seen_installs: HashSet<String> = HashSet::new();
+    for ms in &model_sections {
+        for line in inf.section(ms) {
+            let Some(sec) = line.values.first().map(|v| inf.substitute(v)) else {
+                continue;
+            };
+            let sec = sec.trim();
+            if !sec.is_empty() && seen_installs.insert(sec.to_ascii_lowercase()) {
+                installs.push(sec.to_owned());
+            }
+        }
+    }
+    if installs.is_empty() {
+        return PackageEffect::Unknown;
+    }
+
+    // Classify each install section (checking the section itself and any
+    // `.NT` / `.NTamd64` / `.NTx86` / `.NTarm64` variants present in `inf`).
+    let mut overall: Option<PackageEffect> = None;
+    for base in &installs {
+        let eff = classify_install_section(inf, base);
+        if eff == PackageEffect::Unknown {
+            return PackageEffect::Unknown;
+        }
+        match overall {
+            None => overall = Some(eff),
+            Some(prev) if prev == eff => {}
+            Some(_) => return PackageEffect::Unknown,
+        }
+    }
+    overall.unwrap_or(PackageEffect::Unknown)
+}
+
+/// Windows inbox INF names commonly delegated to by thin vendor wrappers
+/// (`Include = input.inf`, `Needs = HID_Inst.NT`, etc.).
+const INBOX_INFS: [&str; 12] = [
+    "input.inf",
+    "machine.inf",
+    "msmouse.inf",
+    "keyboard.inf",
+    "hidserv.inf",
+    "usb.inf",
+    "usbport.inf",
+    "wdmaudio.inf",
+    "wdma_usb.inf",
+    "hdaudio.inf",
+    "monitor.inf",
+    "bth.inf",
+];
+
+fn classify_install_section(inf: &Inf, base: &str) -> detent_core::PackageEffect {
+    use detent_core::PackageEffect;
+
+    let base_lc = base.to_ascii_lowercase();
+    let mut variants: Vec<String> = Vec::new();
+    for (name, _) in &inf.sections {
+        let n_lc = name.to_ascii_lowercase();
+        let stem = n_lc
+            .strip_suffix(".services")
+            .or_else(|| n_lc.strip_suffix(".coinstallers"))
+            .or_else(|| n_lc.strip_suffix(".software"))
+            .unwrap_or(&n_lc);
+        let is_variant = stem == base_lc
+            || stem
+                .strip_prefix(&base_lc)
+                .is_some_and(|rest| matches!(rest, ".nt" | ".ntamd64" | ".ntx86" | ".ntarm64"));
+        if is_variant && !variants.iter().any(|v| v == stem) {
+            variants.push(stem.to_owned());
+        }
+    }
+    if variants.is_empty() {
+        return PackageEffect::Unknown;
+    }
+
+    let mut has_real_service = false;
+    let mut has_null_service = false;
+    let mut has_sys_copy = false;
+    let mut has_non_sys_copy = false;
+    let mut has_non_empty_addreg = false;
+    let mut delegates_to_inbox = false;
+    let mut needs_no_drv = false;
+    let mut has_coinstaller_or_software = false;
+
+    for sec in &variants {
+        for line in inf.section(sec) {
+            let Some(k) = line.key.as_deref() else {
+                continue;
+            };
+            let kl = k.to_ascii_lowercase();
+            match kl.as_str() {
+                "include" => {
+                    for v in &line.values {
+                        let f = inf.substitute(v).trim().to_ascii_lowercase();
+                        if INBOX_INFS.contains(&f.as_str()) {
+                            delegates_to_inbox = true;
+                        }
+                    }
+                }
+                "needs" => {
+                    for v in &line.values {
+                        let n = inf.substitute(v).trim().to_ascii_lowercase();
+                        if n == "no_drv" || n.starts_with("no_drv.") {
+                            needs_no_drv = true;
+                        }
+                    }
+                }
+                "copyfiles" => {
+                    for v in &line.values {
+                        let target = inf.substitute(v).trim().to_owned();
+                        if let Some(single) = target.strip_prefix('@') {
+                            let s = single.trim().to_ascii_lowercase();
+                            if s.ends_with(".sys") {
+                                has_sys_copy = true;
+                            } else if !s.is_empty() {
+                                has_non_sys_copy = true;
+                            }
+                        } else if !target.is_empty() {
+                            for cf in inf.section(&target) {
+                                let name = cf
+                                    .key
+                                    .as_deref()
+                                    .or_else(|| cf.values.first().map(String::as_str))
+                                    .map(|s| inf.substitute(s).trim().to_ascii_lowercase())
+                                    .unwrap_or_default();
+                                if name.ends_with(".sys") {
+                                    has_sys_copy = true;
+                                } else if !name.is_empty() {
+                                    has_non_sys_copy = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                "addreg" => {
+                    for v in &line.values {
+                        let target = inf.substitute(v).trim().to_owned();
+                        if !target.is_empty() && inf.section(&target).next().is_some() {
+                            has_non_empty_addreg = true;
+                        }
+                    }
+                }
+                "addsoftware" => {
+                    has_coinstaller_or_software = true;
+                }
+                _ => {}
+            }
+        }
+
+        // Check `<sec>.Services`.
+        let svc_sec = format!("{sec}.Services");
+        for line in inf.section(&svc_sec) {
+            if line
+                .key
+                .as_deref()
+                .is_some_and(|k| k.eq_ignore_ascii_case("AddService"))
+            {
+                let name = line
+                    .values
+                    .first()
+                    .map(|v| inf.substitute(v))
+                    .unwrap_or_default();
+                if name.trim().is_empty() {
+                    has_null_service = true;
+                } else {
+                    has_real_service = true;
+                }
+            }
+            if line
+                .key
+                .as_deref()
+                .is_some_and(|k| k.eq_ignore_ascii_case("Needs"))
+            {
+                for v in &line.values {
+                    let n = inf.substitute(v).trim().to_ascii_lowercase();
+                    if n == "no_drv.services" || n.starts_with("no_drv.") {
+                        needs_no_drv = true;
+                    }
+                }
+            }
+        }
+
+        // Check `<sec>.CoInstallers` and `<sec>.Software`.
+        if inf.section(&format!("{sec}.CoInstallers")).next().is_some()
+            || inf.section(&format!("{sec}.Software")).next().is_some()
+        {
+            has_coinstaller_or_software = true;
+        }
+    }
+
+    if has_real_service || has_sys_copy {
+        return PackageEffect::Driver;
+    }
+    if delegates_to_inbox && (has_coinstaller_or_software || has_non_sys_copy) {
+        return PackageEffect::InboxWrapper;
+    }
+    if (has_null_service || needs_no_drv)
+        && !has_non_sys_copy
+        && !has_non_empty_addreg
+        && !has_coinstaller_or_software
+    {
+        return PackageEffect::NameOnly;
+    }
+    if has_non_empty_addreg || has_non_sys_copy {
+        return PackageEffect::Driver;
+    }
+    PackageEffect::Unknown
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
@@ -1076,5 +1327,69 @@ D   = "GeForce"
         ] {
             assert!(!super::is_published_inf(bad), "{bad}");
         }
+    }
+
+    #[test]
+    fn package_effect_classifies_null_wrapper_driver_and_mixed_infs() {
+        use detent_core::PackageEffect;
+
+        // AMDInterface.inf style: commented-out AddReg, empty AddService.
+        let amd_null = Inf::parse(
+            "[Version]\nClass=System\n\
+             [Manufacturer]\n%AMD%=AMD,NTamd64.10.0...20348\n\
+             [AMD.NTamd64.10.0...20348]\n%Dev%=AMDPCI64,PCI\\VEN_1022&DEV_1452\n\
+             [AMDPCI64]\nAddReg=Install.AddReg\n\
+             [Install.AddReg]\n; commented out\n\
+             [AMDPCI64.Services]\nAddService = , 0x00000002\n",
+        );
+        assert_eq!(package_effect(&amd_null), PackageEffect::NameOnly);
+
+        // CorsairHIDCoInstaller.inf style: delegates to input.inf + CoInstaller + EXE.
+        let corsair = Inf::parse(
+            "[Version]\nClass=HIDClass\n\
+             [Manufacturer]\n%C%=Corsair,NTamd64\n\
+             [Corsair.NTamd64]\n%Dev%=DevInstall,USB\\VID_1B1C&PID_0C0B\n\
+             [DevInstall.NTamd64]\nInclude=input.inf\nNeeds=HID_Inst.NT\nCopyFiles=PromptCopy\n\
+             [PromptCopy]\nCUEInstallPrompt.exe\n\
+             [DevInstall.NTamd64.Services]\nInclude=input.inf\nNeeds=HID_Inst.NT.Services\n\
+             [DevInstall.NTamd64.CoInstallers]\nAddReg=CoAddReg\n\
+             [CoAddReg]\nHKR,,CoInstallers32,0x00010000,\"CorsairHIDCoInstaller64.dll,CorsairHIDCoInstaller\"\n",
+        );
+        assert_eq!(package_effect(&corsair), PackageEffect::InboxWrapper);
+
+        // Real kernel driver (AMDPCIDev.inf style).
+        let real = Inf::parse(
+            "[Version]\nClass=System\n\
+             [Manufacturer]\n%AMD%=AMD,NTamd64\n\
+             [AMD.NTamd64]\n%Dev%=AMDPCIDev_Inst,PCI\\VEN_1022&DEV_1455\n\
+             [AMDPCIDev_Inst.NTamd64]\nCopyFiles=Copy\n\
+             [Copy]\nAMDPCIDev.sys\n\
+             [AMDPCIDev_Inst.NTamd64.Services]\nAddService=AMDPCIDev,0x00000002,Svc\n",
+        );
+        assert_eq!(package_effect(&real), PackageEffect::Driver);
+
+        // Monitor / EDID INF with real AddReg entries: NOT NameOnly.
+        let monitor = Inf::parse(
+            "[Version]\nClass=Monitor\n\
+             [Manufacturer]\n%M%=Mon,NTamd64\n\
+             [Mon.NTamd64]\n%Dev%=MonInst,MONITOR\\DEL4000\n\
+             [MonInst]\nAddReg=Mon.AddReg\n\
+             [Mon.AddReg]\nHKR,\"MODES\\2560,1440\",Mode1,,\"30-90,50-75,+,+\"\n\
+             [MonInst.Services]\nAddService = , 0x00000002\n",
+        );
+        assert_eq!(package_effect(&monitor), PackageEffect::Driver);
+
+        // Mixed INF (one null model, one real driver model): Unknown (fail safe).
+        let mixed = Inf::parse(
+            "[Version]\nClass=System\n\
+             [Manufacturer]\n%M%=M,NTamd64\n\
+             [M.NTamd64]\n%A%=NullSec,PCI\\VEN_1&DEV_1\n%B%=RealSec,PCI\\VEN_1&DEV_2\n\
+             [NullSec.Services]\nAddService = , 0x00000002\n\
+             [RealSec.Services]\nAddService = RealSvc, 0x00000002, Svc\n",
+        );
+        assert_eq!(package_effect(&mixed), PackageEffect::Unknown);
+
+        // Empty/malformed INF: Unknown.
+        assert_eq!(package_effect(&Inf::parse("[Version]\n")), PackageEffect::Unknown);
     }
 }

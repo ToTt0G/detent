@@ -362,6 +362,9 @@ fn apply_cached_facts(dir: &Path, offers: &mut [IndexedOffer]) {
                 .map(|p| UntrustedText::new(p).as_str().to_owned())
                 .filter(|p| !p.is_empty());
         }
+        if o.effect.is_unknown() && !entry.facts.effect.is_unknown() {
+            o.effect = entry.facts.effect;
+        }
     }
 }
 
@@ -467,6 +470,7 @@ fn candidate(
         class_guid: offer.class_guid.clone(),
         title: UntrustedText::new(offer.title_for(hwid)),
         reboot_likely: false,
+        effect: offer.effect_for(hwid),
     })
 }
 

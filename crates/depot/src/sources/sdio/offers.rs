@@ -202,6 +202,8 @@ pub fn offer_for(pack: &CatalogPack, info_hash: &str, inf: &ListedInf) -> Option
     let mut score: Option<u32> = None;
     // Each id's model title, in INF order (an id's first model wins).
     let mut first_models: Vec<(HardwareId, String)> = Vec::new();
+    // Track per-id whether every usable model line uses a null install section.
+    let mut all_null_by_id: BTreeMap<HardwareId, bool> = BTreeMap::new();
     for h in &inf.hwids {
         let Some((arch, build)) = decoration_range(&h.decoration) else {
             continue;
@@ -221,6 +223,11 @@ pub fn offer_for(pack: &CatalogPack, info_hash: &str, inf: &ListedInf) -> Option
             let min = ranges.entry(a).or_insert(build);
             *min = (*min).min(build);
         }
+        let is_null = detent_core::effect::is_null_install_section(&h.install);
+        all_null_by_id
+            .entry(id.clone())
+            .and_modify(|v| *v &= is_null)
+            .or_insert(is_null);
         let desc = display_text(&h.description);
         if !hardware_ids.contains(&id) {
             if !desc.is_empty() {
@@ -235,6 +242,13 @@ pub fn offer_for(pack: &CatalogPack, info_hash: &str, inf: &ListedInf) -> Option
     if hardware_ids.is_empty() {
         return None;
     }
+    let name_only_ids: Vec<HardwareId> = hardware_ids
+        .iter()
+        .filter(|id| all_null_by_id.get(*id).copied().unwrap_or(false))
+        .cloned()
+        .collect();
+    let provider = Some(inf.provider.trim().to_owned()).filter(|p| !p.is_empty());
+    let effect = detent_core::effect::known_effect(&inf.file_name, provider.as_deref());
     let title = first_models
         .first()
         .map_or_else(|| display_text(&inf.file_name), |(_, t)| t.clone());
@@ -266,11 +280,13 @@ pub fn offer_for(pack: &CatalogPack, info_hash: &str, inf: &ListedInf) -> Option
             .collect(),
         version: inf.version,
         date: inf.date,
-        provider: Some(inf.provider.trim().to_owned()).filter(|p| !p.is_empty()),
+        provider,
         class_guid: ClassGuid::new(inf.class_guid.trim()).ok(),
         title,
         model_titles,
         firmware: is_firmware(inf),
+        effect,
+        name_only_ids,
         score_hint: score,
         payload: PayloadRef {
             locator: serde_json::to_value(&locator).ok()?,
@@ -310,6 +326,7 @@ mod tests {
             inf_pos: 0,
             decoration: decoration.into(),
             description: "Realtek NIC".into(),
+            install: "Install".into(),
             feature: 0xFF,
         }
     }
@@ -535,5 +552,62 @@ mod tests {
         ] {
             assert_eq!(decoration_range(bad), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn mixed_null_and_real_install_sections_track_name_only_per_hwid() {
+        use detent_core::effect::PackageEffect;
+
+        let mut null_h = hwid("PCI\\VEN_8086&DEV_0001", "ntamd64");
+        null_h.install = "NO_DRV".into();
+        let mut real_h = hwid("PCI\\VEN_8086&DEV_0002", "ntamd64");
+        real_h.install = "RealInstall".into();
+        // Same HWID listed once with NO_DRV and once with a real section: NOT name-only.
+        let mut mixed_a = hwid("PCI\\VEN_8086&DEV_0003", "ntamd64");
+        mixed_a.install = "NO_DRV".into();
+        let mut mixed_b = hwid("PCI\\VEN_8086&DEV_0003", "ntamd64.10.0");
+        mixed_b.install = "RealInstall".into();
+
+        let i = inf(
+            &[field::CATALOG_FILE_NTAMD64],
+            vec![null_h, real_h, mixed_a, mixed_b],
+        );
+        let o = offer_for(&pack(), "00", &i).unwrap();
+        assert_eq!(o.effect, PackageEffect::Unknown);
+        assert_eq!(
+            o.effect_for(&HardwareId::new("PCI\\VEN_8086&DEV_0001").unwrap()),
+            PackageEffect::NameOnly
+        );
+        assert_eq!(
+            o.effect_for(&HardwareId::new("PCI\\VEN_8086&DEV_0002").unwrap()),
+            PackageEffect::Unknown
+        );
+        assert_eq!(
+            o.effect_for(&HardwareId::new("PCI\\VEN_8086&DEV_0003").unwrap()),
+            PackageEffect::Unknown
+        );
+    }
+
+    #[test]
+    fn known_effect_marks_amd_interface_and_corsair_wrapper() {
+        use detent_core::effect::PackageEffect;
+
+        let mut amd = inf(
+            &[field::CATALOG_FILE_NTAMD64],
+            vec![hwid("PCI\\VEN_1022&DEV_1452", "ntamd64")],
+        );
+        amd.file_name = "AMDInterface.inf".into();
+        amd.provider = "Advanced Micro Devices, Inc.".into();
+        let o = offer_for(&pack(), "00", &amd).unwrap();
+        assert_eq!(o.effect, PackageEffect::NameOnly);
+
+        let mut corsair = inf(
+            &[field::CATALOG_FILE_NTAMD64],
+            vec![hwid("USB\\VID_1B1C&PID_0C0B", "ntamd64")],
+        );
+        corsair.file_name = "CorsairHIDCoInstaller.inf".into();
+        corsair.provider = "Corsair".into();
+        let o = offer_for(&pack(), "00", &corsair).unwrap();
+        assert_eq!(o.effect, PackageEffect::InboxWrapper);
     }
 }

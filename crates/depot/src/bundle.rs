@@ -567,6 +567,9 @@ pub struct InfFacts {
     pub date: Option<detent_core::version::DriverDate>,
     /// `Provider`.
     pub provider: Option<String>,
+    /// What the INF installs when every model agrees.
+    #[serde(default, skip_serializing_if = "detent_core::PackageEffect::is_unknown")]
+    pub effect: detent_core::PackageEffect,
 }
 
 /// Reads [`InfFacts`] from a bundle zip (its manifest names the INF).
@@ -586,11 +589,14 @@ pub fn inf_facts(zip_path: &Path) -> Result<InfFacts, SourceError> {
         .map_err(zerr)?
         .take(MAX_INF_BYTES)
         .read_to_end(&mut raw)?;
-    let v = detent_wu::inf::version_info(&Inf::parse(&decode(&raw)));
+    let parsed = Inf::parse(&decode(&raw));
+    let v = detent_wu::inf::version_info(&parsed);
+    let effect = detent_wu::inf::package_effect(&parsed);
     Ok(InfFacts {
         version: v.version,
         date: v.date,
         provider: v.provider,
+        effect,
     })
 }
 

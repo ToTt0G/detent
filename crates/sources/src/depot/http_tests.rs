@@ -79,6 +79,7 @@ fn offer(d: &Device, id: &str, payload: Payload) -> Offer {
         class_guid: ClassGuid::new("{4d36e972-e325-11ce-bfc1-08002be10318}").ok(),
         title: "Acme Net\u{202e} 1.2.3.4".into(),
         firmware: false,
+        effect: Default::default(),
         payload,
     }
 }

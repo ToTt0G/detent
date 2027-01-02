@@ -739,6 +739,7 @@ fn candidate(
             &det.title
         }),
         reboot_likely: restart.contains("restart") && !restart.contains("never"),
+        effect: detent_core::PackageEffect::Unknown,
     }
 }
 
@@ -1249,6 +1250,7 @@ mod tests {
             class_guid: None,
             title: UntrustedText::new("t"),
             reboot_likely: false,
+            effect: detent_core::PackageEffect::Unknown,
         }
     }
 

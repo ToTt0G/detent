@@ -72,6 +72,8 @@ fn offer(id: &str, hwid: &str, version: &str, date: (u16, u8, u8)) -> IndexedOff
         title: "AMD Radeon\u{0007} driver".into(),
         model_titles: Default::default(),
         firmware: false,
+        effect: Default::default(),
+        name_only_ids: Default::default(),
         score_hint: None,
         payload: PayloadRef {
             locator: serde_json::json!({}),
@@ -269,6 +271,16 @@ fn labels() {
 /// A fetcher that writes a tiny bundle, or fails.
 struct Maker {
     fail: bool,
+    fetches: AtomicUsize,
+}
+
+impl Maker {
+    fn new(fail: bool) -> Self {
+        Self {
+            fail,
+            fetches: AtomicUsize::new(0),
+        }
+    }
 }
 
 impl Fetcher for Maker {
@@ -281,6 +293,7 @@ impl Fetcher for Maker {
         ctx: &'a Ctx,
         offer: &'a IndexedOffer,
     ) -> BoxFuture<'a, Result<Bundle, SourceError>> {
+        self.fetches.fetch_add(1, Ordering::SeqCst);
         let r = if self.fail {
             Err(SourceError::Network("AMD said no".into()))
         } else {
@@ -342,7 +355,7 @@ fn local(dir: &Path, fail: bool) -> Arc<LocalUpstreams> {
             vec![Upstream {
                 kind: UpstreamKind::Amd,
                 find: Find::Feed(feed, FEED_TTL),
-                fetcher: Arc::new(Maker { fail }),
+                fetcher: Arc::new(Maker::new(fail)),
             }],
             Target::windows_x64(26100),
             dir.join("cache"),
@@ -513,4 +526,70 @@ fn preparing_reports_bytes_and_time_left() {
             ..
         }
     ));
+}
+
+#[test]
+fn preparing_runner_deduplicates_shared_offer_id() {
+    let dir = temp("runner-dedupe");
+    let d1 = device();
+    let mut d2 = device();
+    d2.instance_id = DeviceInstanceId::new(r"PCI\VEN_1002&DEV_73BF\4&1&0&0009").unwrap();
+
+    let feed = Arc::new(Feed {
+        offers: vec![offer("amd:shared", BROAD, "32.0.21025.1", (2026, 3, 1))],
+        ..Feed::default()
+    });
+    let maker = Arc::new(Maker::new(false));
+    let u = Arc::new(
+        LocalUpstreams::new(
+            vec![Upstream {
+                kind: UpstreamKind::Amd,
+                find: Find::Feed(feed, FEED_TTL),
+                fetcher: maker.clone(),
+            }],
+            Target::windows_x64(26100),
+            dir.join("cache"),
+            dir.join("intake"),
+        )
+        .with_system(SystemFacts::default()),
+    );
+
+    let found: Vec<_> = block_on(u.scan_by_upstream(&[d1.clone(), d2.clone()]).collect());
+    let cands = detent_core::policy::qualify_shared_ids(found.into_iter().next().unwrap().1.unwrap());
+    assert_eq!(cands.len(), 2);
+
+    let inner = Arc::new(Recorder::default());
+    let runner = PreparingRunner::new(inner.clone(), u.clone(), Arc::new(|| Ok(())));
+    let plan = BatchPlan {
+        items: vec![
+            offered(cands[0].clone(), &d1),
+            offered(cands[1].clone(), &d2),
+        ],
+        excluded: Vec::new(),
+        restore_point: RestorePointRule::Recommended,
+    };
+    let (fut, handle) = runner.run(plan);
+    block_on(fut);
+    let _events: Vec<BatchEvent> = block_on(handle.events.collect());
+
+    // Fetched and sliced once, reused by both devices.
+    assert_eq!(maker.fetches.load(Ordering::SeqCst), 1);
+    let plans = inner.0.lock().unwrap();
+    assert_eq!(plans[0].items.len(), 2);
+    let sha0 = match &plans[0].items[0].candidate.source {
+        CandidateSource::Upstream {
+            bundle_sha256: Some(s),
+            ..
+        } => s.clone(),
+        other => panic!("not prepared: {other:?}"),
+    };
+    let sha1 = match &plans[0].items[1].candidate.source {
+        CandidateSource::Upstream {
+            bundle_sha256: Some(s),
+            ..
+        } => s.clone(),
+        other => panic!("not prepared: {other:?}"),
+    };
+    assert_eq!(sha0, sha1);
+    std::fs::remove_dir_all(&dir).unwrap();
 }

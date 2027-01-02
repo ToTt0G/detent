@@ -581,6 +581,7 @@ mod tests {
             class_guid: None,
             title: "Acme Net".into(),
             firmware: false,
+            effect: Default::default(),
             payload,
         }
     }
