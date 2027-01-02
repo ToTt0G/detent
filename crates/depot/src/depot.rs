@@ -938,6 +938,19 @@ impl Depot {
     /// against the PC's stored inventory (and unavailable unless its bundle
     /// is on the shelf, since only planned offers are fetched).
     pub async fn offer(&self, id: &str, offer_id: &str) -> DepotResult<Offer> {
+        self.offer_for(id, offer_id, None, None).await
+    }
+
+    /// [`Self::offer`], optionally narrowed to one device instance and/or
+    /// matched hardware id when one offer applies to several devices on the
+    /// PC.
+    pub async fn offer_for(
+        &self,
+        id: &str,
+        offer_id: &str,
+        device: Option<&str>,
+        hardware_id: Option<&str>,
+    ) -> DepotResult<Offer> {
         let not_found = || DepotError::NotFound(format!("no offer {offer_id:?} for this device"));
         let plan = lock(&self.0.plans).get(id).cloned().unwrap_or_default();
         let oid = offer_id.to_owned();
@@ -958,7 +971,11 @@ impl Depot {
         if !self.enabled(current.upstream) {
             return Err(not_found());
         }
-        if let Some(p) = plan.iter().find(|p| p.offer.offer_id == offer_id) {
+        if let Some(p) = plan.iter().find(|p| {
+            p.offer.offer_id == offer_id
+                && device.is_none_or(|d| p.device.as_str().eq_ignore_ascii_case(d))
+                && hardware_id.is_none_or(|h| p.hardware_id.as_str().eq_ignore_ascii_case(h))
+        }) {
             // The index may have changed since the plan was made.
             let p = Planned {
                 offer: current,
@@ -975,7 +992,14 @@ impl Depot {
         let (device, hwid) = inv
             .devices
             .iter()
-            .find_map(|d| plan::matched_id(d, &current).map(|h| (d.instance_id.clone(), h)))
+            .filter(|d| device.is_none_or(|want| d.instance_id.as_str().eq_ignore_ascii_case(want)))
+            .find_map(|d| {
+                let h = plan::matched_id(d, &current)?;
+                if hardware_id.is_some_and(|want| !h.as_str().eq_ignore_ascii_case(want)) {
+                    return None;
+                }
+                Some((d.instance_id.clone(), h))
+            })
             .ok_or_else(not_found)?;
         let p = Planned {
             fetchable: self.fetchable(&current),

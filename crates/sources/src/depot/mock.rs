@@ -331,7 +331,23 @@ fn route(
                 return redirect;
             }
             let id = decode(&p["/v1/offers/".len()..]);
-            match s.offers.iter().find(|o| o.offer_id == id) {
+            let qparam = |name: &str| {
+                query.split('&').find_map(|kv| {
+                    let (k, v) = kv.split_once('=')?;
+                    (k == name).then(|| decode(v))
+                })
+            };
+            let device = qparam("device");
+            let hwid = qparam("hardware_id");
+            match s.offers.iter().find(|o| {
+                o.offer_id == id
+                    && device
+                        .as_deref()
+                        .is_none_or(|d| o.device.as_str().eq_ignore_ascii_case(d))
+                    && hwid
+                        .as_deref()
+                        .is_none_or(|h| o.hardware_id.as_str().eq_ignore_ascii_case(h))
+            }) {
                 Some(o) => json(200, o),
                 None => error(404, "not_found"),
             }
