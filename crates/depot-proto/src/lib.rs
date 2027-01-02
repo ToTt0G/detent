@@ -199,7 +199,10 @@ pub struct Offer {
     pub firmware: bool,
     /// What the package installs, when known (omitted when unknown so wire
     /// JSON stays backwards-compatible with v1 clients).
-    #[serde(default, skip_serializing_if = "detent_core::PackageEffect::is_unknown")]
+    #[serde(
+        default,
+        skip_serializing_if = "detent_core::PackageEffect::is_unknown"
+    )]
     pub effect: detent_core::PackageEffect,
     /// The files.
     pub payload: Payload,

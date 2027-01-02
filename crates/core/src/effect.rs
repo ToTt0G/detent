@@ -30,8 +30,8 @@ impl PackageEffect {
     /// Whether this is [`Self::Unknown`] (used with `skip_serializing_if` so
     /// wire formats stay compact and backwards-compatible).
     #[must_use]
-    pub fn is_unknown(self) -> bool {
-        self == Self::Unknown
+    pub fn is_unknown(&self) -> bool {
+        *self == Self::Unknown
     }
 }
 
@@ -46,12 +46,25 @@ pub enum LeftOut {
 }
 
 impl LeftOut {
-    /// Short, plain explanation shown on hover and in tooltips.
+    /// Short, plain explanation shown inline and in screen-reader labels.
     #[must_use]
     pub const fn short_reason(self) -> &'static str {
         match self {
             Self::Firmware => "Firmware: can\u{2019}t be undone",
             Self::AddsSoftware => "Adds software, not a newer driver",
+        }
+    }
+
+    /// Longer plain-language explanation shown in hover tooltips.
+    #[must_use]
+    pub const fn detail_reason(self) -> &'static str {
+        match self {
+            Self::Firmware => {
+                "Firmware updates can\u{2019}t be undone, so Detent leaves them out by default. Click Include to install it on purpose."
+            }
+            Self::AddsSoftware => {
+                "Uses Windows\u{2019} built-in driver and only adds vendor software. Left out by default; click Include to install it anyway."
+            }
         }
     }
 }
@@ -117,7 +130,9 @@ pub fn known_effect(offer_or_inf: &str, provider: Option<&str>) -> PackageEffect
         // AMD chipset null INF (`AddService = , 0x00000002`, zero `.sys` files):
         // only renames inbox `machine.inf` PCI host bridges / SMBUS to "AMD PCI".
         "amdinterface.inf"
-            if prov.contains("advanced micro devices") || prov == "amd" || prov.starts_with("amd ") =>
+            if prov.contains("advanced micro devices")
+                || prov == "amd"
+                || prov.starts_with("amd ") =>
         {
             PackageEffect::NameOnly
         }

@@ -355,7 +355,12 @@ async fn offer(
         .0;
     Ok(Json(
         st.depot
-            .offer_for(&id, &offer_id, q.device.as_deref(), q.hardware_id.as_deref())
+            .offer_for(
+                &id,
+                &offer_id,
+                q.device.as_deref(),
+                q.hardware_id.as_deref(),
+            )
             .await?,
     ))
 }

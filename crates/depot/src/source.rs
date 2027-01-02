@@ -120,7 +120,10 @@ pub struct IndexedOffer {
     /// Firmware package.
     pub firmware: bool,
     /// Package-wide effect when uniform across every model in the INF.
-    #[serde(default, skip_serializing_if = "detent_core::PackageEffect::is_unknown")]
+    #[serde(
+        default,
+        skip_serializing_if = "detent_core::PackageEffect::is_unknown"
+    )]
     pub effect: detent_core::PackageEffect,
     /// Hardware ids whose model lines in this INF use a null/no-driver
     /// install section (kept per id so mixed INFs stay exact).

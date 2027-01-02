@@ -510,14 +510,11 @@ impl Net {
                     }
                 }
             }
-            let resp = match resp {
-                Some(r) => r,
-                None => {
-                    return Err(SourceError::Network {
-                        service: allow.service,
-                        message: last_err.unwrap_or_default(),
-                    });
-                }
+            let Some(resp) = resp else {
+                return Err(SourceError::Network {
+                    service: allow.service,
+                    message: last_err.unwrap_or_default(),
+                });
             };
             if !matches!(resp.status, 301 | 302 | 303 | 307 | 308) {
                 return Ok((resp, req.url));

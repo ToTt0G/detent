@@ -839,8 +839,9 @@ impl DetentApp {
                     let dr = &m.drivers[i];
                     if failed {
                         let summary = m.fail_summary(i);
-                        let fitted =
-                            geom::fit(&summary, max_w, |s| measure(window, s, 12.0, FontWeight::NORMAL));
+                        let fitted = geom::fit(&summary, max_w, |s| {
+                            measure(window, s, 12.0, FontWeight::NORMAL)
+                        });
                         let sum_w = measure(window, &fitted, 12.0, FontWeight::NORMAL);
                         width = width.max(sum_w);
                         lines = lines.child(

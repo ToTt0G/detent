@@ -688,7 +688,7 @@ impl LocalUpstreams {
     pub fn scan_streaming(
         self: &Arc<Self>,
         devices: &[Device],
-        progress: Option<ScanProgressFn>,
+        progress: Option<&ScanProgressFn>,
     ) -> BoxStream<'static, Result<Candidate, Failure>> {
         let rt = match self.runtime() {
             Ok(rt) => rt,
@@ -719,7 +719,7 @@ impl LocalUpstreams {
                 tx.clone(),
                 fast_left.clone(),
                 last_sdio_step.clone(),
-                progress.clone(),
+                progress.cloned(),
             );
             tasks.push(rt.spawn(async move {
                 let ctx = me.ctx(up.kind);
@@ -984,7 +984,7 @@ impl Source for SharedUpstreams {
         devices: &'a [Device],
         progress: ScanProgressFn,
     ) -> BoxStream<'a, Result<Candidate, Failure>> {
-        self.0.scan_streaming(devices, Some(progress))
+        self.0.scan_streaming(devices, Some(&progress))
     }
 
     fn download<'a>(

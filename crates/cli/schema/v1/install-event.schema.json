@@ -30,6 +30,11 @@
           "const": "firmware_needs_explicit_choice",
           "description": "Firmware is installed only when named explicitly.",
           "type": "string"
+        },
+        {
+          "const": "adds_software",
+          "description": "Wraps Windows' inbox driver only to add vendor software; installed\nonly when named explicitly.",
+          "type": "string"
         }
       ]
     },

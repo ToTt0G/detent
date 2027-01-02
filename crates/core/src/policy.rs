@@ -1788,11 +1788,17 @@ mod tests {
 
     #[test]
     fn inbox_wrapper_left_out_on_working_device_not_on_missing() {
-        let working = device(
+        let mut working = device(
             "HIDClass",
             Some(installed("2006-06-21", "10.0.26100.1", SignerClass::Inbox)),
         );
+        working.compatible_ids = vec![HardwareId::new(r"USB\Class_03").unwrap()];
+        if let Some(inst) = working.installed.as_mut() {
+            inst.provider = "Microsoft".into();
+            inst.match_rank = Some(MatchRank::CompatibleId(0));
+        }
         let mut wrap = wu(Some("2018-10-31"), Some("1.0.29"), W);
+        wrap.provider = Some("Corsair".into());
         wrap.effect = PackageEffect::InboxWrapper;
         wrap.match_rank = Some(MatchRank::HardwareId(0));
         let ev = evaluate_all(
@@ -1821,6 +1827,7 @@ mod tests {
         c.source = CandidateSource::Depot {
             upstream: "sdio".into(),
             offer_id: DepotOfferId::new("sdio:DP_Misc.7z/Corsair/Corsair.inf").unwrap(),
+            bundle_sha256: None,
             hardware_id: HardwareId::new(r"USB\VID_1B1C&PID_0C0B").unwrap(),
         };
         c.title = UntrustedText::new("Corsair Lighting Node PRO");
@@ -1854,6 +1861,7 @@ mod tests {
         o.candidate.source = CandidateSource::Depot {
             upstream: "catalog".into(),
             offer_id: DepotOfferId::new("catalog:abc").unwrap(),
+            bundle_sha256: None,
             hardware_id: HardwareId::new(r"USB\VID_1B1C&PID_0C0B").unwrap(),
         };
         assert_eq!(o.display_name(), "USB Input Device");

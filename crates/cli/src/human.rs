@@ -124,7 +124,7 @@ pub fn searching(p: &SearchProgress) -> String {
         && p.waiting.len() <= 1
     {
         let extra = format!(": {detail}");
-        if line.chars().count() + extra.chars().count() + 1 <= STATUS_WIDTH {
+        if line.chars().count() + extra.chars().count() < STATUS_WIDTH {
             line.push_str(&extra);
             line.push('…');
             return line;

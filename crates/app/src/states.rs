@@ -332,8 +332,8 @@ impl DetentApp {
         d.dl = dl;
         d.fill = fill;
         d.st = st;
-        let installing_since = (st == St::Pend && fill > 0.0)
-            .then_some(self.now - f64::from(fill) * d.install_secs);
+        let installing_since =
+            (st == St::Pend && fill > 0.0).then_some(self.now - f64::from(fill) * d.install_secs);
         if installing_since.is_some() {
             // An install in progress: keep its fill where the still puts it.
             d.installing_since = installing_since;

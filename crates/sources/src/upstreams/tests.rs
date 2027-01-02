@@ -555,7 +555,8 @@ fn preparing_runner_deduplicates_shared_offer_id() {
     );
 
     let found: Vec<_> = block_on(u.scan_by_upstream(&[d1.clone(), d2.clone()]).collect());
-    let cands = detent_core::policy::qualify_shared_ids(found.into_iter().next().unwrap().1.unwrap());
+    let cands =
+        detent_core::policy::qualify_shared_ids(found.into_iter().next().unwrap().1.unwrap());
     assert_eq!(cands.len(), 2);
 
     let inner = Arc::new(Recorder::default());
