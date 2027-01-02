@@ -791,7 +791,7 @@ impl Session {
                     retryable,
                     message: message.clone(),
                 };
-                i.failure_action = Some(detent_core::pipeline::FailureAction::Retry);
+                i.failure_action = retryable.then_some(detent_core::pipeline::FailureAction::Retry);
                 let view = i.clone();
                 self.emit(BatchEvent::Item(view));
             }

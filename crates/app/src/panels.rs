@@ -1474,11 +1474,12 @@ impl DetentApp {
         } else {
             Status::Install
         };
-        let size = geom::fmt_size(d.offer.candidate.size_bytes);
+        let size = geom::fmt_size(d.size_bytes());
         let line2: AnyElement = if d.st == St::Failed {
             div()
                 .text_color(t.red)
-                .child(self.m.still_words(i))
+                .truncate()
+                .child(self.m.fail_line(i))
                 .into_any_element()
         } else {
             div()
@@ -1495,12 +1496,21 @@ impl DetentApp {
                 .when(!size.is_empty(), |e| {
                     e.child(div().ml(px(8.0)).child(size.clone()))
                 })
+                .when(sk && d.left_out.is_some(), |e| {
+                    e.child(div().ml(px(8.0)).child("skipped by default"))
+                })
                 .into_any_element()
         };
         let sw = m.state_words(i);
+        let who = if d.members.len() > 1 {
+            format!("{}, {} devices", d.base_name, d.members.len())
+        } else if d.base_name != d.raw_device_name {
+            format!("{} ({})", d.base_name, d.raw_device_name)
+        } else {
+            d.base_name.clone()
+        };
         let al = format!(
-            "{}, {}{}{}",
-            d.name,
+            "{who}, {}{}{}{}",
             match &d.from {
                 Some(f) => format!("{f} to {}", d.to),
                 None => format!("missing, {}", d.to),
@@ -1510,14 +1520,34 @@ impl DetentApp {
             } else {
                 format!(", {size}")
             },
+            if sk {
+                d.left_out
+                    .map(|lo| format!(", {}", lo.short_reason()))
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            },
             if sw.is_empty() {
                 String::new()
             } else {
                 format!(", {sw}")
             }
         );
+        let tip_text: Option<String> = if d.st == St::Failed {
+            d.fail_note.clone()
+        } else if sk && let Some(lo) = d.left_out {
+            let mut msg = lo.detail_reason().to_owned();
+            if d.base_name != d.raw_device_name {
+                msg.push_str(&format!(" (Windows name: {})", d.raw_device_name));
+            }
+            Some(msg)
+        } else if d.base_name != d.raw_device_name {
+            Some(format!("Shown in Windows as {}", d.raw_device_name))
+        } else {
+            None
+        };
         let enabled = m.actionable(i);
-        div()
+        let row_el = div()
             .id(("lrow", j))
             .role(Role::TreeItem)
             .aria_level(if kid { 2 } else { 1 })
@@ -1588,7 +1618,12 @@ impl DetentApp {
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.list_focus = Some(ListKey::Drv(i));
                 cx.notify();
-            }))
+            }));
+        if let Some(tip) = tip_text {
+            explain_text(row_el, SharedString::from(tip), &t)
+        } else {
+            row_el
+        }
     }
 
     fn mark(
@@ -1784,9 +1819,16 @@ fn explain(e: Stateful<Div>, name: &str, t: &Theme) -> Stateful<Div> {
     let Some(text) = explanation(name) else {
         return e;
     };
+    explain_text(e, SharedString::from(text), t)
+}
+
+/// Shows `text` in a Bone tooltip card on hover, and gives it to screen readers.
+pub(crate) fn explain_text(e: Stateful<Div>, text: SharedString, t: &Theme) -> Stateful<Div> {
     let (bg, ink, shadow) = (t.plate, t.p_ink, t.tip_shadow());
+    let tip = text.clone();
     e.aria_description(text).tooltip(move |_, cx| {
         let shadow = shadow.clone();
+        let text = tip.clone();
         cx.new(|_| Explain {
             text,
             bg,
@@ -1799,7 +1841,7 @@ fn explain(e: Stateful<Div>, name: &str, t: &Theme) -> Stateful<Div> {
 
 /// The card [`explain`] shows.
 struct Explain {
-    text: &'static str,
+    text: SharedString,
     bg: Hsla,
     ink: Hsla,
     shadow: Vec<gpui::BoxShadow>,
@@ -1809,7 +1851,7 @@ impl gpui::Render for Explain {
     fn render(&mut self, _: &mut Window, _: &mut Context<'_, Self>) -> impl IntoElement {
         div()
             .font_family(fonts::TEXT)
-            .max_w(px(260.0))
+            .max_w(px(280.0))
             .px(px(12.0))
             .py(px(8.0))
             .rounded(px(9.0))
@@ -1818,7 +1860,7 @@ impl gpui::Render for Explain {
             .text_size(px(12.0))
             .line_height(px(17.0))
             .text_color(self.ink)
-            .child(self.text)
+            .child(self.text.clone())
     }
 }
 

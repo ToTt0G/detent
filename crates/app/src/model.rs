@@ -7,14 +7,15 @@
 //! Driver indices are stable for the whole scan (the order drivers were found
 //! in); the ring shows them grouped by device class ([`Category::ALL`]).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use detent_core::{
-    Category, SkipSet,
+    Category, LeftOut, SkipSet,
     batch::{self, BatchPlan, Selection},
+    device::CandidateSource,
     eta::Eta,
     ids::CandidateId,
-    pipeline::{ActionError, FailureAction, ItemState, ItemView},
+    pipeline::{ActionError, FailureAction, ItemState, ItemView, Stage, StartFailure},
     policy::{OfferedUpdate, Tier},
     runner::{BatchEvent, Control},
 };
@@ -46,18 +47,70 @@ pub(crate) enum St {
     Failed,
 }
 
-/// One offered driver.
+/// One underlying device/offer inside a ring wedge (`Driver`). Most wedges
+/// hold one member; identical devices sharing the same package and display
+/// name collapse into one wedge (`AMD PCI ×2`).
+#[derive(Debug, Clone)]
+pub(crate) struct Member {
+    pub offer: OfferedUpdate,
+    pub st: St,
+    pub dl: f32,
+    pub dl_unknown: bool,
+    pub loading: bool,
+    pub fill: f32,
+    pub installing_since: Option<f64>,
+    pub failures: u8,
+    pub failure_action: Option<FailureAction>,
+    pub fail_stage: Option<Stage>,
+    pub fail_retryable: bool,
+    pub fail_note: Option<String>,
+    pub reboot_required: bool,
+}
+
+impl Member {
+    fn new(offer: OfferedUpdate) -> Self {
+        Self {
+            offer,
+            st: St::Pend,
+            dl: 0.0,
+            dl_unknown: false,
+            loading: false,
+            fill: 0.0,
+            installing_since: None,
+            failures: 0,
+            failure_action: None,
+            fail_stage: None,
+            fail_retryable: false,
+            fail_note: None,
+            reboot_required: false,
+        }
+    }
+}
+
+/// One offered driver (or a collapsed group of identical devices sharing one
+/// package, shown as `Name ×N`).
 #[derive(Debug, Clone)]
 pub(crate) struct Driver {
+    /// Representative offer (`members[0].offer`).
     pub offer: OfferedUpdate,
-    /// Device name (sanitized third-party text).
+    /// Underlying devices/offers represented by this wedge (always non-empty).
+    pub members: Vec<Member>,
+    /// Label shown on the dial and list (sanitized third-party text; includes
+    /// `×N` when `members.len() > 1`).
     pub name: String,
+    /// Base display name without any `×N` count suffix.
+    pub base_name: String,
+    /// Windows' own device name (sanitized), preserved when `base_name` used
+    /// the package's per-model title instead of a generic inbox name.
+    pub raw_device_name: String,
     /// Installed version, `None` for a missing driver.
     pub from: Option<String>,
     /// Offered version (or its date when the source gives no version).
     pub to: String,
-    /// `Windows Update`, `Update Catalog`, `NVIDIA` or `Driver pack`.
+    /// `Windows Update`, `Update Catalog`, `NVIDIA`, `Driver pack`, etc.
     pub source: &'static str,
+    /// Why this offer is left out of "Install all" by default, if it is.
+    pub left_out: Option<LeftOut>,
     pub st: St,
     /// Download fraction, 0..1.
     pub dl: f32,
@@ -77,6 +130,10 @@ pub(crate) struct Driver {
     pub failures: u8,
     /// Retry, or Skip after the second failure.
     pub failure_action: Option<FailureAction>,
+    /// Stage of the last failure, for concise human-readable error text.
+    pub fail_stage: Option<Stage>,
+    /// Whether the runner considers the last failure retryable.
+    pub fail_retryable: bool,
     /// Why the last attempt failed: the runner's message as one short plain
     /// line (it can quote a driver's provider, third-party text).
     pub fail_note: Option<String>,
@@ -86,49 +143,85 @@ pub(crate) struct Driver {
     pub pop_at: Option<f64>,
 }
 
+fn format_from(offer: &OfferedUpdate) -> Option<String> {
+    offer
+        .installed_version
+        .filter(|_| offer.reason != detent_core::policy::OfferReason::AddsExtension)
+        .map(|v| crate::geom::short_ver(&v.to_string()))
+}
+
+fn format_to(offer: &OfferedUpdate) -> String {
+    let c = &offer.candidate;
+    c.version
+        .map(|v| crate::geom::short_ver(&v.to_string()))
+        .or_else(|| c.date.map(|d| d.to_string()))
+        .unwrap_or_else(|| "\u{2013}".to_owned())
+}
+
+fn source_label(c: &detent_core::device::Candidate) -> &'static str {
+    match &c.source {
+        CandidateSource::Upstream { upstream, .. } => detent_sources::upstream_label(upstream),
+        other => match other.kind() {
+            detent_core::device::SourceKind::WindowsUpdate => "Windows Update",
+            detent_core::device::SourceKind::Pack => "Driver pack",
+            detent_core::device::SourceKind::Catalog => "Update Catalog",
+            detent_core::device::SourceKind::Nvidia => "NVIDIA",
+            detent_core::device::SourceKind::Depot => "Driver server",
+            detent_core::device::SourceKind::Upstream => "Vendor",
+        },
+    }
+}
+
+/// Package identity used to collapse identical devices sharing one package
+/// into a single wedge (`AMD PCI ×2`).
+fn package_key(src: &CandidateSource) -> String {
+    match src {
+        CandidateSource::Depot { offer_id, .. } | CandidateSource::Upstream { offer_id, .. } => {
+            format!("offer:{}", offer_id.as_str())
+        }
+        CandidateSource::WindowsUpdate {
+            update_id,
+            revision,
+        } => format!("wu:{}:{revision}", update_id.as_str()),
+        CandidateSource::Catalog { update_id, .. } => format!("cat:{}", update_id.as_str()),
+        CandidateSource::Pack { inf, .. } => format!("pack:{}", inf.to_ascii_lowercase()),
+        CandidateSource::Nvidia { version, .. } => format!("nv:{version}"),
+    }
+}
+
 impl Driver {
     fn new(offer: OfferedUpdate, install_scale: f64) -> Self {
-        let c = &offer.candidate;
-        let to = c
-            .version
-            .map(|v| crate::geom::short_ver(&v.to_string()))
-            .or_else(|| c.date.map(|d| d.to_string()))
-            .unwrap_or_else(|| "\u{2013}".to_owned());
+        let base_name = plain_text(offer.display_name());
+        let raw_device_name = plain_text(offer.device_name.as_str());
+        let from = format_from(&offer);
+        let to = format_to(&offer);
+        let source = source_label(&offer.candidate);
+        let left_out = offer.left_out();
+        let install_secs = detent_core::eta::install_prior_secs(offer.category) * install_scale;
+        let member = Member::new(offer.clone());
         Self {
-            name: plain_text(offer.device_name.as_str()),
-            // Policy gives an extension the installed extension it
-            // replaces (same provider), never the function driver; a new
-            // extension has nothing to come from.
-            from: offer
-                .installed_version
-                .filter(|_| offer.reason != detent_core::policy::OfferReason::AddsExtension)
-                .map(|v| crate::geom::short_ver(&v.to_string())),
+            name: base_name.clone(),
+            base_name,
+            raw_device_name,
+            from,
             to,
-            source: match &c.source {
-                detent_core::device::CandidateSource::Upstream { upstream, .. } => {
-                    detent_sources::upstream_label(upstream)
-                }
-                other => match other.kind() {
-                    detent_core::device::SourceKind::WindowsUpdate => "Windows Update",
-                    detent_core::device::SourceKind::Pack => "Driver pack",
-                    detent_core::device::SourceKind::Catalog => "Update Catalog",
-                    detent_core::device::SourceKind::Nvidia => "NVIDIA",
-                    detent_core::device::SourceKind::Depot => "Driver server",
-                    detent_core::device::SourceKind::Upstream => "Vendor",
-                },
-            },
+            source,
+            left_out,
             st: St::Pend,
             dl: 0.0,
             dl_unknown: false,
             loading: false,
             fill: 0.0,
             installing_since: None,
-            install_secs: detent_core::eta::install_prior_secs(offer.category) * install_scale,
+            install_secs,
             failures: 0,
             failure_action: None,
+            fail_stage: None,
+            fail_retryable: false,
             fail_note: None,
             reboot_required: false,
             pop_at: None,
+            members: vec![member],
             offer,
         }
     }
@@ -139,6 +232,77 @@ impl Driver {
 
     pub(crate) fn category(&self) -> Category {
         self.offer.category
+    }
+
+    /// Download size for this wedge: shared-package groups download once.
+    pub(crate) fn size_bytes(&self) -> u64 {
+        self.offer.candidate.size_bytes
+    }
+
+    /// Recomputes display name (`Name ×N`) after `members` changes.
+    fn sync_name(&mut self) {
+        self.name = if self.members.len() > 1 {
+            format!("{} \u{00d7}{}", self.base_name, self.members.len())
+        } else {
+            self.base_name.clone()
+        };
+    }
+
+    /// Recomputes aggregate wedge state from `self.members`.
+    fn sync_aggregate(&mut self) {
+        let len = self.members.len().max(1);
+        #[allow(clippy::cast_precision_loss, reason = "small group size")]
+        let len_f = len as f32;
+        let any_failed = self.members.iter().any(|m| m.st == St::Failed);
+        let all_done = self.members.iter().all(|m| m.st == St::Done);
+        self.st = if any_failed {
+            St::Failed
+        } else if all_done {
+            St::Done
+        } else {
+            St::Pend
+        };
+        self.dl = (self.members.iter().map(|m| m.dl).sum::<f32>() / len_f).clamp(0.0, 1.0);
+        self.dl_unknown = self.members.iter().any(|m| m.dl_unknown);
+        self.loading = self.members.iter().any(|m| m.loading);
+        self.fill = (self.members.iter().map(|m| m.fill).sum::<f32>() / len_f).clamp(0.0, 1.0);
+        self.installing_since = self.members.iter().find_map(|m| m.installing_since);
+        self.reboot_required = self.members.iter().any(|m| m.reboot_required);
+        let failed: Vec<&Member> = self
+            .members
+            .iter()
+            .filter(|m| m.st == St::Failed)
+            .collect();
+        if failed.is_empty() {
+            self.failures = 0;
+            self.failure_action = None;
+            self.fail_stage = None;
+            self.fail_retryable = false;
+            self.fail_note = None;
+        } else {
+            self.failures = failed.iter().map(|m| m.failures).max().unwrap_or(1);
+            self.fail_retryable = failed.iter().any(|m| m.fail_retryable);
+            self.failure_action = if failed
+                .iter()
+                .any(|m| m.failure_action == Some(FailureAction::Retry))
+            {
+                Some(FailureAction::Retry)
+            } else if failed
+                .iter()
+                .all(|m| m.failure_action == Some(FailureAction::Skip))
+            {
+                Some(FailureAction::Skip)
+            } else {
+                None
+            };
+            self.fail_stage = failed.iter().find_map(|m| m.fail_stage);
+            self.fail_note = failed.iter().find_map(|m| m.fail_note.clone());
+        }
+    }
+
+    /// Number of failed members in this wedge.
+    pub(crate) fn failed_count(&self) -> usize {
+        self.members.iter().filter(|m| m.st == St::Failed).count()
     }
 }
 
@@ -188,12 +352,29 @@ pub(crate) fn short_note(s: &str) -> String {
 /// Longest note shown or spoken.
 const NOTE_CHARS: usize = 200;
 
-/// Whether `d` holds the ring slot `o` belongs to: the same device, and
+/// Whether `m` holds the device slot `o` belongs to: the same device, and
 /// both the function driver or both an extension (policy may offer one of
 /// each for a device).
-fn same_slot(d: &Driver, o: &OfferedUpdate) -> bool {
-    d.offer.candidate.device == o.candidate.device
-        && d.offer.candidate.is_extension() == o.candidate.is_extension()
+fn same_member_slot(m: &Member, o: &OfferedUpdate) -> bool {
+    m.offer.candidate.device == o.candidate.device
+        && m.offer.candidate.is_extension() == o.candidate.is_extension()
+}
+
+/// Whether `o` can collapse into existing wedge `d` (`AMD PCI ×2`): same
+/// package, same display name, same version/source/category/tier/left-out,
+/// and for a different device not yet started.
+fn can_group_with(d: &Driver, o: &OfferedUpdate) -> bool {
+    d.st == St::Pend
+        && d.failures == 0
+        && d.offer.category == o.category
+        && d.offer.tier == o.tier
+        && d.left_out == o.left_out()
+        && d.source == source_label(&o.candidate)
+        && d.from == format_from(o)
+        && d.to == format_to(o)
+        && plain_text(o.display_name()).eq_ignore_ascii_case(&d.base_name)
+        && package_key(&d.offer.candidate.source) == package_key(&o.candidate.source)
+        && !d.members.iter().any(|m| same_member_slot(m, o))
 }
 
 /// Work for the view to run against the backend.
@@ -315,7 +496,12 @@ pub(crate) struct Model {
     pub scan_failed: bool,
     /// Typical-install-time scale of the backend (fakes run faster).
     install_scale: f64,
-    by_id: HashMap<CandidateId, usize>,
+    /// Maps each candidate id to `(driver_wedge_idx, member_idx)`.
+    by_id: HashMap<CandidateId, (usize, usize)>,
+    /// Candidate ids the user explicitly clicked Skip or Include on (so late
+    /// offers never clobber an explicit choice, while untouched auto-skips can
+    /// still be upgraded).
+    user_touched: HashSet<CandidateId>,
     /// Ring order cache is stale.
     pub ring_dirty: bool,
 }
@@ -344,8 +530,14 @@ impl Model {
             scan_failed: false,
             install_scale,
             by_id: HashMap::new(),
+            user_touched: HashSet::new(),
             ring_dirty: false,
         }
+    }
+
+    /// Looks up `(wedge_idx, member_idx)` for a candidate id.
+    pub(crate) fn find_member(&self, id: &CandidateId) -> Option<(usize, usize)> {
+        self.by_id.get(id).copied()
     }
 
     /// Marks `i` as sent to the open batch (`--state` stills only).
@@ -364,9 +556,54 @@ impl Model {
 
     /// Whether driver `i` is skipped (and still pending).
     pub(crate) fn is_skip(&self, i: usize) -> bool {
-        self.drivers
-            .get(i)
-            .is_some_and(|d| d.st == St::Pend && self.skipped.candidates.contains(d.id()))
+        self.drivers.get(i).is_some_and(|d| {
+            d.st == St::Pend
+                && d.members
+                    .iter()
+                    .any(|m| self.skipped.candidates.contains(&m.offer.candidate.id))
+        })
+    }
+
+    /// Whether there is at least one driver ready to install (not left out /
+    /// skipped).
+    pub(crate) fn has_installable(&self) -> bool {
+        (0..self.drivers.len()).any(|i| self.bulk_ok(i))
+    }
+
+    /// Whether every skipped driver in `ids` was left out by default (and not
+    /// manually skipped by the user).
+    pub(crate) fn only_left_out(&self, ids: &[usize]) -> bool {
+        let skipped: Vec<usize> = ids.iter().copied().filter(|&i| self.is_skip(i)).collect();
+        !skipped.is_empty()
+            && skipped.iter().all(|&i| {
+                let d = &self.drivers[i];
+                d.left_out.is_some()
+                    && d.members
+                        .iter()
+                        .all(|m| !self.user_touched.contains(&m.offer.candidate.id))
+            })
+    }
+
+    /// Whether the current error state can only be resolved by scanning again
+    /// (every failed driver was rejected as no longer offered).
+    pub(crate) fn error_needs_rescan(&self) -> bool {
+        let f = self.failed();
+        !f.is_empty()
+            && f.iter()
+                .all(|&i| self.drivers[i].fail_stage == Some(Stage::Start(StartFailure::NoLongerOffered)))
+    }
+
+    /// If every failed driver shares one batch-start failure (nothing started),
+    /// returns that failure.
+    pub(crate) fn shared_start_failure(&self) -> Option<StartFailure> {
+        let f = self.failed();
+        let first = f.first().and_then(|&i| match self.drivers[i].fail_stage {
+            Some(Stage::Start(sf)) => Some(sf),
+            _ => None,
+        })?;
+        f.iter()
+            .all(|&i| self.drivers[i].fail_stage == Some(Stage::Start(first)))
+            .then_some(first)
     }
 
     /// Whether `i` waits in the queue (queued, not installing).
@@ -399,7 +636,7 @@ impl Model {
         let d = &self.drivers[i];
         d.st == St::Pend
             && !self.queue.contains(&i)
-            && !self.skipped.candidates.contains(d.id())
+            && !self.is_skip(i)
             && d.offer.tier != Tier::Firmware
     }
 
@@ -551,6 +788,18 @@ impl Model {
             Mode::Results => {
                 let key = format!("r{n}.{sk}.{:?}", self.zoom);
                 if n == 0 {
+                    if self.zoom.is_none() && self.only_left_out(&scope) {
+                        return Knob {
+                            alt: Some(Face::Scan),
+                            res: true,
+                            disabled: false,
+                            ..plain(
+                                Face::Check,
+                                format!("Up to date, {sk} left out. Scan again"),
+                                format!("lo{sk}"),
+                            )
+                        };
+                    }
                     return if sk > 0 {
                         plain(
                             Face::Count {
@@ -619,9 +868,18 @@ impl Model {
             },
             Mode::Error => {
                 let f = self.failed();
+                if self.error_needs_rescan() {
+                    return Knob {
+                        go: true,
+                        disabled: false,
+                        ..plain(Face::Scan, "Scan again".into(), "err-scan".into())
+                    };
+                }
                 let skip = !f.is_empty()
-                    && f.iter()
-                        .all(|&i| self.drivers[i].failure_action == Some(FailureAction::Skip));
+                    && f.iter().all(|&i| {
+                        self.drivers[i].failure_action == Some(FailureAction::Skip)
+                            || self.drivers[i].failure_action.is_none()
+                    });
                 let who = if f.len() == 1 {
                     self.drivers[f[0]].name.clone()
                 } else {
@@ -647,6 +905,10 @@ impl Model {
         let sk = self.skip_in(&scope) > 0;
         match self.mode {
             Mode::Idle | Mode::Done | Mode::UpToDate => "Scan".into(),
+            Mode::Error if self.error_needs_rescan() => "Scan again".into(),
+            Mode::Results if n == 0 && self.zoom.is_none() && self.only_left_out(&scope) => {
+                "Scan".into()
+            }
             Mode::Results if n > 0 => match self.zoom {
                 _ if sk => format!("Install {n}"),
                 Some(z) => format!("Install {}", self.group_name(z)),
@@ -706,6 +968,124 @@ impl Model {
         }
     }
 
+    /// Concise, human-friendly explanation of why driver `i` failed (max ~55
+    /// chars, uncluttered). Full detail remains in `fail_note` for tooltips
+    /// and screen readers.
+    pub(crate) fn fail_summary(&self, i: usize) -> String {
+        let d = &self.drivers[i];
+        if d.fail_note.as_deref().is_some_and(|n| n.starts_with(KEPT)) {
+            return self.still_words(i);
+        }
+        let note = d.fail_note.as_deref();
+        let low = note.map(str::to_ascii_lowercase).unwrap_or_default();
+        let base = match d.fail_stage {
+            Some(Stage::Start(StartFailure::NoLongerOffered)) => {
+                "Offer changed \u{2014} scan again".to_owned()
+            }
+            Some(Stage::Start(StartFailure::Declined)) => {
+                "Cancelled in confirmation window".to_owned()
+            }
+            Some(Stage::Start(StartFailure::ElevationDeclined)) => {
+                "Administrator prompt declined".to_owned()
+            }
+            Some(Stage::Start(StartFailure::PreflightBlocked)) => {
+                if low.contains("restart") || low.contains("reboot") {
+                    "Restart required first".to_owned()
+                } else if low.contains("battery") || low.contains("power") {
+                    "Plug in power first".to_owned()
+                } else {
+                    brief_reason(note, "Blocked before install")
+                }
+            }
+            Some(Stage::Start(StartFailure::Busy)) => "Another install is running".to_owned(),
+            Some(Stage::Start(StartFailure::Refused)) => {
+                brief_reason(note, "Blocked by safety policy")
+            }
+            Some(Stage::Start(StartFailure::VersionMismatch)) => {
+                "Update Detent \u{2014} helper mismatch".to_owned()
+            }
+            Some(Stage::Start(StartFailure::HelperNotStarted)) => {
+                "Helper couldn\u{2019}t start".to_owned()
+            }
+            Some(Stage::Start(StartFailure::ConnectionLost)) => {
+                "Lost connection to helper".to_owned()
+            }
+            Some(Stage::Start(StartFailure::HelperError)) => {
+                brief_reason(note, "Helper couldn\u{2019}t start")
+            }
+            Some(Stage::Download) => {
+                if low.contains("404") || low.contains("not found") {
+                    "Download not found on server".to_owned()
+                } else if low.contains("timed out") || low.contains("timeout") {
+                    "Download timed out".to_owned()
+                } else if low.contains("no longer") || low.contains("search again") {
+                    "Offer changed \u{2014} scan again".to_owned()
+                } else if low.contains("disconnected")
+                    || low.contains("connection")
+                    || low.contains("network")
+                    || low.contains("dns")
+                {
+                    "Download interrupted".to_owned()
+                } else {
+                    brief_reason(note, "Download failed")
+                }
+            }
+            Some(Stage::Verify) => {
+                if low.contains("signature")
+                    || low.contains("signed")
+                    || low.contains("certificate")
+                {
+                    "Signature check failed".to_owned()
+                } else if low.contains("hash") || low.contains("corrupt") || low.contains("mismatch")
+                {
+                    "Package check failed".to_owned()
+                } else if low.contains("not for this device") {
+                    "Package doesn\u{2019}t match device".to_owned()
+                } else if low.contains("refused") || low.contains("blocklist") {
+                    "Blocked by safety policy".to_owned()
+                } else {
+                    brief_reason(note, "Verification failed")
+                }
+            }
+            Some(Stage::Install) => {
+                if low.contains("0x80070002") || low.contains("cannot find the file") {
+                    "Missing file in package".to_owned()
+                } else if low.contains("0x80070005") || low.contains("access is denied") {
+                    "Access denied by Windows".to_owned()
+                } else if low.contains("0x800f0247") || low.contains("policy") {
+                    "Blocked by Windows policy".to_owned()
+                } else if low.contains("restart") || low.contains("reboot") {
+                    "Restart required first".to_owned()
+                } else if low.contains("in use") || low.contains("busy") {
+                    "Device busy \u{2014} close apps or restart".to_owned()
+                } else {
+                    brief_reason(note, "Windows couldn\u{2019}t install")
+                }
+            }
+            None => brief_reason(note, "Install failed"),
+        };
+        let total = d.members.len();
+        let failed = d.failed_count();
+        if total > 1 && failed > 0 && failed < total {
+            format!("{failed} of {total} failed \u{00b7} {base}")
+        } else {
+            base
+        }
+    }
+
+    /// Single-line failure text for list rows and the slot: concise reason,
+    /// followed by `Still on <ver>` when there is an existing driver and the
+    /// reason didn't already say `Windows kept <ver>`.
+    pub(crate) fn fail_line(&self, i: usize) -> String {
+        let d = &self.drivers[i];
+        let summary = self.fail_summary(i);
+        if summary.starts_with("Windows kept ") || d.from.is_none() {
+            summary
+        } else {
+            format!("{summary} \u{00b7} {}", self.still_words(i))
+        }
+    }
+
     /// Accessible name of a ring key (SPEC §12).
     pub(crate) fn key_label(&self, k: Key) -> String {
         match k {
@@ -734,7 +1114,20 @@ impl Model {
                     None => format!("missing, {}", d.to),
                 };
                 let sw = self.state_words(i);
-                let mut t = format!("{}, {ver}, {}", d.name, d.source);
+                let who = if d.members.len() > 1 {
+                    format!("{}, {} devices", d.base_name, d.members.len())
+                } else if d.base_name != d.raw_device_name {
+                    format!("{} ({})", d.base_name, d.raw_device_name)
+                } else {
+                    d.base_name.clone()
+                };
+                let mut t = format!("{who}, {ver}, {}", d.source);
+                if self.is_skip(i)
+                    && let Some(lo) = d.left_out
+                {
+                    t += ", ";
+                    t += lo.short_reason();
+                }
                 if !sw.is_empty() {
                     t += ", ";
                     t += &sw;
@@ -752,6 +1145,66 @@ impl Model {
         self.mode = Mode::Scanning;
     }
 
+    fn find_slot(&self, o: &OfferedUpdate) -> Option<(usize, usize)> {
+        for (i, d) in self.drivers.iter().enumerate() {
+            if let Some(mi) = d.members.iter().position(|m| same_member_slot(m, o)) {
+                return Some((i, mi));
+            }
+        }
+        None
+    }
+
+    fn insert_or_group_offer(&mut self, o: &OfferedUpdate) {
+        if o.left_out().is_some() && !self.user_touched.contains(&o.candidate.id) {
+            self.skipped.candidates.insert(o.candidate.id.clone());
+        }
+        if let Some(i) = self.drivers.iter().enumerate().position(|(idx, d)| {
+            can_group_with(d, o)
+                && !self.sent.contains(&idx)
+                && !self.queue.contains(&idx)
+                && self.active != Some(idx)
+        }) {
+            let d = &mut self.drivers[i];
+            let mi = d.members.len();
+            d.members.push(Member::new(o.clone()));
+            d.sync_name();
+            self.by_id.insert(o.candidate.id.clone(), (i, mi));
+            // Keep wedge skip state consistent across grouped members.
+            if self.is_skip(i) {
+                self.skipped.candidates.insert(o.candidate.id.clone());
+            }
+            return;
+        }
+        let i = self.drivers.len();
+        self.by_id.insert(o.candidate.id.clone(), (i, 0));
+        self.drivers
+            .push(Driver::new(o.clone(), self.install_scale));
+    }
+
+    /// Replaces one member inside wedge `i`, splitting it out into its own
+    /// wedge if the replacement no longer matches its group.
+    fn replace_member(&mut self, i: usize, mi: usize, o: &OfferedUpdate) {
+        let old_id = self.drivers[i].members[mi].offer.candidate.id.clone();
+        self.by_id.remove(&old_id);
+        self.skipped.candidates.remove(&old_id);
+        if self.drivers[i].members.len() == 1 {
+            self.drivers[i] = Driver::new(o.clone(), self.install_scale);
+            self.by_id.insert(o.candidate.id.clone(), (i, 0));
+            if o.left_out().is_some() && !self.user_touched.contains(&o.candidate.id) {
+                self.skipped.candidates.insert(o.candidate.id.clone());
+            }
+        } else {
+            self.drivers[i].members.remove(mi);
+            self.drivers[i].offer = self.drivers[i].members[0].offer.clone();
+            self.drivers[i].sync_name();
+            self.drivers[i].sync_aggregate();
+            for (idx, m) in self.drivers[i].members.iter().enumerate() {
+                self.by_id.insert(m.offer.candidate.id.clone(), (i, idx));
+            }
+            self.insert_or_group_offer(o);
+        }
+    }
+
     /// The evaluation so far (one offer per device). Adds new drivers and
     /// replaces a device's offer when a better one arrived.
     pub(crate) fn scan_offers(&mut self, offers: &[OfferedUpdate]) {
@@ -759,15 +1212,10 @@ impl Model {
             if self.by_id.contains_key(&o.candidate.id) {
                 continue;
             }
-            if let Some(i) = self.drivers.iter().position(|d| same_slot(d, o)) {
-                self.by_id.remove(self.drivers[i].id());
-                self.drivers[i] = Driver::new(o.clone(), self.install_scale);
-                self.by_id.insert(o.candidate.id.clone(), i);
+            if let Some((i, mi)) = self.find_slot(o) {
+                self.replace_member(i, mi, o);
             } else {
-                self.by_id
-                    .insert(o.candidate.id.clone(), self.drivers.len());
-                self.drivers
-                    .push(Driver::new(o.clone(), self.install_scale));
+                self.insert_or_group_offer(o);
             }
         }
         self.rebuild_ring();
@@ -779,10 +1227,17 @@ impl Model {
         let n = self.n();
         if n > 0 {
             self.mode = Mode::Results;
-            vec![Effect::Announce(format!(
-                "{n} update{}",
-                if n == 1 { "" } else { "s" }
-            ))]
+            let scope = self.scope();
+            let pend = self.pend_in(&scope);
+            let sk = self.skip_in(&scope);
+            if pend == 0 && self.only_left_out(&scope) {
+                vec![Effect::Announce(format!("Up to date, {sk} left out"))]
+            } else {
+                vec![Effect::Announce(format!(
+                    "{n} update{}",
+                    if n == 1 { "" } else { "s" }
+                ))]
+            }
         } else {
             self.mode = Mode::UpToDate;
             vec![Effect::Announce("Up to date".into())]
@@ -790,10 +1245,11 @@ impl Model {
     }
 
     /// Offers that arrived after the scan ended (a slow source such as the
-    /// Update Catalog). Adds drivers for new devices and replaces a device's
-    /// offer only while that driver is untouched (pending, not queued, not
-    /// skipped). Done or up to date goes back to results when something was
-    /// added. Returns whether anything changed.
+    /// Update Catalog or background driver-pack indexing). Adds drivers for
+    /// new devices and replaces a device's offer only while that driver is
+    /// untouched (pending, not queued, not explicitly skipped/included). Done
+    /// or up to date goes back to results when something was added. Returns
+    /// whether anything changed.
     pub(crate) fn late_offers(&mut self, offers: &[OfferedUpdate]) -> bool {
         if !matches!(
             self.mode,
@@ -807,27 +1263,24 @@ impl Model {
             if self.by_id.contains_key(&o.candidate.id) {
                 continue;
             }
-            match self.drivers.iter().position(|d| same_slot(d, o)) {
-                Some(i) => {
+            match self.find_slot(o) {
+                Some((i, mi)) => {
                     let d = &self.drivers[i];
                     let untouched = d.st == St::Pend
                         && d.failures == 0
                         && !self.sent.contains(&i)
                         && !self.queue.contains(&i)
                         && self.active != Some(i)
-                        && !self.skipped.candidates.contains(d.id());
+                        && d.members
+                            .iter()
+                            .all(|m| !self.user_touched.contains(&m.offer.candidate.id));
                     if untouched {
-                        self.by_id.remove(self.drivers[i].id());
-                        self.drivers[i] = Driver::new(o.clone(), self.install_scale);
-                        self.by_id.insert(o.candidate.id.clone(), i);
+                        self.replace_member(i, mi, o);
                         changed = true;
                     }
                 }
                 None => {
-                    self.by_id
-                        .insert(o.candidate.id.clone(), self.drivers.len());
-                    self.drivers
-                        .push(Driver::new(o.clone(), self.install_scale));
+                    self.insert_or_group_offer(o);
                     changed = true;
                     added = true;
                 }
@@ -847,19 +1300,30 @@ impl Model {
     /// was installed this session, is pending again. Returns whether the
     /// ring changed.
     pub(crate) fn rolled_back(&mut self, device: &detent_core::ids::DeviceInstanceId) -> bool {
-        let Some(i) = self
-            .drivers
-            .iter()
-            .position(|d| &d.offer.candidate.device == device && d.st == St::Done)
-        else {
+        let mut found = None;
+        for (i, d) in self.drivers.iter().enumerate() {
+            if let Some(mi) = d
+                .members
+                .iter()
+                .position(|m| &m.offer.candidate.device == device && m.st == St::Done)
+            {
+                found = Some((i, mi));
+                break;
+            }
+        }
+        let Some((i, mi)) = found else {
             return false;
         };
         let d = &mut self.drivers[i];
-        d.st = St::Pend;
-        d.dl = 0.0;
-        d.fill = 0.0;
-        d.reboot_required = false;
-        self.session.retain(|&s| s != i);
+        let m = &mut d.members[mi];
+        m.st = St::Pend;
+        m.dl = 0.0;
+        m.fill = 0.0;
+        m.reboot_required = false;
+        d.sync_aggregate();
+        if d.members.iter().all(|m| m.st != St::Done) {
+            self.session.retain(|&s| s != i);
+        }
         if matches!(self.mode, Mode::Done | Mode::UpToDate) {
             self.mode = Mode::Results;
         }
@@ -918,13 +1382,25 @@ impl Model {
     /// Queues one driver explicitly (an arc or row click). Includes it first
     /// if it was skipped; retries it if it failed.
     pub(crate) fn enqueue(&mut self, i: usize, now: f64) -> Vec<Effect> {
-        let id = self.drivers[i].id().clone();
-        self.skipped.candidates.remove(&id);
+        for m in &self.drivers[i].members {
+            self.skipped.candidates.remove(&m.offer.candidate.id);
+            self.user_touched.insert(m.offer.candidate.id.clone());
+        }
         self.drivers[i].pop_at = Some(now);
         let fx = if self.drivers[i].st == St::Failed && self.sent.contains(&i) {
-            self.drivers[i].st = St::Pend;
+            let mut controls = Vec::new();
+            let d = &mut self.drivers[i];
+            for m in &mut d.members {
+                if m.st == St::Failed {
+                    m.st = St::Pend;
+                    m.dl = 0.0;
+                    m.fill = 0.0;
+                    controls.push(Effect::Control(Control::Retry(m.offer.candidate.id.clone())));
+                }
+            }
+            d.sync_aggregate();
             self.queue_insert(i);
-            vec![Effect::Control(Control::Retry(id))]
+            controls
         } else {
             self.send(&[i], now)
         };
@@ -933,27 +1409,31 @@ impl Model {
     }
 
     fn send(&mut self, add: &[usize], _now: f64) -> Vec<Effect> {
+        let mut offers: Vec<OfferedUpdate> = Vec::new();
         for &i in add {
             let d = &mut self.drivers[i];
-            d.st = St::Pend;
-            d.dl = 0.0;
-            d.fill = 0.0;
+            for m in &mut d.members {
+                if m.st != St::Done {
+                    m.st = St::Pend;
+                    m.dl = 0.0;
+                    m.fill = 0.0;
+                    offers.push(m.offer.clone());
+                }
+            }
+            d.sync_aggregate();
             if !self.sent.contains(&i) {
                 self.sent.push(i);
             }
             self.queue_insert(i);
         }
         if self.batch_open {
-            add.iter()
-                .map(|&i| {
-                    Effect::Control(Control::Enqueue(Box::new(self.drivers[i].offer.clone())))
-                })
+            offers
+                .into_iter()
+                .map(|o| Effect::Control(Control::Enqueue(Box::new(o))))
                 .collect()
         } else {
             self.batch_open = true;
             self.batch_started = false;
-            let offers: Vec<OfferedUpdate> =
-                add.iter().map(|&i| self.drivers[i].offer.clone()).collect();
             let ids = offers.iter().map(|o| o.candidate.id.clone()).collect();
             vec![Effect::Start(batch::plan(
                 &offers,
@@ -1008,10 +1488,15 @@ impl Model {
         }
         self.queue.retain(|&q| q != i);
         self.sent.retain(|&q| q != i);
-        self.drivers[i].dl = 0.0;
-        let mut fx = vec![Effect::Control(Control::Dequeue(
-            self.drivers[i].id().clone(),
-        ))];
+        let mut fx = Vec::new();
+        let d = &mut self.drivers[i];
+        for m in &mut d.members {
+            if m.st != St::Done {
+                m.dl = 0.0;
+                fx.push(Effect::Control(Control::Dequeue(m.offer.candidate.id.clone())));
+            }
+        }
+        d.sync_aggregate();
         if self.queue.is_empty() && self.active.is_none() {
             fx.extend(self.finish_work());
         }
@@ -1026,17 +1511,36 @@ impl Model {
         }
         let mut fx = Vec::new();
         for &i in &can {
-            let id = self.drivers[i].id().clone();
+            let member_ids: Vec<CandidateId> = self.drivers[i]
+                .members
+                .iter()
+                .map(|m| m.offer.candidate.id.clone())
+                .collect();
+            for id in &member_ids {
+                self.user_touched.insert(id.clone());
+            }
             if on {
-                self.skipped.candidates.insert(id.clone());
+                for id in &member_ids {
+                    self.skipped.candidates.insert(id.clone());
+                }
                 if self.queue.contains(&i) {
                     self.queue.retain(|&q| q != i);
                     self.sent.retain(|&q| q != i);
-                    self.drivers[i].dl = 0.0;
-                    fx.push(Effect::Control(Control::Dequeue(id)));
+                    let d = &mut self.drivers[i];
+                    for m in &mut d.members {
+                        if m.st != St::Done {
+                            m.dl = 0.0;
+                            fx.push(Effect::Control(Control::Dequeue(
+                                m.offer.candidate.id.clone(),
+                            )));
+                        }
+                    }
+                    d.sync_aggregate();
                 }
             } else {
-                self.skipped.candidates.remove(&id);
+                for id in &member_ids {
+                    self.skipped.candidates.remove(id);
+                }
             }
         }
         let who = if can.len() == 1 {
@@ -1114,18 +1618,30 @@ impl Model {
     pub(crate) fn knob_click(&mut self, now: f64) -> (KnobAction, Vec<Effect>) {
         match self.mode {
             Mode::Idle | Mode::Done | Mode::UpToDate => (KnobAction::Scan, Vec::new()),
-            Mode::Results | Mode::Working => {
+            Mode::Results => {
+                let scope = self.scope();
+                if self.pend_in(&scope) == 0 && self.zoom.is_none() && self.only_left_out(&scope) {
+                    (KnobAction::Scan, Vec::new())
+                } else {
+                    (KnobAction::None, self.update_all(&scope, now))
+                }
+            }
+            Mode::Working => {
                 let scope = self.scope();
                 (KnobAction::None, self.update_all(&scope, now))
             }
             Mode::Error => {
+                if self.error_needs_rescan() {
+                    return (KnobAction::Scan, Vec::new());
+                }
                 let f = self.failed();
                 if f.is_empty() {
                     return (KnobAction::None, Vec::new());
                 }
-                let skip = f
-                    .iter()
-                    .all(|&i| self.drivers[i].failure_action == Some(FailureAction::Skip));
+                let skip = f.iter().all(|&i| {
+                    self.drivers[i].failure_action == Some(FailureAction::Skip)
+                        || self.drivers[i].failure_action.is_none()
+                });
                 if skip {
                     (KnobAction::None, self.skip_failed())
                 } else {
@@ -1143,20 +1659,26 @@ impl Model {
         }
     }
 
-    /// After a second failure: the failed drivers become ordinary skips and
-    /// the batch carries on (SPEC §6 "Failure Skip").
+    /// After a second failure (or non-retryable failure): the failed drivers
+    /// become ordinary skips and the batch carries on (SPEC §6 "Failure Skip").
     fn skip_failed(&mut self) -> Vec<Effect> {
         let f = self.failed();
         let mut fx = Vec::new();
         for &i in &f {
-            let id = self.drivers[i].id().clone();
             let d = &mut self.drivers[i];
-            d.st = St::Pend;
-            d.dl = 0.0;
-            d.fill = 0.0;
-            self.skipped.candidates.insert(id.clone());
+            for m in &mut d.members {
+                if m.st == St::Failed {
+                    let id = m.offer.candidate.id.clone();
+                    m.st = St::Pend;
+                    m.dl = 0.0;
+                    m.fill = 0.0;
+                    self.skipped.candidates.insert(id.clone());
+                    self.user_touched.insert(id.clone());
+                    fx.push(Effect::Control(Control::Dequeue(id)));
+                }
+            }
+            d.sync_aggregate();
             self.sent.retain(|&q| q != i);
-            fx.push(Effect::Control(Control::Dequeue(id)));
         }
         let who = if f.len() == 1 {
             self.drivers[f[0]].name.clone()
@@ -1219,7 +1741,7 @@ impl Model {
         }
         let mine: Vec<usize> = items
             .iter()
-            .filter_map(|it| self.by_id.get(&it.id).copied())
+            .filter_map(|it| self.by_id.get(&it.id).map(|&(i, _)| i))
             .collect();
         if mine.is_empty() {
             return None;
@@ -1228,7 +1750,9 @@ impl Model {
         self.batch_open = true;
         self.batch_started = true;
         for &i in &mine {
-            self.skipped.candidates.remove(self.drivers[i].id());
+            for m in &self.drivers[i].members {
+                self.skipped.candidates.remove(&m.offer.candidate.id);
+            }
             if !self.sent.contains(&i) {
                 self.sent.push(i);
             }
@@ -1258,7 +1782,7 @@ impl Model {
             BatchEvent::Progress { eta, downloads, .. } => {
                 self.eta = *eta;
                 for p in downloads {
-                    if let Some(&i) = self.by_id.get(&p.id)
+                    if let Some(&(i, mi)) = self.by_id.get(&p.id)
                         && self.sent.contains(&i)
                         && p.total > 0
                     {
@@ -1268,8 +1792,10 @@ impl Model {
                             reason = "a 0..=1 fraction"
                         )]
                         let f = (p.done as f64 / p.total as f64) as f32;
-                        self.drivers[i].dl = f.clamp(0.0, 1.0);
-                        self.drivers[i].dl_unknown = false;
+                        let d = &mut self.drivers[i];
+                        d.members[mi].dl = f.clamp(0.0, 1.0);
+                        d.members[mi].dl_unknown = false;
+                        d.sync_aggregate();
                     }
                 }
                 Vec::new()
@@ -1291,10 +1817,14 @@ impl Model {
                 // Nothing still queued can progress once the batch is over
                 // (the helper went away, or the batch ended under us).
                 for i in std::mem::take(&mut self.queue) {
-                    if self.drivers[i].st == St::Pend {
-                        self.drivers[i].dl = 0.0;
-                        self.drivers[i].installing_since = None;
+                    let d = &mut self.drivers[i];
+                    for m in &mut d.members {
+                        if m.st == St::Pend {
+                            m.dl = 0.0;
+                            m.installing_since = None;
+                        }
                     }
+                    d.sync_aggregate();
                 }
                 self.active = None;
                 self.batch_open = false;
@@ -1317,7 +1847,7 @@ impl Model {
     fn rejected(&mut self, action: &Control, error: &ActionError) -> Vec<Effect> {
         let (id, retry) = match action {
             Control::Dequeue(id) => {
-                if let Some(&i) = self.by_id.get(id)
+                if let Some(&(i, _)) = self.by_id.get(id)
                     && matches!(error, ActionError::AlreadyInstalling)
                 {
                     self.skipped.candidates.remove(id);
@@ -1336,21 +1866,26 @@ impl Model {
             Control::Retry(id) => (id, true),
             Control::Cancel | Control::Close => return Vec::new(),
         };
-        let Some(&i) = self.by_id.get(id) else {
+        let Some(&(i, mi)) = self.by_id.get(id) else {
             return Vec::new();
         };
         if self.active == Some(i) || !self.queue.contains(&i) {
             return Vec::new();
         }
-        self.queue.retain(|&q| q != i);
         let d = &mut self.drivers[i];
-        d.dl = 0.0;
+        d.members[mi].dl = 0.0;
         d.pop_at = None;
-        if retry && d.failures > 0 {
+        if retry && d.members[mi].failures > 0 {
             // Still failed: Retry (or Skip) stays on the knob.
-            d.st = St::Failed;
-        } else {
-            self.sent.retain(|&q| q != i);
+            d.members[mi].st = St::Failed;
+        }
+        d.sync_aggregate();
+        let any_pend = d.members.iter().any(|m| m.st == St::Pend);
+        if !any_pend || !retry {
+            self.queue.retain(|&q| q != i);
+            if !retry {
+                self.sent.retain(|&q| q != i);
+            }
         }
         if self.mode == Mode::Working && self.queue.is_empty() && self.active.is_none() {
             self.finish_work()
@@ -1360,16 +1895,18 @@ impl Model {
     }
 
     fn apply_item(&mut self, it: &ItemView, now: f64) -> Vec<Effect> {
-        let Some(&i) = self.by_id.get(&it.id) else {
+        let Some(&(i, mi)) = self.by_id.get(&it.id) else {
             return Vec::new();
         };
         if !self.sent.contains(&i) {
             return Vec::new();
         }
         let mut fx = Vec::new();
-        let d = &mut self.drivers[i];
-        d.dl_unknown = matches!(it.state, ItemState::Downloading { total: 0, .. });
-        d.loading = matches!(it.state, ItemState::Downloading { .. });
+        let was_wedge_st = self.drivers[i].st;
+        let wedge_name = self.drivers[i].name.clone();
+        let m = &mut self.drivers[i].members[mi];
+        m.dl_unknown = matches!(it.state, ItemState::Downloading { total: 0, .. });
+        m.loading = matches!(it.state, ItemState::Downloading { .. });
         match &it.state {
             ItemState::Queued => {}
             ItemState::Downloading { done, total } => {
@@ -1380,65 +1917,69 @@ impl Model {
                         reason = "a 0..=1 fraction"
                     )]
                     let f = (*done as f64 / *total as f64) as f32;
-                    d.dl = f.clamp(0.0, 1.0);
+                    m.dl = f.clamp(0.0, 1.0);
                 }
             }
-            ItemState::Verifying | ItemState::Ready => d.dl = 1.0,
+            ItemState::Verifying | ItemState::Ready => m.dl = 1.0,
             ItemState::Installing => {
-                d.dl = 1.0;
+                m.dl = 1.0;
+                m.installing_since = Some(now);
                 if self.active != Some(i) {
-                    d.installing_since = Some(now);
-                    fx.push(Effect::Announce(format!("Installing {}", d.name)));
+                    fx.push(Effect::Announce(format!("Installing {wedge_name}")));
                 }
                 self.active = Some(i);
             }
             ItemState::Done { reboot_required } => {
-                d.st = St::Done;
-                d.dl = 1.0;
-                d.fill = 1.0;
-                d.installing_since = None;
-                d.reboot_required = *reboot_required;
+                m.st = St::Done;
+                m.dl = 1.0;
+                m.fill = 1.0;
+                m.installing_since = None;
+                m.reboot_required = *reboot_required;
                 if *reboot_required {
                     self.needs_restart = true;
                 }
                 if !self.session.contains(&i) {
                     self.session.push(i);
                 }
-                self.queue.retain(|&q| q != i);
-                if self.active == Some(i) {
-                    self.active = None;
-                }
             }
-            ItemState::Failed { message, .. } => {
-                let was = d.st;
-                d.st = St::Failed;
-                d.fail_note = Some(short_note(message)).filter(|n| !n.is_empty());
-                d.dl = 0.0;
-                d.fill = 0.0;
-                d.installing_since = None;
-                d.failures = it.failures;
-                d.failure_action = it.failure_action;
-                if was != St::Failed {
-                    fx.push(Effect::Announce(format!("{} failed", d.name)));
-                }
-                self.queue.retain(|&q| q != i);
-                if self.active == Some(i) {
-                    self.active = None;
+            ItemState::Failed {
+                stage,
+                retryable,
+                message,
+            } => {
+                m.st = St::Failed;
+                m.fail_stage = Some(*stage);
+                m.fail_retryable = *retryable;
+                m.fail_note = Some(short_note(message)).filter(|n| !n.is_empty());
+                m.dl = 0.0;
+                m.fill = 0.0;
+                m.installing_since = None;
+                m.failures = it.failures;
+                m.failure_action = it.failure_action;
+                if was_wedge_st != St::Failed {
+                    fx.push(Effect::Announce(format!("{wedge_name} failed")));
                 }
             }
             ItemState::Cancelled => {
-                d.st = St::Pend;
-                d.dl = 0.0;
-                d.fill = 0.0;
-                d.installing_since = None;
-                self.queue.retain(|&q| q != i);
-                self.sent.retain(|&q| q != i);
-                if self.active == Some(i) {
-                    self.active = None;
-                }
+                m.st = St::Pend;
+                m.dl = 0.0;
+                m.fill = 0.0;
+                m.installing_since = None;
             }
         }
-        if !it.state.is_terminal() && !matches!(it.state, ItemState::Cancelled) {
+        let d = &mut self.drivers[i];
+        d.sync_aggregate();
+        let any_installing = d.members.iter().any(|m| m.installing_since.is_some());
+        if self.active == Some(i) && !any_installing {
+            self.active = None;
+        }
+        let all_terminal = d.members.iter().all(|m| m.st != St::Pend);
+        if matches!(it.state, ItemState::Cancelled) && d.members.iter().all(|m| m.st == St::Pend) {
+            self.queue.retain(|&q| q != i);
+            self.sent.retain(|&q| q != i);
+        } else if all_terminal {
+            self.queue.retain(|&q| q != i);
+        } else if !it.state.is_terminal() && !matches!(it.state, ItemState::Cancelled) {
             self.queue_insert(i);
         }
         fx
@@ -1449,10 +1990,18 @@ impl Model {
     pub(crate) fn tick_install(&mut self, now: f64) {
         if let Some(i) = self.active {
             let d = &mut self.drivers[i];
-            if let Some(t0) = d.installing_since {
-                #[allow(clippy::cast_possible_truncation, reason = "fraction")]
-                let f = ((now - t0) / d.install_secs.max(0.1)) as f32;
-                d.fill = f.clamp(0.0, 0.92);
+            let secs = d.install_secs.max(0.1);
+            let mut changed = false;
+            for m in &mut d.members {
+                if let Some(t0) = m.installing_since {
+                    #[allow(clippy::cast_possible_truncation, reason = "fraction")]
+                    let f = ((now - t0) / secs) as f32;
+                    m.fill = f.clamp(0.0, 0.92);
+                    changed = true;
+                }
+            }
+            if changed {
+                d.sync_aggregate();
             }
         }
     }
@@ -1477,26 +2026,52 @@ impl Model {
         items
     }
 
-    /// One driver was rolled back (or the rollback failed).
+    /// One driver wedge was rolled back (or the rollback failed).
     pub(crate) fn undo_one(&mut self, i: usize, ok: bool) {
         if ok {
             let d = &mut self.drivers[i];
-            d.st = St::Pend;
-            d.dl = 0.0;
-            d.fill = 0.0;
-            d.reboot_required = false;
+            for m in &mut d.members {
+                m.st = St::Pend;
+                m.dl = 0.0;
+                m.fill = 0.0;
+                m.reboot_required = false;
+            }
+            d.sync_aggregate();
             self.session.retain(|&s| s != i);
+        }
+    }
+
+    /// One member of a grouped wedge was rolled back.
+    pub(crate) fn undo_member(&mut self, i: usize, mi: usize, ok: bool) {
+        if ok {
+            let d = &mut self.drivers[i];
+            if let Some(m) = d.members.get_mut(mi) {
+                m.st = St::Pend;
+                m.dl = 0.0;
+                m.fill = 0.0;
+                m.reboot_required = false;
+            }
+            d.sync_aggregate();
+            if d.members.iter().all(|m| m.st != St::Done) {
+                self.session.retain(|&s| s != i);
+            }
         }
     }
 
     /// Undo finished; `restart` if Windows asked for one (a display driver).
     pub(crate) fn undo_end(&mut self, restart: bool) -> Vec<Effect> {
         for d in &mut self.drivers {
-            if d.st == St::Failed {
-                d.st = St::Pend;
+            for m in &mut d.members {
+                if m.st == St::Failed {
+                    m.st = St::Pend;
+                }
+                m.failures = 0;
+                m.failure_action = None;
+                m.fail_stage = None;
+                m.fail_retryable = false;
+                m.fail_note = None;
             }
-            d.failures = 0;
-            d.failure_action = None;
+            d.sync_aggregate();
         }
         self.needs_restart = restart;
         self.undo_restart = restart;
@@ -1535,6 +2110,30 @@ impl Model {
             self.mode = Mode::Done;
         }
     }
+}
+
+/// Extracts a short, calm clause from `note` if it fits cleanly (~52 chars),
+/// otherwise returns `fallback`.
+fn brief_reason(note: Option<&str>, fallback: &str) -> String {
+    let Some(raw) = note.map(str::trim).filter(|s| !s.is_empty()) else {
+        return fallback.to_owned();
+    };
+    let trimmed = raw
+        .strip_prefix("Detent's helper refused this driver after checking the package: ")
+        .or_else(|| raw.strip_prefix("Detent\u{2019}s helper refused this driver after checking the package: "))
+        .unwrap_or(raw);
+    let first = trimmed
+        .split(['.', ';', '\n'])
+        .next()
+        .map(str::trim)
+        .unwrap_or("");
+    if !first.is_empty() && first.chars().count() <= 52 {
+        let mut chars = first.chars();
+        if let Some(c) = chars.next() {
+            return format!("{}{}", c.to_uppercase(), chars.as_str());
+        }
+    }
+    fallback.to_owned()
 }
 
 /// The ETA face and its spoken form.
@@ -2252,5 +2851,219 @@ mod tests {
         busy.mode = Mode::Scanning;
         busy.resume_restart();
         assert_eq!(busy.mode, Mode::Scanning);
+    }
+
+    #[test]
+    fn inbox_wrapper_auto_skips_and_only_left_out_offers_rescan() {
+        use detent_core::{
+            device::{Candidate, SignerClass, UntrustedText},
+            effect::PackageEffect,
+            ids::{DepotOfferId, DeviceInstanceId, HardwareId},
+            policy::OfferReason,
+        };
+
+        let make_wrapper = |id: &str| OfferedUpdate {
+            candidate: Candidate {
+                id: CandidateId::new(id).unwrap(),
+                device: DeviceInstanceId::new(r"USB\VID_1B1C&PID_0C0B\1").unwrap(),
+                source: CandidateSource::Depot {
+                    upstream: "sdio".into(),
+                    offer_id: DepotOfferId::new("sdio:DP_Misc.7z/Corsair/CorsairHID.inf").unwrap(),
+                    hardware_id: HardwareId::new(r"USB\VID_1B1C&PID_0C0B").unwrap(),
+                },
+                version: Some("1.0.29.0".parse().unwrap()),
+                date: None,
+                provider: Some("Corsair".into()),
+                size_bytes: 847_000,
+                signer: SignerClass::Whql,
+                match_rank: None,
+                class_guid: None,
+                title: UntrustedText::new("Corsair Lighting Node PRO"),
+                reboot_likely: false,
+                effect: PackageEffect::InboxWrapper,
+            },
+            device_name: UntrustedText::new("USB Input Device"),
+            installed_version: Some("10.0.26100.1".parse().unwrap()),
+            category: Category::Input,
+            tier: Tier::Normal,
+            reason: OfferReason::ReplacesGeneric,
+        };
+
+        let mut m = Model::new(1.0);
+        m.scan_start();
+        m.scan_offers(&[make_wrapper("depot:corsair:1")]);
+        let fx = m.scan_end();
+        assert_eq!(m.mode, Mode::Results);
+        assert_eq!(m.n(), 1);
+        assert_eq!(m.drivers[0].name, "Corsair Lighting Node PRO");
+        assert_eq!(m.drivers[0].raw_device_name, "USB Input Device");
+        assert!(m.is_skip(0));
+        assert!(!m.has_installable());
+        assert!(fx.contains(&Effect::Announce("Up to date, 1 left out".into())));
+        let knob = m.knob("", 1);
+        assert_eq!(knob.face, Face::Check);
+        assert_eq!(knob.alt, Some(Face::Scan));
+        assert_eq!(m.knob_click(0.0).0, KnobAction::Scan);
+
+        // Including it moves it into the installable count.
+        m.set_skip(&[0], false);
+        assert!(!m.is_skip(0));
+        assert!(m.has_installable());
+        assert_eq!(m.knob("", 1).face, Face::Count { text: "1".into(), down: true, zero: false });
+    }
+
+    #[test]
+    fn identical_devices_collapse_into_one_grouped_wedge() {
+        use detent_core::{
+            device::{Candidate, SignerClass, UntrustedText},
+            effect::PackageEffect,
+            ids::{DepotOfferId, DeviceInstanceId, HardwareId},
+            policy::OfferReason,
+        };
+
+        let make = |dev: &str, id: &str| OfferedUpdate {
+            candidate: Candidate {
+                id: CandidateId::new(id).unwrap(),
+                device: DeviceInstanceId::new(dev).unwrap(),
+                source: CandidateSource::Depot {
+                    upstream: "catalog".into(),
+                    offer_id: DepotOfferId::new("catalog:amd-pci-123").unwrap(),
+                    hardware_id: HardwareId::new(r"PCI\VEN_1022&DEV_145A").unwrap(),
+                },
+                version: Some("1.0.0.90".parse().unwrap()),
+                date: None,
+                provider: Some("AMD".into()),
+                size_bytes: 34_000,
+                signer: SignerClass::Whql,
+                match_rank: None,
+                class_guid: None,
+                title: UntrustedText::new("AMD PCI"),
+                reboot_likely: false,
+                effect: PackageEffect::Driver,
+            },
+            device_name: UntrustedText::new("AMD PCI"),
+            installed_version: None,
+            category: Category::System,
+            tier: Tier::Normal,
+            reason: OfferReason::MissingDriver,
+        };
+
+        let o1 = make(r"PCI\VEN_1022&DEV_145A\1", "depot:catalog:amd-pci-123#dev1");
+        let o2 = make(r"PCI\VEN_1022&DEV_1455\2", "depot:catalog:amd-pci-123#dev2");
+        let mut m = Model::new(1.0);
+        m.scan_start();
+        m.scan_offers(&[o1.clone(), o2.clone()]);
+        m.scan_end();
+
+        assert_eq!(m.n(), 1);
+        assert_eq!(m.drivers[0].name, "AMD PCI \u{00d7}2");
+        assert_eq!(m.drivers[0].members.len(), 2);
+        assert!(m.key_label(Key::Driver(0)).starts_with("AMD PCI, 2 devices"));
+
+        // Installing the wedge starts a batch with both underlying devices.
+        let (_, fx) = m.knob_click(0.0);
+        let Some(Effect::Start(plan)) = fx.first() else {
+            panic!("expected Start: {fx:?}");
+        };
+        assert_eq!(plan.items.len(), 2);
+
+        // One installs, one fails -> wedge shows partial failure.
+        m.on_batch(
+            &BatchEvent::Item(ItemView {
+                id: o1.candidate.id.clone(),
+                tier: Tier::Normal,
+                size_bytes: 34_000,
+                state: ItemState::Done {
+                    reboot_required: false,
+                },
+                failures: 0,
+                failure_action: None,
+            }),
+            1.0,
+        );
+        m.on_batch(
+            &BatchEvent::Item(ItemView {
+                id: o2.candidate.id.clone(),
+                tier: Tier::Normal,
+                size_bytes: 34_000,
+                state: ItemState::Failed {
+                    stage: Stage::Install,
+                    retryable: true,
+                    message: "Windows returned 0x80070002 (cannot find the file).".into(),
+                },
+                failures: 1,
+                failure_action: Some(FailureAction::Retry),
+            }),
+            2.0,
+        );
+        m.on_batch(
+            &BatchEvent::Idle(BatchReport {
+                summary: detent_core::pipeline::Summary {
+                    done: 1,
+                    failed: 1,
+                    cancelled: 0,
+                    pending: 0,
+                    reboot_required: false,
+                    downloaded_bytes: 0,
+                    total_bytes: 0,
+                },
+                items: vec![],
+                installed: vec![],
+                restore_point: None,
+            }),
+            2.0,
+        );
+        assert_eq!(m.mode, Mode::Error);
+        assert_eq!(m.drivers[0].st, St::Failed);
+        assert_eq!(m.fail_summary(0), "1 of 2 failed \u{00b7} Missing file in package");
+
+        // Retry only retries the failed member (o2).
+        let (_, rfx) = m.knob_click(3.0);
+        assert_eq!(rfx, vec![Effect::Control(Control::Retry(o2.candidate.id))]);
+    }
+
+    #[test]
+    fn no_longer_offered_error_switches_knob_to_scan_again() {
+        let mut m = model();
+        m.knob_click(0.0);
+        for i in 0..m.n() {
+            let v = ItemView {
+                id: m.drivers[i].id().clone(),
+                tier: m.drivers[i].offer.tier,
+                size_bytes: 0,
+                state: ItemState::Failed {
+                    stage: Stage::Start(StartFailure::NoLongerOffered),
+                    retryable: false,
+                    message: "1 of the requested drivers are no longer offered; scan again".into(),
+                },
+                failures: 1,
+                failure_action: None,
+            };
+            m.on_batch(&BatchEvent::Item(v), 1.0);
+        }
+        m.on_batch(
+            &BatchEvent::Idle(BatchReport {
+                summary: detent_core::pipeline::Summary {
+                    done: 0,
+                    failed: 5,
+                    cancelled: 0,
+                    pending: 0,
+                    reboot_required: false,
+                    downloaded_bytes: 0,
+                    total_bytes: 0,
+                },
+                items: vec![],
+                installed: vec![],
+                restore_point: None,
+            }),
+            1.0,
+        );
+        assert_eq!(m.mode, Mode::Error);
+        assert!(m.error_needs_rescan());
+        assert_eq!(m.shared_start_failure(), Some(StartFailure::NoLongerOffered));
+        assert_eq!(m.fail_summary(0), "Offer changed \u{2014} scan again");
+        assert_eq!(m.knob("", 0).face, Face::Scan);
+        assert_eq!(m.caption(), "Scan again");
+        assert_eq!(m.knob_click(2.0).0, KnobAction::Scan);
     }
 }
