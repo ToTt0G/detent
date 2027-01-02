@@ -40,14 +40,14 @@ mod storage;
 pub mod swarm;
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use catalog::{Catalog, CatalogDiff, CatalogPack};
@@ -69,6 +69,56 @@ use crate::source::{
 
 /// How often SDIO's server is asked for a new torrent, at most.
 const CHECK_INTERVAL: Duration = Duration::from_secs(20 * 60 * 60);
+/// Per-file latency weight (in bytes) for index-download progress/ETA so many
+/// tiny `.bin` files don't skew time remaining.
+const INDEX_FILE_WEIGHT: u64 = 128 * 1024;
+/// Stop trying more indexes in one pass after this many consecutive errors
+/// (server unreachable or rate-limiting).
+const MAX_CONSECUTIVE_INDEX_FAILURES: usize = 5;
+/// Flush newly matched offers during streaming index sync at least this often.
+const STREAM_FLUSH_EVERY_PACKS: usize = 10;
+const STREAM_FLUSH_EVERY: Duration = Duration::from_secs(5);
+
+/// How index fetches handle a partial failure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IndexMode {
+    /// Depot: commit a new release only when every available index succeeds,
+    /// so a flaky download never withdraws offers.
+    WhenComplete,
+    /// PC: keep every verified index as it arrives and stream matching offers
+    /// even if some packs fail; resume the rest on the next scan.
+    AsTheyCome,
+}
+
+/// Progress of an SDIO index sync (`done` of `total` pack indexes, plus
+/// weighted byte counts for ETA estimation).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IndexProgress {
+    /// Indexes verified or accounted for so far.
+    pub done: usize,
+    /// Total packs with indexes in the release.
+    pub total: usize,
+    /// Weighted bytes completed so far.
+    pub bytes_done: u64,
+    /// Total weighted bytes across all indexes.
+    pub bytes_total: u64,
+}
+
+/// Outcome of an SDIO index sync in [`IndexMode::AsTheyCome`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SyncReport {
+    /// Packs whose index could not be downloaded (network/error, not 404).
+    pub failed_packs: usize,
+    /// Last error seen when `failed_packs > 0`.
+    pub last_error: Option<String>,
+    /// Whether every available index in the current release is on disk.
+    pub complete: bool,
+}
+
+/// Callback invoked as index downloads progress.
+pub type IndexProgressFn = Arc<dyn Fn(IndexProgress) + Send + Sync>;
+/// Callback invoked as matching offers are extracted from verified indexes.
+pub type OffersChunkFn = Arc<dyn Fn(Vec<IndexedOffer>) + Send + Sync>;
 
 /// The swarm settings for `depot.toml`'s `[torrent]` section.
 #[cfg(feature = "server")]
@@ -91,8 +141,18 @@ pub fn swarm_config(t: &TorrentConfig) -> SwarmConfig {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct Persisted {
     validators: Validators,
-    /// Unix seconds of the last torrent check.
+    /// Unix seconds of the last complete torrent check (or 304).
     last_check: u64,
+    /// Unix seconds of the last time every available index was verified.
+    #[serde(default)]
+    last_complete: u64,
+    /// Last index sync error, cleared once complete.
+    #[serde(default)]
+    last_error: Option<String>,
+    /// Packs whose index returned HTTP 404 in this release (`pack -> unix_secs`),
+    /// so missing web-seed indexes don't force full re-checks until `CHECK_INTERVAL`.
+    #[serde(default)]
+    absent: HashMap<String, u64>,
 }
 
 struct Current {
@@ -116,6 +176,8 @@ pub struct SdioUpstream {
     http: std::sync::OnceLock<Arc<dyn Http>>,
     web_seed_bytes: Arc<AtomicU64>,
     state: AsyncMutex<State>,
+    /// Serialises index syncs without blocking `state` reads in `fetch_inner`.
+    index_lock: AsyncMutex<()>,
     swarm: OnceCell<Arc<Swarm>>,
     /// One fetch per pack at a time.
     pack_locks: Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
@@ -145,9 +207,17 @@ async fn blocking<T: Send + 'static>(
 
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), SourceError> {
     let mut tmp = path.as_os_str().to_owned();
-    tmp.push(".tmp");
+    tmp.push(format!(
+        ".{}-{:08x}.tmp",
+        std::process::id(),
+        rand::random::<u32>()
+    ));
+    let tmp = PathBuf::from(tmp);
     fs::write(&tmp, bytes)?;
-    fs::rename(&tmp, path)?;
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e.into());
+    }
     Ok(())
 }
 
@@ -172,6 +242,7 @@ impl SdioUpstream {
             http: std::sync::OnceLock::new(),
             web_seed_bytes: Arc::new(AtomicU64::new(0)),
             state: AsyncMutex::new(State::default()),
+            index_lock: AsyncMutex::new(()),
             swarm: OnceCell::new(),
             pack_locks: Mutex::new(HashMap::new()),
         }
@@ -231,8 +302,10 @@ impl SdioUpstream {
     }
 
     async fn refresh_inner(&self, ctx: &Ctx) -> Result<IndexBatch, SourceError> {
+        let _idx = self.index_lock.lock().await;
+        self.sync_with(ctx, IndexMode::WhenComplete, None, None, None)
+            .await?;
         let mut state = self.state.lock().await;
-        self.sync(ctx, &mut state).await?;
         let Some(current) = state.current.as_ref() else {
             return Ok(IndexBatch::default());
         };
@@ -240,10 +313,11 @@ impl SdioUpstream {
             return Ok(IndexBatch::default());
         }
         let catalog = current.catalog.clone();
+        drop(state);
         let work = ctx.work_dir.clone();
         let offers =
             blocking(move || Ok(offers_from_disk(&work.join("indexes"), &catalog, None))).await?;
-        state.published = true;
+        self.state.lock().await.published = true;
         Ok(IndexBatch {
             offers,
             replace_all: true,
@@ -264,29 +338,64 @@ impl SdioUpstream {
     pub async fn offers_for_ids(
         &self,
         ctx: &Ctx,
-        ids: std::collections::HashSet<String>,
+        ids: HashSet<String>,
     ) -> Result<Vec<IndexedOffer>, SourceError> {
-        let mut state = self.state.lock().await;
-        self.sync(ctx, &mut state).await?;
-        let Some(current) = state.current.as_ref() else {
-            return Ok(Vec::new());
-        };
-        let catalog = current.catalog.clone();
-        drop(state);
-        let work = ctx.work_dir.clone();
-        blocking(move || {
-            Ok(offers_from_disk(
-                &work.join("indexes"),
-                &catalog,
-                Some(&ids),
-            ))
-        })
+        let collected = Arc::new(Mutex::new(Vec::<IndexedOffer>::new()));
+        let out = collected.clone();
+        let on_offers: OffersChunkFn = Arc::new(move |mut batch| {
+            out.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .append(&mut batch);
+        });
+        let _report = self
+            .offers_for_ids_streaming(ctx, ids, None, on_offers)
+            .await?;
+        let mut offers = std::mem::take(
+            &mut *collected
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        let mut seen = HashSet::new();
+        offers.retain(|o| seen.insert(o.offer_id.clone()));
+        Ok(offers)
+    }
+
+    /// Like [`SdioUpstream::offers_for_ids`], but streams matching offers
+    /// through `on_offers` as pack indexes are verified on disk and reports
+    /// download progress through `on_progress`. Keeps verified indexes on
+    /// disk across partial failures so the next scan resumes cleanly.
+    ///
+    /// # Errors
+    /// SDIO could not be reached and no usable indexes are on disk, or the
+    /// disk failed.
+    pub async fn offers_for_ids_streaming(
+        &self,
+        ctx: &Ctx,
+        ids: HashSet<String>,
+        on_progress: Option<IndexProgressFn>,
+        on_offers: OffersChunkFn,
+    ) -> Result<SyncReport, SourceError> {
+        let _idx = self.index_lock.lock().await;
+        self.sync_with(
+            ctx,
+            IndexMode::AsTheyCome,
+            on_progress,
+            Some(Arc::new(ids)),
+            Some(on_offers),
+        )
         .await
     }
 
     /// Brings the release on disk and in `state` up to date (see the
-    /// module docs, steps 1–3).
-    async fn sync(&self, ctx: &Ctx, state: &mut State) -> Result<(), SourceError> {
+    /// module docs, steps 1–3). Caller must hold `self.index_lock`.
+    async fn sync_with(
+        &self,
+        ctx: &Ctx,
+        mode: IndexMode,
+        on_progress: Option<IndexProgressFn>,
+        only_ids: Option<Arc<HashSet<String>>>,
+        on_offers: Option<OffersChunkFn>,
+    ) -> Result<SyncReport, SourceError> {
         let work = ctx.work_dir.clone();
         fs::create_dir_all(work.join("indexes"))?;
         let mut persisted: Persisted = fs::read(work.join("state.json"))
@@ -294,30 +403,68 @@ impl SdioUpstream {
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_default();
 
-        // What the last run left.
-        if state.current.is_none()
-            && let (Ok(torrent), Ok(cat)) = (
-                fs::read(work.join("SDIO_Update.torrent")),
-                fs::read(work.join("catalog.json")),
-            )
-            && let Ok(catalog) = serde_json::from_slice::<Catalog>(&cat)
-        {
-            state.current = Some(Current {
-                catalog: Arc::new(catalog),
-                torrent,
-            });
-        }
+        // What the last run left (brief state lock).
+        let current = {
+            let mut state = self.state.lock().await;
+            if state.current.is_none()
+                && let (Ok(torrent), Ok(cat)) = (
+                    fs::read(work.join("SDIO_Update.torrent")),
+                    fs::read(work.join("catalog.json")),
+                )
+                && let Ok(catalog) = serde_json::from_slice::<Catalog>(&cat)
+            {
+                state.current = Some(Current {
+                    catalog: Arc::new(catalog),
+                    torrent,
+                });
+            }
+            state
+                .current
+                .as_ref()
+                .map(|c| (c.catalog.clone(), c.torrent.clone()))
+        };
 
+        let emit_from_disk = |catalog: Arc<Catalog>,
+                              work: PathBuf,
+                              only_ids: Option<Arc<HashSet<String>>>,
+                              on_offers: Option<OffersChunkFn>| async move {
+            if let Some(cb) = on_offers {
+                let offers = blocking(move || {
+                    Ok(offers_from_disk(
+                        &work.join("indexes"),
+                        &catalog,
+                        only_ids.as_deref(),
+                    ))
+                })
+                .await?;
+                if !offers.is_empty() {
+                    cb(offers);
+                }
+            }
+            Ok::<_, SourceError>(())
+        };
+
+        let check_now = now();
         // A run that stopped between fetching a release's indexes and
         // recording the release leaves indexes missing: fetch it again.
-        let complete = state.current.as_ref().is_some_and(|c| {
-            c.catalog
-                .packs
-                .values()
-                .all(|p| p.index.is_none() || work.join("indexes").join(p.index_name()).is_file())
+        // Packs recorded in `absent` (404 on web seed within CHECK_INTERVAL)
+        // count as accounted for so they don't trigger endless re-checks.
+        let complete = current.as_ref().is_some_and(|(c, _)| {
+            c.packs.values().all(|p| {
+                p.index.is_none()
+                    || work.join("indexes").join(p.index_name()).is_file()
+                    || persisted
+                        .absent
+                        .get(&p.name)
+                        .is_some_and(|&t| check_now.saturating_sub(t) < CHECK_INTERVAL.as_secs())
+            })
         });
-        let due =
-            !complete || now().saturating_sub(persisted.last_check) >= CHECK_INTERVAL.as_secs();
+        let due = !complete
+            || check_now.saturating_sub(persisted.last_check) >= CHECK_INTERVAL.as_secs();
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let _stop = StopOnDrop(cancel.clone());
+
         let mut new_release = None;
         if due {
             let http = self.http(ctx);
@@ -326,92 +473,311 @@ impl SdioUpstream {
             } else {
                 Validators::default()
             };
-            let fetched = blocking(move || http::fetch_torrent(http.as_ref(), &validators)).await?;
-            persisted.last_check = now();
-            if let TorrentFetch::Fetched { bytes, validators } = fetched {
-                let parsed = {
-                    let b = bytes.clone();
-                    blocking(move || Catalog::parse(&b)).await?
-                };
-                let same = complete
-                    && state
-                        .current
-                        .as_ref()
-                        .is_some_and(|c| c.catalog.info_hash == parsed.info_hash);
-                if same {
-                    persisted.validators = validators;
-                } else {
-                    new_release = Some((parsed, bytes, validators));
+            let c_flag = cancel.clone();
+            let fetched = match blocking(move || {
+                http::fetch_torrent_cancelable(http.as_ref(), &validators, &c_flag)
+            })
+            .await
+            {
+                Ok(f) => f,
+                Err(e) => {
+                    // On a PC with cached indexes already on disk, emit them
+                    // and surface a partial warning rather than throwing away
+                    // working cached data.
+                    if mode == IndexMode::AsTheyCome
+                        && let Some((cat, _)) = current.as_ref()
+                    {
+                        emit_from_disk(cat.clone(), work.clone(), only_ids, on_offers).await?;
+                        return Ok(SyncReport {
+                            failed_packs: 1,
+                            last_error: Some(e.to_string()),
+                            complete: false,
+                        });
+                    }
+                    return Err(e);
+                }
+            };
+            match fetched {
+                TorrentFetch::NotModified => {
+                    persisted.last_check = now();
+                    persisted.last_error = None;
+                    write_atomic(&work.join("state.json"), &json(&persisted)?)?;
+                }
+                TorrentFetch::Fetched { bytes, validators } => {
+                    let parsed = {
+                        let b = bytes.clone();
+                        blocking(move || Catalog::parse(&b)).await?
+                    };
+                    let same = complete
+                        && current
+                            .as_ref()
+                            .is_some_and(|(c, _)| c.info_hash == parsed.info_hash);
+                    if same {
+                        persisted.last_check = now();
+                        persisted.validators = validators;
+                        persisted.last_error = None;
+                        write_atomic(&work.join("state.json"), &json(&persisted)?)?;
+                    } else {
+                        new_release = Some((parsed, bytes, validators));
+                    }
                 }
             }
-            // A new release is recorded (with its validators) only once
-            // its indexes are in, so a failure is retried next time.
-            write_atomic(&work.join("state.json"), &json(&persisted)?)?;
         }
 
-        if let Some((catalog, torrent, validators)) = new_release {
-            let old = state.current.as_ref().map(|c| c.catalog.clone());
-            let catalog = Arc::new(catalog);
-            self.fetch_indexes(self.http(ctx), &work, &catalog).await?;
-            let diff = CatalogDiff::between(old.as_deref(), &catalog);
-            tracing::info!(
-                info_hash = %catalog.info_hash,
-                packs = catalog.packs.len(),
-                unchanged = diff.unchanged.len(),
-                updated = diff.updated.len(),
-                added = diff.added.len(),
-                removed = diff.removed.len(),
-                "SDIO: new release"
-            );
-            write_atomic(&work.join("SDIO_Update.torrent"), &torrent)?;
-            write_atomic(&work.join("catalog.json"), &json(catalog.as_ref())?)?;
-            write_atomic(&work.join("last-diff.json"), &json(&diff)?)?;
-            persisted.validators = validators;
-            write_atomic(&work.join("state.json"), &json(&persisted)?)?;
-            state.current = Some(Current { catalog, torrent });
-            state.published = false;
+        let mut report = SyncReport {
+            failed_packs: 0,
+            last_error: None,
+            complete: true,
+        };
+
+        if let Some((parsed, torrent, validators)) = new_release {
+            let old = current.as_ref().map(|(c, _)| c.clone());
+            let changed = old
+                .as_ref()
+                .is_none_or(|o| o.info_hash != parsed.info_hash);
+            if changed {
+                persisted.absent.clear();
+            }
+            let catalog = Arc::new(parsed);
+            // In PC streaming mode, publish the catalog right away so offers
+            // streamed from verified indexes can be installed immediately even
+            // while remaining indexes download or if a later index fails.
+            if mode == IndexMode::AsTheyCome {
+                write_atomic(&work.join("SDIO_Update.torrent"), &torrent)?;
+                write_atomic(&work.join("catalog.json"), &json(catalog.as_ref())?)?;
+                let mut state = self.state.lock().await;
+                state.current = Some(Current {
+                    catalog: catalog.clone(),
+                    torrent: torrent.clone(),
+                });
+                state.published = false;
+            }
+            let outcome = self
+                .fetch_indexes(
+                    self.http(ctx),
+                    &work,
+                    &catalog,
+                    persisted.absent.clone(),
+                    cancel.clone(),
+                    on_progress,
+                    only_ids,
+                    on_offers,
+                )
+                .await?;
+            persisted.absent = outcome.absent;
+
+            if outcome.failed_packs == 0 {
+                let diff = CatalogDiff::between(old.as_deref(), &catalog);
+                tracing::info!(
+                    info_hash = %catalog.info_hash,
+                    packs = catalog.packs.len(),
+                    unchanged = diff.unchanged.len(),
+                    updated = diff.updated.len(),
+                    added = diff.added.len(),
+                    removed = diff.removed.len(),
+                    "SDIO: new release"
+                );
+                if mode == IndexMode::WhenComplete {
+                    write_atomic(&work.join("SDIO_Update.torrent"), &torrent)?;
+                    write_atomic(&work.join("catalog.json"), &json(catalog.as_ref())?)?;
+                }
+                write_atomic(&work.join("last-diff.json"), &json(&diff)?)?;
+                let ts = now();
+                persisted.validators = validators;
+                persisted.last_check = ts;
+                persisted.last_complete = ts;
+                persisted.last_error = None;
+                write_atomic(&work.join("state.json"), &json(&persisted)?)?;
+                let mut state = self.state.lock().await;
+                state.current = Some(Current { catalog, torrent });
+                state.published = false;
+            } else {
+                // Leave `last_check` and `validators` unchanged so the next
+                // scan resumes the missing indexes.
+                persisted.last_error = outcome.last_error.clone();
+                write_atomic(&work.join("state.json"), &json(&persisted)?)?;
+                let err_msg = outcome.last_error.clone().unwrap_or_else(|| {
+                    format!("{} driver pack indexes failed", outcome.failed_packs)
+                });
+                if mode == IndexMode::WhenComplete || outcome.usable_packs == 0 {
+                    return Err(SourceError::Network(err_msg));
+                }
+                report = SyncReport {
+                    failed_packs: outcome.failed_packs,
+                    last_error: outcome.last_error,
+                    complete: false,
+                };
+            }
+        } else if let Some((cat, _)) = current.as_ref() {
+            emit_from_disk(cat.clone(), work.clone(), only_ids, on_offers).await?;
         }
 
-        let Some(current) = state.current.as_ref() else {
-            return Ok(());
+        let active = {
+            let state = self.state.lock().await;
+            state
+                .current
+                .as_ref()
+                .map(|c| (c.catalog.clone(), c.torrent.clone()))
+        };
+        let Some((catalog, torrent)) = active else {
+            return Ok(report);
         };
         // Held packs follow the current release (a new one drops packs it
         // no longer has). Only if a swarm exists or packs are on disk.
         if self.swarm.initialized() || work.join("packs").join("swarm.json").is_file() {
             let swarm = self.swarm(ctx).await?;
-            swarm
-                .resume(current.torrent.clone(), &current.catalog)
-                .await?;
+            swarm.resume(torrent, &catalog).await?;
         }
-        Ok(())
+        Ok(report)
     }
 
-    /// Makes `indexes/` hold exactly the verified indexes of `catalog`.
+    /// Downloads and verifies every missing index of `catalog` into
+    /// `indexes/`. Keeps verified files on disk across partial failures, runs
+    /// a second pass for transient failures, stops early after
+    /// [`MAX_CONSECUTIVE_INDEX_FAILURES`], records 404s in `absent`, and
+    /// streams matching offers through `on_offers` as packs arrive.
+    #[allow(clippy::too_many_arguments, reason = "internal sync worker")]
     async fn fetch_indexes(
         &self,
         http: Arc<dyn Http>,
         work: &Path,
         catalog: &Arc<Catalog>,
-    ) -> Result<(), SourceError> {
+        mut absent: HashMap<String, u64>,
+        cancel: Arc<AtomicBool>,
+        on_progress: Option<IndexProgressFn>,
+        only_ids: Option<Arc<HashSet<String>>>,
+        on_offers: Option<OffersChunkFn>,
+    ) -> Result<FetchIndexesOutcome, SourceError> {
         let catalog = catalog.clone();
         let dir = work.join("indexes");
         blocking(move || {
-            let cancel = AtomicBool::new(false);
-            let mut wanted = std::collections::HashSet::new();
-            let mut missing = Vec::new();
-            for pack in catalog.packs.values() {
+            let check_now = now();
+            let mut wanted = HashSet::new();
+            let mut missing_in_torrent = Vec::new();
+            let mut packs: Vec<&CatalogPack> = catalog.packs.values().collect();
+            packs.sort_by(|a, b| a.name.cmp(&b.name));
+
+            let mut indexed: Vec<(&CatalogPack, &catalog::TorrentFile)> = Vec::new();
+            let mut bytes_total: u64 = 0;
+            for pack in packs {
                 let Some(file) = &pack.index else {
-                    missing.push(pack.name.clone());
+                    missing_in_torrent.push(pack.name.clone());
                     continue;
                 };
-                let name = pack.index_name();
-                let path = dir.join(&name);
-                wanted.insert(name);
+                wanted.insert(pack.index_name());
+                bytes_total = bytes_total
+                    .saturating_add(file.len)
+                    .saturating_add(INDEX_FILE_WEIGHT);
+                indexed.push((pack, file));
+            }
+            let total = indexed.len();
+            let mut done = 0usize;
+            let mut bytes_done: u64 = 0;
+            let mut usable_packs = 0usize;
+            let mut todo: Vec<(&CatalogPack, &catalog::TorrentFile)> = Vec::new();
+            let mut seen_offers = HashSet::<String>::new();
+            let mut cached_offers = Vec::<IndexedOffer>::new();
+
+            // Pass 0: verify indexes already on disk and count recently-absent 404s.
+            for (pack, file) in indexed {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(SourceError::Other("cancelled".into()));
+                }
+                let path = dir.join(pack.index_name());
                 if let Ok(bytes) = fs::read(&path)
                     && catalog.verify_file(file, &bytes).is_ok()
                 {
+                    done += 1;
+                    usable_packs += 1;
+                    bytes_done = bytes_done
+                        .saturating_add(file.len)
+                        .saturating_add(INDEX_FILE_WEIGHT);
+                    if on_offers.is_some() {
+                        collect_pack_offers(
+                            &dir,
+                            pack,
+                            &catalog,
+                            only_ids.as_deref(),
+                            &mut seen_offers,
+                            &mut cached_offers,
+                        );
+                    }
                     continue;
                 }
+                if absent
+                    .get(&pack.name)
+                    .is_some_and(|&t| check_now.saturating_sub(t) < CHECK_INTERVAL.as_secs())
+                {
+                    done += 1;
+                    bytes_done = bytes_done
+                        .saturating_add(file.len)
+                        .saturating_add(INDEX_FILE_WEIGHT);
+                    continue;
+                }
+                todo.push((pack, file));
+            }
+
+            // Flush matches from already-cached indexes right away.
+            if let Some(cb) = &on_offers
+                && !cached_offers.is_empty()
+            {
+                cb(std::mem::take(&mut cached_offers));
+            }
+
+            let emit_progress = |done: usize, bytes_done: u64| {
+                if let Some(cb) = &on_progress {
+                    cb(IndexProgress {
+                        done,
+                        total,
+                        bytes_done: bytes_done.min(bytes_total),
+                        bytes_total,
+                    });
+                }
+            };
+            if !todo.is_empty() {
+                emit_progress(done, bytes_done);
+            }
+
+            let mut pending_offers = Vec::<IndexedOffer>::new();
+            let mut since_flush = 0usize;
+            let mut last_flush = Instant::now();
+            let mut failed_pass1: Vec<(&CatalogPack, &catalog::TorrentFile)> = Vec::new();
+            let mut consecutive_failures = 0usize;
+            let mut aborted_early = false;
+            let mut unattempted = 0usize;
+            let mut last_error: Option<String> = None;
+
+            let mut download_one = |pack: &CatalogPack,
+                                    file: &catalog::TorrentFile,
+                                    done: &mut usize,
+                                    bytes_done: &mut u64,
+                                    usable_packs: &mut usize,
+                                    absent: &mut HashMap<String, u64>,
+                                    pending_offers: &mut Vec<IndexedOffer>,
+                                    since_flush: &mut usize,
+                                    last_flush: &mut Instant|
+             -> Result<DownloadStep, SourceError> {
+                let path = dir.join(pack.index_name());
+                let base_bytes = *bytes_done;
+                let cur_done = *done;
+                let progress_cb = on_progress.clone();
+                let last_tick = Arc::new(Mutex::new(Instant::now() - Duration::from_secs(1)));
+                let file_progress = Progress::new(move |dl_done, _dl_total| {
+                    if let Some(cb) = &progress_cb {
+                        let mut t = last_tick
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if t.elapsed() >= Duration::from_millis(200) {
+                            *t = Instant::now();
+                            cb(IndexProgress {
+                                done: cur_done,
+                                total,
+                                bytes_done: base_bytes.saturating_add(dl_done).min(bytes_total),
+                                bytes_total,
+                            });
+                        }
+                    }
+                });
                 match http::download_verified(
                     http.as_ref(),
                     &catalog,
@@ -419,26 +785,157 @@ impl SdioUpstream {
                     file,
                     &path,
                     &cancel,
-                    &Progress::default(),
+                    &file_progress,
                 ) {
-                    Ok(()) => {}
-                    // Not on the web seed: that pack gets no offers.
-                    Err(SourceError::Network(e)) if e.contains("HTTP 404") => {
-                        missing.push(pack.name.clone());
+                    Ok(()) => {
+                        absent.remove(&pack.name);
+                        *done += 1;
+                        *usable_packs += 1;
+                        *bytes_done = (*bytes_done)
+                            .saturating_add(file.len)
+                            .saturating_add(INDEX_FILE_WEIGHT);
+                        emit_progress(*done, *bytes_done);
+                        if let Some(cb) = &on_offers {
+                            collect_pack_offers(
+                                &dir,
+                                pack,
+                                &catalog,
+                                only_ids.as_deref(),
+                                &mut seen_offers,
+                                pending_offers,
+                            );
+                            *since_flush += 1;
+                            if !pending_offers.is_empty()
+                                && (*since_flush >= STREAM_FLUSH_EVERY_PACKS
+                                    || last_flush.elapsed() >= STREAM_FLUSH_EVERY)
+                            {
+                                cb(std::mem::take(pending_offers));
+                                *since_flush = 0;
+                                *last_flush = Instant::now();
+                            }
+                        }
+                        Ok(DownloadStep::Ok)
                     }
-                    Err(e) => return Err(e),
+                    Err(SourceError::Network(e)) if e.contains("HTTP 404") => {
+                        absent.insert(pack.name.clone(), now());
+                        *done += 1;
+                        *bytes_done = (*bytes_done)
+                            .saturating_add(file.len)
+                            .saturating_add(INDEX_FILE_WEIGHT);
+                        emit_progress(*done, *bytes_done);
+                        Ok(DownloadStep::NotFound)
+                    }
+                    Err(SourceError::Other(e)) if e == "cancelled" => {
+                        Err(SourceError::Other(e))
+                    }
+                    Err(e) => Ok(DownloadStep::Failed(e.to_string())),
+                }
+            };
+
+            // Pass 1: independent per-file downloads.
+            for (idx, (pack, file)) in todo.iter().enumerate() {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(SourceError::Other("cancelled".into()));
+                }
+                if consecutive_failures >= MAX_CONSECUTIVE_INDEX_FAILURES {
+                    aborted_early = true;
+                    unattempted = todo.len() - idx;
+                    tracing::warn!(
+                        consecutive_failures,
+                        unattempted,
+                        "SDIO: stopping index pass early after consecutive errors"
+                    );
+                    break;
+                }
+                match download_one(
+                    pack,
+                    file,
+                    &mut done,
+                    &mut bytes_done,
+                    &mut usable_packs,
+                    &mut absent,
+                    &mut pending_offers,
+                    &mut since_flush,
+                    &mut last_flush,
+                )? {
+                    DownloadStep::Ok | DownloadStep::NotFound => {
+                        consecutive_failures = 0;
+                    }
+                    DownloadStep::Failed(msg) => {
+                        consecutive_failures += 1;
+                        last_error = Some(msg);
+                        failed_pass1.push((pack, file));
+                    }
                 }
             }
-            if !missing.is_empty() {
-                tracing::warn!(?missing, "SDIO: packs without an index; they get no offers");
+
+            // Pass 2: retry transient per-file failures once if we didn't abort early.
+            let mut still_failed = unattempted;
+            if !aborted_early && !failed_pass1.is_empty() {
+                let pause = Duration::from_millis(if cfg!(test) { 1 } else { 1500 });
+                if !http::sleep_cancelable(pause, &cancel) {
+                    return Err(SourceError::Other("cancelled".into()));
+                }
+                consecutive_failures = 0;
+                for (idx, (pack, file)) in failed_pass1.iter().enumerate() {
+                    if cancel.load(Ordering::Relaxed) {
+                        return Err(SourceError::Other("cancelled".into()));
+                    }
+                    if consecutive_failures >= MAX_CONSECUTIVE_INDEX_FAILURES {
+                        still_failed += failed_pass1.len() - idx;
+                        break;
+                    }
+                    match download_one(
+                        pack,
+                        file,
+                        &mut done,
+                        &mut bytes_done,
+                        &mut usable_packs,
+                        &mut absent,
+                        &mut pending_offers,
+                        &mut since_flush,
+                        &mut last_flush,
+                    )? {
+                        DownloadStep::Ok | DownloadStep::NotFound => {
+                            consecutive_failures = 0;
+                        }
+                        DownloadStep::Failed(msg) => {
+                            consecutive_failures += 1;
+                            last_error = Some(msg);
+                            still_failed += 1;
+                        }
+                    }
+                }
+            } else {
+                still_failed += failed_pass1.len();
             }
-            for e in fs::read_dir(&dir)?.filter_map(Result::ok) {
-                let name = e.file_name().to_string_lossy().into_owned();
-                if !wanted.contains(&name) {
-                    let _ = fs::remove_file(e.path());
+
+            if let Some(cb) = &on_offers
+                && !pending_offers.is_empty()
+            {
+                cb(std::mem::take(&mut pending_offers));
+            }
+            if !missing_in_torrent.is_empty() {
+                tracing::warn!(
+                    ?missing_in_torrent,
+                    "SDIO: packs without an index; they get no offers"
+                );
+            }
+            // Only remove stale index files once the new release is complete.
+            if still_failed == 0 {
+                for e in fs::read_dir(&dir)?.filter_map(Result::ok) {
+                    let name = e.file_name().to_string_lossy().into_owned();
+                    if !wanted.contains(&name) {
+                        let _ = fs::remove_file(e.path());
+                    }
                 }
             }
-            Ok(())
+            Ok(FetchIndexesOutcome {
+                absent,
+                failed_packs: still_failed,
+                last_error,
+                usable_packs,
+            })
         })
         .await
     }
@@ -579,35 +1076,58 @@ impl Drop for StopOnDrop {
     }
 }
 
+enum DownloadStep {
+    Ok,
+    NotFound,
+    Failed(String),
+}
+
+struct FetchIndexesOutcome {
+    absent: HashMap<String, u64>,
+    failed_packs: usize,
+    last_error: Option<String>,
+    usable_packs: usize,
+}
+
+/// Loads one pack's index from `index_dir` and pushes matching offers into
+/// `out`, deduplicating by `offer_id` via `seen`.
+fn collect_pack_offers(
+    index_dir: &Path,
+    pack: &CatalogPack,
+    catalog: &Catalog,
+    only: Option<&HashSet<String>>,
+    seen: &mut HashSet<String>,
+    out: &mut Vec<IndexedOffer>,
+) {
+    let set = IndexSet::load(index_dir, std::slice::from_ref(&pack.name));
+    for p in &set.problems {
+        tracing::warn!("SDIO: {p}");
+    }
+    for indexed in &set.packs {
+        for inf in list_infs(&indexed.index) {
+            if let Some(o) = offers::offer_for(pack, &catalog.info_hash, &inf)
+                && only.is_none_or(|ids| o.hardware_ids.iter().any(|h| ids.contains(h.as_str())))
+                && seen.insert(o.offer_id.clone())
+            {
+                out.push(o);
+            }
+        }
+    }
+}
+
 /// Offers for every pack in `catalog` whose index is in `index_dir`; with
 /// `only`, just those listing one of those ids. Each pack's index is
 /// loaded, read and dropped in turn.
 fn offers_from_disk(
     index_dir: &Path,
     catalog: &Catalog,
-    only: Option<&std::collections::HashSet<String>>,
+    only: Option<&HashSet<String>>,
 ) -> Vec<IndexedOffer> {
     let mut offers = Vec::new();
-    for (name, pack) in &catalog.packs {
-        let set = IndexSet::load(index_dir, std::slice::from_ref(name));
-        for p in &set.problems {
-            tracing::warn!("SDIO: {p}");
-        }
-        for indexed in &set.packs {
-            for inf in list_infs(&indexed.index) {
-                if let Some(o) = offers::offer_for(pack, &catalog.info_hash, &inf)
-                    && only
-                        .is_none_or(|ids| o.hardware_ids.iter().any(|h| ids.contains(h.as_str())))
-                {
-                    offers.push(o);
-                }
-            }
-        }
+    let mut seen = HashSet::new();
+    for pack in catalog.packs.values() {
+        collect_pack_offers(index_dir, pack, catalog, only, &mut seen, &mut offers);
     }
-    // Two INFs can't share an id, but keep the batch clean if an index
-    // lists one path twice.
-    let mut seen = std::collections::HashSet::new();
-    offers.retain(|o| seen.insert(o.offer_id.clone()));
     offers
 }
 
@@ -868,5 +1388,152 @@ mod tests {
             up.fetch(&ctx, offer).await,
             Err(SourceError::BadData(_))
         ));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn partial_index_failure_resumes_on_next_scan_and_404_marks_absent() {
+        use std::sync::atomic::AtomicUsize;
+
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = Ctx {
+            work_dir: dir.path().join("upstreams/sdio"),
+            shelf_dir: dir.path().join("shelf"),
+            temp_dir: dir.path().join("tmp"),
+            user_agent: "test".into(),
+            progress: Progress::default(),
+        };
+        let pack_bytes = pack(dir.path());
+        let p1 = "drivers/DP_APO_SDIO02_26123.7z";
+        let i1 = "indexes/SDIO/DP_APO_SDIO02_26123.bin";
+        let p2 = "drivers/DP_B_SDIO02_26123.7z";
+        let i2 = "indexes/SDIO/DP_B_SDIO02_26123.bin";
+        let p3 = "drivers/DP_C_SDIO02_26123.7z";
+        let i3 = "indexes/SDIO/DP_C_SDIO02_26123.bin";
+        let torrent = make_torrent(
+            TORRENT_NAME,
+            &[
+                (p1, &pack_bytes),
+                (i1, INDEX),
+                (p2, &pack_bytes),
+                (i2, INDEX),
+                (p3, &pack_bytes),
+                (i3, INDEX),
+            ],
+        );
+
+        struct FlakyHttp {
+            inner: FakeHttp,
+            fail_i2: AtomicBool,
+            i2_calls: AtomicUsize,
+            i3_calls: AtomicUsize,
+        }
+        impl Http for FlakyHttp {
+            fn get(
+                &self,
+                url: &str,
+                headers: &[(&str, String)],
+                limit: u64,
+            ) -> Result<http::Answer, SourceError> {
+                if url.ends_with(i2) {
+                    self.i2_calls.fetch_add(1, Ordering::SeqCst);
+                    if self.fail_i2.load(Ordering::SeqCst) {
+                        return Err(SourceError::Network("Peer disconnected".into()));
+                    }
+                }
+                if url.ends_with(i3) {
+                    self.i3_calls.fetch_add(1, Ordering::SeqCst);
+                    return Ok(http::Answer {
+                        status: 404,
+                        ..http::Answer::default()
+                    });
+                }
+                self.inner.get(url, headers, limit)
+            }
+            fn head(&self, url: &str) -> Result<http::Answer, SourceError> {
+                self.inner.head(url)
+            }
+        }
+
+        let flaky = Arc::new(FlakyHttp {
+            inner: FakeHttp {
+                files: [
+                    (p1.into(), pack_bytes.clone()),
+                    (i1.into(), INDEX.to_vec()),
+                    (p2.into(), pack_bytes.clone()),
+                    (i2.into(), INDEX.to_vec()),
+                    (p3.into(), pack_bytes),
+                ]
+                .into(),
+                torrent: Some((torrent, "\"v1\"".into())),
+                ..FakeHttp::default()
+            },
+            fail_i2: AtomicBool::new(true),
+            i2_calls: AtomicUsize::new(0),
+            i3_calls: AtomicUsize::new(0),
+        });
+
+        let up = SdioUpstream::with_swarm(SwarmConfig {
+            upload_bps: 0,
+            ..SwarmConfig::default()
+        });
+        let dyn_http: Arc<dyn Http> = flaky.clone();
+        up.http.set(dyn_http).ok().unwrap();
+
+        // Depot mode (WhenComplete) refuses to commit a partial release.
+        assert!(up.refresh(&ctx).await.is_err());
+
+        // PC mode (AsTheyCome): i1 succeeds and streams its offer, i2 fails,
+        // i3 returns 404 (recorded in `absent`).
+        let ids: HashSet<String> = ["SWC\\VEN_SSGG&AID_0001".into()].into();
+        let streamed = Arc::new(Mutex::new(Vec::<IndexedOffer>::new()));
+        let s_cb = streamed.clone();
+        let progress_events = Arc::new(Mutex::new(Vec::<IndexProgress>::new()));
+        let p_cb = progress_events.clone();
+        let report = up
+            .offers_for_ids_streaming(
+                &ctx,
+                ids.clone(),
+                Some(Arc::new(move |p| p_cb.lock().unwrap().push(p))),
+                Arc::new(move |mut batch| s_cb.lock().unwrap().append(&mut batch)),
+            )
+            .await
+            .unwrap();
+        assert!(!report.complete);
+        assert_eq!(report.failed_packs, 1);
+        assert!(report.last_error.as_deref().unwrap().contains("Peer disconnected"));
+        assert_eq!(streamed.lock().unwrap().len(), 1);
+        assert!(!progress_events.lock().unwrap().is_empty());
+
+        // Second scan: i2 recovers; i1 is already verified on disk and i3 is
+        // in `absent`, so neither is re-requested!
+        flaky.fail_i2.store(false, Ordering::SeqCst);
+        let i3_before = flaky.i3_calls.load(Ordering::SeqCst);
+        streamed.lock().unwrap().clear();
+        let report2 = up
+            .offers_for_ids_streaming(
+                &ctx,
+                ids.clone(),
+                None,
+                Arc::new({
+                    let s = streamed.clone();
+                    move |mut batch| s.lock().unwrap().append(&mut batch)
+                }),
+            )
+            .await
+            .unwrap();
+        assert!(report2.complete);
+        assert_eq!(report2.failed_packs, 0);
+        assert_eq!(flaky.i3_calls.load(Ordering::SeqCst), i3_before);
+        // Both DP_APO and DP_B match the hardware id now.
+        assert_eq!(streamed.lock().unwrap().len(), 2);
+
+        // Third scan: complete and fresh — zero HTTP calls!
+        let calls_before = flaky.inner.log.lock().unwrap().len();
+        let report3 = up
+            .offers_for_ids_streaming(&ctx, ids, None, Arc::new(|_| {}))
+            .await
+            .unwrap();
+        assert!(report3.complete);
+        assert_eq!(flaky.inner.log.lock().unwrap().len(), calls_before);
     }
 }

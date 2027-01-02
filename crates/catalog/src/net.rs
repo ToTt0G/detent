@@ -481,19 +481,44 @@ impl Net {
     }
 
     /// Sends `req`, following redirects within `allow`; returns the final
-    /// response (any status) and its URL.
+    /// response (any status) and its URL. Retries transient transport resets
+    /// (such as a dropped keep-alive socket) on non-download requests.
     fn send(&self, mut req: Request, allow: &AllowList) -> Result<(Response, String), SourceError> {
         req.url = allow
             .check(&req.url)
             .ok_or_else(|| SourceError::NotAllowed(req.url.clone()))?;
+        let max_attempts = if req.download { 1 } else { 3 };
         for _ in 0..=5 {
-            let resp = self
-                .transport
-                .send(&req)
-                .map_err(|message| SourceError::Network {
-                    service: allow.service,
-                    message,
-                })?;
+            let mut last_err = None;
+            let mut resp = None;
+            for attempt in 0..max_attempts {
+                match self.transport.send(&req) {
+                    Ok(r) => {
+                        resp = Some(r);
+                        break;
+                    }
+                    Err(message) => {
+                        last_err = Some(message);
+                        if attempt + 1 < max_attempts {
+                            let delay_ms = if cfg!(test) {
+                                1
+                            } else {
+                                500 * u64::try_from(attempt + 1).unwrap_or(1)
+                            };
+                            std::thread::sleep(Duration::from_millis(delay_ms));
+                        }
+                    }
+                }
+            }
+            let resp = match resp {
+                Some(r) => r,
+                None => {
+                    return Err(SourceError::Network {
+                        service: allow.service,
+                        message: last_err.unwrap_or_default(),
+                    });
+                }
+            };
             if !matches!(resp.status, 301 | 302 | 303 | 307 | 308) {
                 return Ok((resp, req.url));
             }

@@ -1743,6 +1743,7 @@ impl DetentApp {
                     self.scan_t += (self.scan_ceiling() - self.scan_t) * 0.12;
                 }
             }
+            ScanMsg::Source(ScanEvent::Progress { .. }) => {}
             ScanMsg::Source(ScanEvent::Failed { source, failure }) => {
                 eprintln!(
                     "detent-app: {}: {}",
@@ -1843,6 +1844,7 @@ impl DetentApp {
                 self.scan_found.push(*c);
                 self.scan_eval_dirty = true;
             }
+            ScanMsg::Source(ScanEvent::Progress { .. }) => {}
             ScanMsg::Source(ScanEvent::Failed { source, failure }) => {
                 eprintln!(
                     "detent-app: {}: {}",
