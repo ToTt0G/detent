@@ -42,14 +42,17 @@ pub mod tidy;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, OnceLock},
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use detent_core::{
     device::{Candidate, CandidateSource, Device, SignerClass, SourceKind, UntrustedText},
     ids::{CandidateId, DepotOfferId, Sha256Digest},
-    source::{Failure, FailureKind, ProgressFn, Source, Staged},
+    source::{Failure, FailureKind, ProgressFn, ScanProgressFn, ScanStep, Source, Staged},
 };
 use detent_depot::{
     bundle::{InfFacts, inf_facts},
@@ -677,6 +680,157 @@ impl LocalUpstreams {
         .boxed()
     }
 
+    /// Scans `devices`, streaming individual candidates and errors as each
+    /// upstream answers (including live streaming from SDIO as pack indexes
+    /// verify on disk). If `progress` is given, reports SDIO pack indexing
+    /// progress with `background = true` once every faster upstream has
+    /// finished. Dropping the stream cancels every running task.
+    pub fn scan_streaming(
+        self: &Arc<Self>,
+        devices: &[Device],
+        progress: Option<ScanProgressFn>,
+    ) -> BoxStream<'static, Result<Candidate, Failure>> {
+        let rt = match self.runtime() {
+            Ok(rt) => rt,
+            Err(f) => {
+                let all: Vec<_> = self.upstreams.iter().map(|_| Err(f.clone())).collect();
+                return stream::iter(all).boxed();
+            }
+        };
+        self.tidied
+            .call_once(|| tidy::tidy(&self.cache, &self.intake));
+        let inv = Arc::new(self.inventory(devices));
+        let ids = Arc::new(wanted_ids(&inv));
+        let (tx, rx) = mpsc::unbounded();
+        let fast_count = self
+            .upstreams
+            .iter()
+            .filter(|u| !matches!(u.find, Find::Sdio(_)))
+            .count();
+        let fast_left = Arc::new(AtomicUsize::new(fast_count));
+        let last_sdio_step = Arc::new(Mutex::new(None::<ScanStep>));
+        let mut tasks = Vec::new();
+        for up in &self.upstreams {
+            let (me, up, inv, ids, tx, fast_left, last_step, progress) = (
+                self.clone(),
+                up.clone(),
+                inv.clone(),
+                ids.clone(),
+                tx.clone(),
+                fast_left.clone(),
+                last_sdio_step.clone(),
+                progress.clone(),
+            );
+            tasks.push(rt.spawn(async move {
+                let ctx = me.ctx(up.kind);
+                match &up.find {
+                    Find::Sdio(sdio) => {
+                        let on_progress = progress.map(|cb| {
+                            let fast_left = fast_left.clone();
+                            let last_step = last_step.clone();
+                            Arc::new(move |p: detent_depot::sources::sdio::IndexProgress| {
+                                let step = ScanStep::IndexingPacks {
+                                    done: p.done,
+                                    total: p.total,
+                                    bytes_done: p.bytes_done,
+                                    bytes_total: p.bytes_total,
+                                };
+                                if let Ok(mut slot) = last_step.lock() {
+                                    *slot = Some(step.clone());
+                                }
+                                cb(step, fast_left.load(Ordering::SeqCst) == 0);
+                            }) as detent_depot::sources::sdio::IndexProgressFn
+                        });
+                        let (me_o, inv_o, tx_o) = (me.clone(), inv.clone(), tx.clone());
+                        let on_offers: detent_depot::sources::sdio::OffersChunkFn =
+                            Arc::new(move |offers| {
+                                let pairs = candidates_for(&inv_o, &offers);
+                                if let Ok(mut map) = me_o.offers.lock() {
+                                    for (_, o) in &pairs {
+                                        map.insert(o.offer_id.clone(), o.clone());
+                                    }
+                                }
+                                for (c, _) in pairs {
+                                    let _ = tx_o.unbounded_send(Ok(c));
+                                }
+                            });
+                        match sdio
+                            .offers_for_ids_streaming(&ctx, (*ids).clone(), on_progress, on_offers)
+                            .await
+                        {
+                            Ok(report) => {
+                                if let Ok(mut slot) = last_step.lock() {
+                                    *slot = None;
+                                }
+                                if report.failed_packs > 0 {
+                                    let detail = report
+                                        .last_error
+                                        .as_deref()
+                                        .map(|e| format!(" ({e})"))
+                                        .unwrap_or_default();
+                                    let _ = tx.unbounded_send(Err(Failure::new(
+                                        FailureKind::Network,
+                                        format!(
+                                            "SDIO packs: couldn't read {} driver pack indexes{detail}",
+                                            report.failed_packs
+                                        ),
+                                        true,
+                                    )));
+                                }
+                            }
+                            Err(e) => {
+                                if let Ok(mut slot) = last_step.lock() {
+                                    *slot = None;
+                                }
+                                let _ = tx.unbounded_send(Err(failure(up.kind, &e)));
+                            }
+                        }
+                    }
+                    _ => {
+                        match find(&up.find, &ctx, &inv, &ids).await {
+                            Ok(offers) => {
+                                let pairs = candidates_for(&inv, &offers);
+                                if let Ok(mut map) = me.offers.lock() {
+                                    for (_, o) in &pairs {
+                                        map.insert(o.offer_id.clone(), o.clone());
+                                    }
+                                }
+                                for (c, _) in pairs {
+                                    let _ = tx.unbounded_send(Ok(c));
+                                }
+                            }
+                            Err(e) => {
+                                let _ = tx.unbounded_send(Err(failure(up.kind, &e)));
+                            }
+                        }
+                        if fast_left.fetch_sub(1, Ordering::SeqCst) == 1
+                            && let Some(cb) = &progress
+                            && let Ok(slot) = last_step.lock()
+                            && let Some(step) = slot.clone()
+                        {
+                            cb(step, true);
+                        }
+                    }
+                }
+            }));
+        }
+        drop(tx);
+        struct AbortOnDrop(Vec<tokio::task::JoinHandle<()>>);
+        impl Drop for AbortOnDrop {
+            fn drop(&mut self) {
+                for t in &self.0 {
+                    t.abort();
+                }
+            }
+        }
+        let guard = AbortOnDrop(tasks);
+        rx.map(move |item| {
+            let _keep = &guard;
+            item
+        })
+        .boxed()
+    }
+
     /// The offer behind `c` from the last scan.
     fn offer_of(&self, c: &Candidate) -> Result<(Arc<Upstream>, IndexedOffer), Failure> {
         let CandidateSource::Upstream { offer_id, .. } = &c.source else {
@@ -822,13 +976,15 @@ impl Source for SharedUpstreams {
     }
 
     fn scan<'a>(&'a self, devices: &'a [Device]) -> BoxStream<'a, Result<Candidate, Failure>> {
-        self.0
-            .scan_by_upstream(devices)
-            .flat_map(|(_, r)| match r {
-                Ok(cs) => stream::iter(cs.into_iter().map(Ok)).boxed(),
-                Err(f) => stream::once(async move { Err(f) }).boxed(),
-            })
-            .boxed()
+        self.0.scan_streaming(devices, None)
+    }
+
+    fn scan_reporting<'a>(
+        &'a self,
+        devices: &'a [Device],
+        progress: ScanProgressFn,
+    ) -> BoxStream<'a, Result<Candidate, Failure>> {
+        self.0.scan_streaming(devices, Some(progress))
     }
 
     fn download<'a>(

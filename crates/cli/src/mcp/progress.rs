@@ -52,6 +52,8 @@ pub fn search_progress(p: &SearchProgress) -> ProgressUpdate {
         total: count(p.total),
         message: if p.waiting.is_empty() {
             format!("Comparing drivers {sources}")
+        } else if let Some(detail) = &p.detail {
+            format!("Searching {} — {detail} {sources}", p.waiting.join(", "))
         } else {
             format!("Searching {} {sources}", p.waiting.join(", "))
         },

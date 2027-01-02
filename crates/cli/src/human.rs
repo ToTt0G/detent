@@ -120,6 +120,16 @@ fn col(s: &str, w: usize) -> String {
 #[must_use]
 pub fn searching(p: &SearchProgress) -> String {
     let mut line = format!("Searching ({} of {} done)", p.done, p.total);
+    if let Some(detail) = &p.detail
+        && p.waiting.len() <= 1
+    {
+        let extra = format!(": {detail}");
+        if line.chars().count() + extra.chars().count() + 1 <= STATUS_WIDTH {
+            line.push_str(&extra);
+            line.push('…');
+            return line;
+        }
+    }
     let mut sep = ": ";
     for name in &p.waiting {
         // One more for the ellipsis.
@@ -1014,6 +1024,7 @@ mod tests {
             done: 4,
             total: 6,
             waiting: vec!["NVIDIA", "Vendors"],
+            detail: None,
         };
         assert_eq!(searching(&p), "Searching (4 of 6 done): NVIDIA, Vendors…");
         p.waiting.clear();

@@ -31,7 +31,7 @@ use detent_core::{
     CandidateId,
     device::{Candidate, Device, SourceKind},
     policy::{self, Blocklist, Evaluation, OfferedUpdate, PolicyOptions},
-    source::{Failure, Source},
+    source::{Failure, ScanProgressFn, ScanStep, Source},
 };
 use detent_sdio::{PackSource, matcher::Target};
 use futures::{
@@ -182,6 +182,13 @@ pub fn source_name(kind: SourceKind) -> &'static str {
 pub enum ScanEvent {
     /// A source found a candidate.
     Found(Box<Candidate>),
+    /// A source is doing long-running scan work (e.g. indexing driver packs).
+    Progress {
+        source: SourceKind,
+        step: ScanStep,
+        /// `true` once fast work is finished and only background indexing remains.
+        background: bool,
+    },
     /// A source could not do (part of) its search. Soft: the others go on.
     Failed {
         source: SourceKind,
@@ -247,7 +254,15 @@ async fn scan_one(
     mut stop: oneshot::Receiver<()>,
 ) {
     let kind = src.kind();
-    let mut results = src.scan(devices);
+    let ptx = tx.clone();
+    let progress: ScanProgressFn = Arc::new(move |step, background| {
+        let _ = ptx.unbounded_send(ScanEvent::Progress {
+            source: kind,
+            step,
+            background,
+        });
+    });
+    let mut results = src.scan_reporting(devices, progress);
     loop {
         match select(results.next(), &mut stop).await {
             Either::Left((Some(r), _)) => {

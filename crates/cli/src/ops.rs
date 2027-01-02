@@ -144,6 +144,8 @@ pub struct SearchProgress {
     pub total: usize,
     /// The sources still searching, in words (Detent's own text).
     pub waiting: Vec<&'static str>,
+    /// Optional detail for long-running local indexing (e.g. driver packs).
+    pub detail: Option<String>,
 }
 
 /// How long an earlier search still says what is offered.
@@ -238,6 +240,15 @@ fn timing_line(t: std::time::Duration, ev: &ScanEvent) -> String {
                 crate::human::clean(c.id.as_str())
             )
         }
+        ScanEvent::Progress {
+            source,
+            step: detent_core::source::ScanStep::IndexingPacks { done, total, .. },
+            background,
+        } => format!(
+            "{at} {} indexing driver packs ({done}/{total}){}",
+            detent_sources::source_name(*source),
+            if *background { " [background]" } else { "" }
+        ),
         ScanEvent::Failed { source, failure } => format!(
             "{at} {} failed: {}",
             detent_sources::source_name(*source),
@@ -268,18 +279,21 @@ pub async fn search_with(
     let settings = backend.settings();
     let total = sources.len();
     let mut waiting: Vec<SourceKind> = sources.iter().map(|s| s.kind()).collect();
-    let progress = |waiting: &[SourceKind]| SearchProgress {
+    let progress = |waiting: &[SourceKind], detail: Option<String>| SearchProgress {
         done: total - waiting.len(),
         total,
         waiting: waiting
             .iter()
             .map(|k| detent_sources::source_name(*k))
             .collect(),
+        detail,
     };
-    on_progress(progress(&waiting));
+    on_progress(progress(&waiting, None));
     let mut candidates = Vec::new();
     let mut warnings = Vec::new();
     let mut failed = HashSet::new();
+    let mut last_pack_reported: Option<usize> = None;
+    let mut detail: Option<String> = None;
     let mut events = detent_sources::scan_all(sources, devices.clone());
     // DETENT_TIMINGS=1: each source's answers with the time, on stderr
     // (docs/CLI.md, "For contributors").
@@ -291,6 +305,18 @@ pub async fn search_with(
         }
         match ev {
             ScanEvent::Found(c) => candidates.push(*c),
+            ScanEvent::Progress {
+                step: detent_core::source::ScanStep::IndexingPacks { done, total, .. },
+                ..
+            } => {
+                let emit = last_pack_reported
+                    .is_none_or(|prev| done >= total || done.saturating_sub(prev) >= 5);
+                if emit && total > 0 {
+                    last_pack_reported = Some(done);
+                    detail = Some(format!("indexing driver packs ({done}/{total})"));
+                    on_progress(progress(&waiting, detail.clone()));
+                }
+            }
             ScanEvent::Failed { source, failure } => {
                 failed.insert(source);
                 warnings.push(WarningJson {
@@ -299,10 +325,13 @@ pub async fn search_with(
                 });
             }
             ScanEvent::SourceDone(kind) => {
+                if kind == SourceKind::Upstream {
+                    detail = None;
+                }
                 if let Some(i) = waiting.iter().position(|k| *k == kind) {
                     waiting.remove(i);
                 }
-                on_progress(progress(&waiting));
+                on_progress(progress(&waiting, detail.clone()));
             }
         }
     }

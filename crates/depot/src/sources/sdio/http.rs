@@ -44,6 +44,10 @@ pub const ALLOWED_HOSTS: [&str; 2] = ["www.snappy-driver-installer.org", "www.gl
 
 /// Pieces per web-seed range request.
 const PIECES_PER_REQUEST: u64 = 8;
+/// Total attempts for a retryable HTTP GET (1 initial + 3 retries).
+const MAX_GET_ATTEMPTS: u32 = 4;
+/// Upper bound on honouring a `Retry-After` header.
+const MAX_RETRY_AFTER_SECS: u64 = 30;
 
 fn net(msg: impl Into<String>) -> SourceError {
     SourceError::Network(msg.into())
@@ -72,6 +76,8 @@ pub struct Answer {
     pub etag: Option<String>,
     /// `Last-Modified`.
     pub last_modified: Option<String>,
+    /// `Retry-After` delay in seconds, if numeric.
+    pub retry_after: Option<u64>,
     /// `Content-Range` start and total, for a `206`.
     pub range: Option<(u64, Option<u64>)>,
     /// Body (empty for HEAD).
@@ -137,6 +143,7 @@ impl UreqHttp {
             status: resp.status().as_u16(),
             etag: header("etag"),
             last_modified: header("last-modified"),
+            retry_after: header("retry-after").and_then(|v| v.trim().parse().ok()),
             range: header("content-range").and_then(|v| parse_content_range(&v)),
             body: Vec::new(),
         };
@@ -214,9 +221,84 @@ pub enum TorrentFetch {
     },
 }
 
+/// Whether an HTTP status warrants retrying the same request.
+fn retryable_status(status: u16) -> bool {
+    matches!(status, 408 | 429 | 500..=599)
+}
+
+/// How long to wait before retry `attempt` (0-indexed: 1s, 2s, 4s + jitter),
+/// honouring a numeric `Retry-After` up to [`MAX_RETRY_AFTER_SECS`].
+fn retry_delay(attempt: u32, retry_after: Option<u64>) -> Duration {
+    if cfg!(test) {
+        return Duration::from_millis(1);
+    }
+    if let Some(secs) = retry_after {
+        return Duration::from_secs(secs.min(MAX_RETRY_AFTER_SECS).max(1));
+    }
+    let base_ms = 1000u64.saturating_mul(1u64 << attempt.min(3));
+    let jitter_ms = rand::random::<u64>() % 500;
+    Duration::from_millis(base_ms + jitter_ms)
+}
+
+/// Sleeps up to `dur`, waking promptly if `cancel` is set. Returns `false`
+/// when cancelled.
+pub(crate) fn sleep_cancelable(dur: Duration, cancel: &AtomicBool) -> bool {
+    let slice = Duration::from_millis(50);
+    let mut left = dur;
+    while !left.is_zero() {
+        if cancel.load(Ordering::Relaxed) {
+            return false;
+        }
+        let step = left.min(slice);
+        std::thread::sleep(step);
+        left = left.saturating_sub(step);
+    }
+    !cancel.load(Ordering::Relaxed)
+}
+
+/// Sends `http.get` with retries on transient transport disconnects, timeouts,
+/// 408, 429 and 5xx responses (honouring `Retry-After` and `cancel`).
+pub(crate) fn get_with_retry(
+    http: &dyn Http,
+    url: &str,
+    headers: &[(&str, String)],
+    limit: u64,
+    cancel: &AtomicBool,
+) -> Result<Answer, SourceError> {
+    for attempt in 0..MAX_GET_ATTEMPTS {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(SourceError::Other("cancelled".into()));
+        }
+        match http.get(url, headers, limit) {
+            Ok(a) if retryable_status(a.status) && attempt + 1 < MAX_GET_ATTEMPTS => {
+                if !sleep_cancelable(retry_delay(attempt, a.retry_after), cancel) {
+                    return Err(SourceError::Other("cancelled".into()));
+                }
+            }
+            Ok(a) => return Ok(a),
+            Err(SourceError::Network(_)) if attempt + 1 < MAX_GET_ATTEMPTS => {
+                if !sleep_cancelable(retry_delay(attempt, None), cancel) {
+                    return Err(SourceError::Other("cancelled".into()));
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Err(net("request failed after retries"))
+}
+
 /// Fetches `SDIO_Update.torrent`, conditionally on `last`, from the first
 /// URL that answers.
 pub fn fetch_torrent(http: &dyn Http, last: &Validators) -> Result<TorrentFetch, SourceError> {
+    fetch_torrent_cancelable(http, last, &AtomicBool::new(false))
+}
+
+/// Like [`fetch_torrent`], stopping promptly if `cancel` is set.
+pub fn fetch_torrent_cancelable(
+    http: &dyn Http,
+    last: &Validators,
+    cancel: &AtomicBool,
+) -> Result<TorrentFetch, SourceError> {
     let mut headers = Vec::new();
     if let Some(e) = &last.etag {
         headers.push(("If-None-Match", e.clone()));
@@ -226,7 +308,10 @@ pub fn fetch_torrent(http: &dyn Http, last: &Validators) -> Result<TorrentFetch,
     }
     let mut errors = Vec::new();
     for url in TORRENT_URLS {
-        match http.get(url, &headers, MAX_TORRENT_BYTES) {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(SourceError::Other("cancelled".into()));
+        }
+        match get_with_retry(http, url, &headers, MAX_TORRENT_BYTES, cancel) {
             Ok(a) if a.status == 304 => return Ok(TorrentFetch::NotModified),
             Ok(a) if a.status == 200 => {
                 return Ok(TorrentFetch::Fetched {
@@ -238,6 +323,9 @@ pub fn fetch_torrent(http: &dyn Http, last: &Validators) -> Result<TorrentFetch,
                 });
             }
             Ok(a) => errors.push(format!("{url}: HTTP {}", a.status)),
+            Err(SourceError::Other(e)) if e == "cancelled" => {
+                return Err(SourceError::Other(e));
+            }
             Err(e) => errors.push(format!("{url}: {e}")),
         }
     }
@@ -256,18 +344,23 @@ pub fn web_seed_has(http: &dyn Http, torrent_path: &str) -> Result<bool, SourceE
     Ok(a.status == 200)
 }
 
-/// `<dest>.part`.
+/// `<dest>.<pid>-<rand>.part`: unique so two downloads or a stale part file
+/// never collide.
 fn part_path(dest: &Path) -> std::path::PathBuf {
     let mut p = dest.as_os_str().to_owned();
-    p.push(".part");
+    p.push(format!(
+        ".{}-{:08x}.part",
+        std::process::id(),
+        rand::random::<u32>()
+    ));
     p.into()
 }
 
 /// Downloads `file` (at `torrent_path` in the torrent) from the web seed to
 /// `dest`, piece by piece, checking each piece against `catalog` before
-/// writing it. Writes `<dest>.part` and renames it at the end; on any error
-/// the part file is removed. Checks `cancel` and tells `progress` between
-/// requests.
+/// writing it. Writes a temporary `.part` file and renames it at the end; on
+/// any error the part file is removed. Checks `cancel` and tells `progress`
+/// between requests.
 pub fn download_verified(
     http: &dyn Http,
     catalog: &Catalog,
@@ -290,10 +383,12 @@ pub fn download_verified(
             let start = u64::from(piece) * plen - file.offset;
             let pieces = (u64::from(file.end_piece - piece)).min(PIECES_PER_REQUEST);
             let end = (start + pieces * plen).min(file.len);
-            let a = http.get(
+            let a = get_with_retry(
+                http,
                 &url,
                 &[("Range", format!("bytes={start}-{}", end - 1))],
                 end - start,
+                cancel,
             )?;
             let body_ok = match (a.status, a.range) {
                 (206, Some((s, total))) => s == start && total.is_none_or(|t| t == file.len),
@@ -498,7 +593,14 @@ pub(crate) mod tests {
             &Progress::default(),
         );
         assert!(matches!(err, Err(SourceError::Hash(_))), "{err:?}");
-        assert!(!dest2.exists() && !part_path(&dest2).exists());
+        assert!(!dest2.exists());
+        assert!(
+            fs::read_dir(dir.path())
+                .unwrap()
+                .filter_map(Result::ok)
+                .all(|e| !e.file_name().to_string_lossy().ends_with(".part")),
+            "leftover .part file after failed download"
+        );
 
         // A short file is an error too.
         http.files.insert(p.torrent_path(), pack[..PLEN].to_vec());
@@ -527,5 +629,64 @@ pub(crate) mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn get_with_retry_recovers_from_disconnects_and_429_without_retrying_404() {
+        use std::collections::VecDeque;
+
+        struct ScriptedHttp(Mutex<VecDeque<Result<Answer, SourceError>>>);
+        impl Http for ScriptedHttp {
+            fn get(
+                &self,
+                _url: &str,
+                _headers: &[(&str, String)],
+                _limit: u64,
+            ) -> Result<Answer, SourceError> {
+                self.0.lock().unwrap().pop_front().unwrap()
+            }
+            fn head(&self, _url: &str) -> Result<Answer, SourceError> {
+                unreachable!()
+            }
+        }
+
+        let cancel = AtomicBool::new(false);
+        let http = ScriptedHttp(Mutex::new(VecDeque::from([
+            Err(SourceError::Network("Peer disconnected".into())),
+            Ok(Answer {
+                status: 429,
+                retry_after: Some(2),
+                ..Answer::default()
+            }),
+            Ok(Answer {
+                status: 503,
+                ..Answer::default()
+            }),
+            Ok(Answer {
+                status: 200,
+                body: b"ok".to_vec(),
+                ..Answer::default()
+            }),
+        ])));
+        let got = get_with_retry(&http, TORRENT_URLS[0], &[], 1024, &cancel).unwrap();
+        assert_eq!(got.status, 200);
+        assert_eq!(got.body, b"ok");
+        assert!(http.0.lock().unwrap().is_empty());
+
+        // 404 is returned immediately without retrying.
+        let http404 = ScriptedHttp(Mutex::new(VecDeque::from([
+            Ok(Answer {
+                status: 404,
+                ..Answer::default()
+            }),
+            Ok(Answer {
+                status: 200,
+                body: b"should not be read".to_vec(),
+                ..Answer::default()
+            }),
+        ])));
+        let got = get_with_retry(&http404, TORRENT_URLS[0], &[], 1024, &cancel).unwrap();
+        assert_eq!(got.status, 404);
+        assert_eq!(http404.0.lock().unwrap().len(), 1);
     }
 }

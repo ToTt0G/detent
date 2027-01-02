@@ -80,6 +80,27 @@ pub trait Inventory: Send + Sync {
 /// Download progress callback: `(bytes_done, bytes_total)`.
 pub type ProgressFn = Arc<dyn Fn(u64, u64) + Send + Sync>;
 
+/// Progress reported by a source while scanning (for long-running local
+/// indexing such as SDIO's driver pack indexes).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScanStep {
+    /// Downloading and verifying driver pack indexes before matching.
+    IndexingPacks {
+        /// Indexes finished or accounted for so far.
+        done: usize,
+        /// Total pack indexes in the release.
+        total: usize,
+        /// Weighted bytes finished so far (for time-left estimation).
+        bytes_done: u64,
+        /// Total weighted bytes across all indexes.
+        bytes_total: u64,
+    },
+}
+
+/// Scan progress callback: `(step, background)` where `background` is `true`
+/// once the source's fast work is done and only background indexing remains.
+pub type ScanProgressFn = Arc<dyn Fn(ScanStep, bool) + Send + Sync>;
+
 /// Proof that a candidate's payload is downloaded and where the source keeps
 /// it. The token is opaque and meaningful only to the source that issued it;
 /// it is never a caller-supplied path.
@@ -99,6 +120,17 @@ pub trait Source: Send + Sync {
     /// Finds candidates for `devices`. Results stream in as found; a WUA search
     /// takes tens of seconds, so callers render as items arrive.
     fn scan<'a>(&'a self, devices: &'a [Device]) -> BoxStream<'a, Result<Candidate, Failure>>;
+
+    /// Like [`Source::scan`], with an optional progress callback for
+    /// long-running index work. Sources that do not report scan progress
+    /// inherit this default implementation.
+    fn scan_reporting<'a>(
+        &'a self,
+        devices: &'a [Device],
+        _progress: ScanProgressFn,
+    ) -> BoxStream<'a, Result<Candidate, Failure>> {
+        self.scan(devices)
+    }
 
     /// Downloads a candidate's payload. Must be cancel-safe: dropping the
     /// future abandons the download.
