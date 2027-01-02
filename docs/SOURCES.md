@@ -90,13 +90,22 @@ database).
   download (`tmp\`, SDIO's `packs\`) untouched for an hour are removed,
   and the whole cache is capped at 256 MB: above it, idle upstream folders
   go, largest first, and are read again next time.
-- **SDIO on a PC** matches in memory, one pack index at a time, against
-  this PC's ids only. A pack (hundreds of MB) is downloaded only to install
+- **SDIO on a PC** fetches and verifies pack indexes with retries, keeps
+  every verified `.bin` index on disk across partial network failures so the
+  next scan resumes only what is missing, and streams matching updates live
+  as indexes arrive (matching in memory, one pack index at a time, against
+  this PC's ids only). A pack (hundreds of MB) is downloaded only to install
   a driver from it: from SDIO's web seed over HTTPS when it has the pack,
   else from the torrent with only that pack selected. While downloading,
   Detent uploads at most 256 KiB/s, opens no listening port and uses no
   DHT (no firewall prompt); it **stops sharing as soon as the download is
   complete** and deletes the pack once the driver is cut out of it.
+- **Name-only and software-wrapping packages.** Pure null INFs (such as
+  `NO_DRV` or `AMDInterface.inf` chipset name stubs) are skipped for working
+  devices and offered only when a device has no driver. Packages that wrap
+  Windows' inbox driver purely to launch vendor software (such as
+  `CorsairHIDCoInstaller.inf`) remain visible but are skipped by default
+  (excluded from "Install all" unless explicitly included).
 - **Installing.** Detent downloads the vendor's package itself, cuts the
   driver out into a bundle and puts it in the helper's intake folder
   (`%ProgramData%\Detent\intake\<sha256>.zip`) before asking the helper,

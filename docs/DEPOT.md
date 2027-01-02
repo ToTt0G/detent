@@ -360,7 +360,9 @@ Settings for `serve` can also come from the environment:
 - Offer ids can contain `/` and `:` (SDIO's are `sdio:<pack>/<INF path>`).
   Clients percent-encode the id as one path segment in
   `GET /v1/offers/{id}` (`sdio%3ADP_WLAN%2Fx64%2Fwifi.inf`); the server
-  also accepts a raw `/`.
+  also accepts a raw `/`. Optional `device` and `hardware_id` query
+  parameters select a specific device's offer when multiple devices share
+  one offer id.
 - A bundle can hold several INFs: a vendor package often has one per
   device family, and its offer lists all their ids. The manifest's `inf`
   is the one that lists the most of them; `infs` (present only when there
@@ -398,8 +400,11 @@ Settings for `serve` can also come from the environment:
   `unsliceable` reason in its payload locator); the PC sees that reason.
 - **The bundle's INF has the last word.** Once a bundle is on the shelf,
   its INF's `DriverVer` replaces the version and date the source listed
-  (some sources, such as AMD, list no version), and its provider fills a
-  missing one. Until then an offer without a version is ranked by date.
+  (some sources, such as AMD, list no version), its provider fills a
+  missing one, and its install sections classify whether the package is a
+  real driver, a name-only null INF, or an inbox-delegating software
+  wrapper (`Offer.effect`). Until then an offer without a version is ranked
+  by date.
 - **The feed.** A PC's generation goes up whenever its set of ready
   drivers changes; `new_since` lists the drivers that became ready after
   the generation the PC last saw.
