@@ -233,7 +233,7 @@ fn retry_delay(attempt: u32, retry_after: Option<u64>) -> Duration {
         return Duration::from_millis(1);
     }
     if let Some(secs) = retry_after {
-        return Duration::from_secs(secs.min(MAX_RETRY_AFTER_SECS).max(1));
+        return Duration::from_secs(secs.clamp(1, MAX_RETRY_AFTER_SECS));
     }
     let base_ms = 1000u64.saturating_mul(1u64 << attempt.min(3));
     let jitter_ms = rand::random::<u64>() % 500;

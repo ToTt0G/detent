@@ -229,8 +229,6 @@ pub(crate) fn after_check(
 struct PackIndexProgress {
     done: usize,
     total: usize,
-    bytes_done: u64,
-    bytes_total: u64,
     background: bool,
     started_at: f64,
     eta_low: f64,
@@ -793,8 +791,7 @@ impl DetentApp {
             Timer::AskExpire => self.hist_ask = None,
             Timer::ScanName => self.next_scan_name(),
             Timer::ScanEta => {
-                if self.m.mode == Mode::Scanning
-                    || (self.scan_late && self.pack_indexing.is_some())
+                if self.m.mode == Mode::Scanning || (self.scan_late && self.pack_indexing.is_some())
                 {
                     self.at(1.0, Timer::ScanEta);
                 }
@@ -1908,8 +1905,6 @@ impl DetentApp {
         self.pack_indexing = Some(PackIndexProgress {
             done,
             total,
-            bytes_done,
-            bytes_total,
             background,
             started_at,
             eta_low,
@@ -1933,9 +1928,10 @@ impl DetentApp {
     /// updates stays in Scanning rather than flashing "Up to date").
     fn scan_can_end(&self) -> bool {
         let sdio_bg = self.pack_indexing.is_some_and(|p| p.background);
-        let only_slow = self.scan_pending.iter().all(|&k| {
-            k == SourceKind::Catalog || (k == SourceKind::Upstream && sdio_bg)
-        });
+        let only_slow = self
+            .scan_pending
+            .iter()
+            .all(|&k| k == SourceKind::Catalog || (k == SourceKind::Upstream && sdio_bg));
         if !only_slow {
             return false;
         }
@@ -1985,9 +1981,7 @@ impl DetentApp {
                     .all(|&k| matches!(k, SourceKind::Upstream | SourceKind::Catalog)))
                 || (self.scan_late
                     && matches!(self.m.mode, Mode::Results | Mode::UpToDate | Mode::Done)));
-        if show_pack_eta
-            && let Some(p) = self.pack_indexing
-        {
+        if show_pack_eta && let Some(p) = self.pack_indexing {
             if p.eta_low.is_finite() {
                 return scan_times::left_text(p.eta_low);
             }
@@ -2041,7 +2035,6 @@ impl DetentApp {
             }) => {
                 self.update_pack_indexing(done, total, bytes_done, bytes_total, background);
             }
-            ScanMsg::Source(ScanEvent::Progress { .. }) => {}
             ScanMsg::Source(ScanEvent::Failed { source, failure }) => {
                 eprintln!(
                     "detent-app: {}: {}",
@@ -2066,7 +2059,9 @@ impl DetentApp {
                 self.pack_indexing = None;
                 self.scan_late = false;
             }
-            ScanMsg::Devices(_) | ScanMsg::InventoryFailed(_) => {}
+            ScanMsg::Source(ScanEvent::Progress { .. })
+            | ScanMsg::Devices(_)
+            | ScanMsg::InventoryFailed(_) => {}
         }
     }
 

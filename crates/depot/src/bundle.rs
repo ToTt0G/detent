@@ -568,7 +568,10 @@ pub struct InfFacts {
     /// `Provider`.
     pub provider: Option<String>,
     /// What the INF installs when every model agrees.
-    #[serde(default, skip_serializing_if = "detent_core::PackageEffect::is_unknown")]
+    #[serde(
+        default,
+        skip_serializing_if = "detent_core::PackageEffect::is_unknown"
+    )]
     pub effect: detent_core::PackageEffect,
 }
 

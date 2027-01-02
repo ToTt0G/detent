@@ -304,7 +304,7 @@
           "type": "string"
         },
         "in_install_all": {
-          "description": "Part of `install --all` (firmware never is).",
+          "description": "Part of `install --all` (firmware and software-wrapping packages are\nleft out unless named).",
           "type": "boolean"
         },
         "installed_version": {
@@ -325,7 +325,7 @@
           "$ref": "#/$defs/OfferReasonJson"
         },
         "reboot_likely": {
-          "description": "The source says a restart is likely.",
+          "description": "A restart is likely (the source says so, or the driver is Display,\nboot-critical storage, or firmware).",
           "type": "boolean"
         },
         "signer": {

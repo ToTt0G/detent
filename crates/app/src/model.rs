@@ -184,8 +184,18 @@ fn package_key(src: &CandidateSource) -> String {
             revision,
         } => format!("wu:{}:{revision}", update_id.as_str()),
         CandidateSource::Catalog { update_id, .. } => format!("cat:{}", update_id.as_str()),
-        CandidateSource::Pack { inf, .. } => format!("pack:{}", inf.to_ascii_lowercase()),
-        CandidateSource::Nvidia { version, .. } => format!("nv:{version}"),
+        CandidateSource::Pack { pack, inf_path, .. } => {
+            format!(
+                "pack:{}:{}",
+                pack.to_ascii_lowercase(),
+                inf_path.to_ascii_lowercase()
+            )
+        }
+        CandidateSource::Nvidia {
+            download_id,
+            studio,
+            ..
+        } => format!("nv:{download_id}:{studio}"),
     }
 }
 
@@ -268,11 +278,7 @@ impl Driver {
         self.fill = (self.members.iter().map(|m| m.fill).sum::<f32>() / len_f).clamp(0.0, 1.0);
         self.installing_since = self.members.iter().find_map(|m| m.installing_since);
         self.reboot_required = self.members.iter().any(|m| m.reboot_required);
-        let failed: Vec<&Member> = self
-            .members
-            .iter()
-            .filter(|m| m.st == St::Failed)
-            .collect();
+        let failed: Vec<&Member> = self.members.iter().filter(|m| m.st == St::Failed).collect();
         if failed.is_empty() {
             self.failures = 0;
             self.failure_action = None;
@@ -589,8 +595,9 @@ impl Model {
     pub(crate) fn error_needs_rescan(&self) -> bool {
         let f = self.failed();
         !f.is_empty()
-            && f.iter()
-                .all(|&i| self.drivers[i].fail_stage == Some(Stage::Start(StartFailure::NoLongerOffered)))
+            && f.iter().all(|&i| {
+                self.drivers[i].fail_stage == Some(Stage::Start(StartFailure::NoLongerOffered))
+            })
     }
 
     /// If every failed driver shares one batch-start failure (nothing started),
@@ -1036,7 +1043,9 @@ impl Model {
                     || low.contains("certificate")
                 {
                     "Signature check failed".to_owned()
-                } else if low.contains("hash") || low.contains("corrupt") || low.contains("mismatch")
+                } else if low.contains("hash")
+                    || low.contains("corrupt")
+                    || low.contains("mismatch")
                 {
                     "Package check failed".to_owned()
                 } else if low.contains("not for this device") {
@@ -1395,7 +1404,9 @@ impl Model {
                     m.st = St::Pend;
                     m.dl = 0.0;
                     m.fill = 0.0;
-                    controls.push(Effect::Control(Control::Retry(m.offer.candidate.id.clone())));
+                    controls.push(Effect::Control(Control::Retry(
+                        m.offer.candidate.id.clone(),
+                    )));
                 }
             }
             d.sync_aggregate();
@@ -1493,7 +1504,9 @@ impl Model {
         for m in &mut d.members {
             if m.st != St::Done {
                 m.dl = 0.0;
-                fx.push(Effect::Control(Control::Dequeue(m.offer.candidate.id.clone())));
+                fx.push(Effect::Control(Control::Dequeue(
+                    m.offer.candidate.id.clone(),
+                )));
             }
         }
         d.sync_aggregate();
@@ -2027,6 +2040,7 @@ impl Model {
     }
 
     /// One driver wedge was rolled back (or the rollback failed).
+    #[cfg(test)]
     pub(crate) fn undo_one(&mut self, i: usize, ok: bool) {
         if ok {
             let d = &mut self.drivers[i];
@@ -2120,7 +2134,11 @@ fn brief_reason(note: Option<&str>, fallback: &str) -> String {
     };
     let trimmed = raw
         .strip_prefix("Detent's helper refused this driver after checking the package: ")
-        .or_else(|| raw.strip_prefix("Detent\u{2019}s helper refused this driver after checking the package: "))
+        .or_else(|| {
+            raw.strip_prefix(
+                "Detent\u{2019}s helper refused this driver after checking the package: ",
+            )
+        })
         .unwrap_or(raw);
     let first = trimmed
         .split(['.', ';', '\n'])
@@ -2869,6 +2887,7 @@ mod tests {
                 source: CandidateSource::Depot {
                     upstream: "sdio".into(),
                     offer_id: DepotOfferId::new("sdio:DP_Misc.7z/Corsair/CorsairHID.inf").unwrap(),
+                    bundle_sha256: None,
                     hardware_id: HardwareId::new(r"USB\VID_1B1C&PID_0C0B").unwrap(),
                 },
                 version: Some("1.0.29.0".parse().unwrap()),
@@ -2909,7 +2928,14 @@ mod tests {
         m.set_skip(&[0], false);
         assert!(!m.is_skip(0));
         assert!(m.has_installable());
-        assert_eq!(m.knob("", 1).face, Face::Count { text: "1".into(), down: true, zero: false });
+        assert_eq!(
+            m.knob("", 1).face,
+            Face::Count {
+                text: "1".into(),
+                down: true,
+                zero: false
+            }
+        );
     }
 
     #[test]
@@ -2928,6 +2954,7 @@ mod tests {
                 source: CandidateSource::Depot {
                     upstream: "catalog".into(),
                     offer_id: DepotOfferId::new("catalog:amd-pci-123").unwrap(),
+                    bundle_sha256: None,
                     hardware_id: HardwareId::new(r"PCI\VEN_1022&DEV_145A").unwrap(),
                 },
                 version: Some("1.0.0.90".parse().unwrap()),
@@ -2948,8 +2975,8 @@ mod tests {
             reason: OfferReason::MissingDriver,
         };
 
-        let o1 = make(r"PCI\VEN_1022&DEV_145A\1", "depot:catalog:amd-pci-123#dev1");
-        let o2 = make(r"PCI\VEN_1022&DEV_1455\2", "depot:catalog:amd-pci-123#dev2");
+        let o1 = make(r"PCI\VEN_1022&DEV_145A\1", "depot:catalog:amd-pci-123:dev1");
+        let o2 = make(r"PCI\VEN_1022&DEV_1455\2", "depot:catalog:amd-pci-123:dev2");
         let mut m = Model::new(1.0);
         m.scan_start();
         m.scan_offers(&[o1.clone(), o2.clone()]);
@@ -2958,7 +2985,10 @@ mod tests {
         assert_eq!(m.n(), 1);
         assert_eq!(m.drivers[0].name, "AMD PCI \u{00d7}2");
         assert_eq!(m.drivers[0].members.len(), 2);
-        assert!(m.key_label(Key::Driver(0)).starts_with("AMD PCI, 2 devices"));
+        assert!(
+            m.key_label(Key::Driver(0))
+                .starts_with("AMD PCI, 2 devices")
+        );
 
         // Installing the wedge starts a batch with both underlying devices.
         let (_, fx) = m.knob_click(0.0);
@@ -3015,7 +3045,10 @@ mod tests {
         );
         assert_eq!(m.mode, Mode::Error);
         assert_eq!(m.drivers[0].st, St::Failed);
-        assert_eq!(m.fail_summary(0), "1 of 2 failed \u{00b7} Missing file in package");
+        assert_eq!(
+            m.fail_summary(0),
+            "1 of 2 failed \u{00b7} Missing file in package"
+        );
 
         // Retry only retries the failed member (o2).
         let (_, rfx) = m.knob_click(3.0);
@@ -3060,7 +3093,10 @@ mod tests {
         );
         assert_eq!(m.mode, Mode::Error);
         assert!(m.error_needs_rescan());
-        assert_eq!(m.shared_start_failure(), Some(StartFailure::NoLongerOffered));
+        assert_eq!(
+            m.shared_start_failure(),
+            Some(StartFailure::NoLongerOffered)
+        );
         assert_eq!(m.fail_summary(0), "Offer changed \u{2014} scan again");
         assert_eq!(m.knob("", 0).face, Face::Scan);
         assert_eq!(m.caption(), "Scan again");

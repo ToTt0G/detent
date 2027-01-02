@@ -305,7 +305,7 @@ impl SdioUpstream {
         let _idx = self.index_lock.lock().await;
         self.sync_with(ctx, IndexMode::WhenComplete, None, None, None)
             .await?;
-        let mut state = self.state.lock().await;
+        let state = self.state.lock().await;
         let Some(current) = state.current.as_ref() else {
             return Ok(IndexBatch::default());
         };
@@ -459,8 +459,8 @@ impl SdioUpstream {
                         .is_some_and(|&t| check_now.saturating_sub(t) < CHECK_INTERVAL.as_secs())
             })
         });
-        let due = !complete
-            || check_now.saturating_sub(persisted.last_check) >= CHECK_INTERVAL.as_secs();
+        let due =
+            !complete || check_now.saturating_sub(persisted.last_check) >= CHECK_INTERVAL.as_secs();
 
         let cancel = Arc::new(AtomicBool::new(false));
         let _stop = StopOnDrop(cancel.clone());
@@ -532,9 +532,7 @@ impl SdioUpstream {
 
         if let Some((parsed, torrent, validators)) = new_release {
             let old = current.as_ref().map(|(c, _)| c.clone());
-            let changed = old
-                .as_ref()
-                .is_none_or(|o| o.info_hash != parsed.info_hash);
+            let changed = old.as_ref().is_none_or(|o| o.info_hash != parsed.info_hash);
             if changed {
                 persisted.absent.clear();
             }
@@ -825,9 +823,7 @@ impl SdioUpstream {
                         emit_progress(*done, *bytes_done);
                         Ok(DownloadStep::NotFound)
                     }
-                    Err(SourceError::Other(e)) if e == "cancelled" => {
-                        Err(SourceError::Other(e))
-                    }
+                    Err(SourceError::Other(e)) if e == "cancelled" => Err(SourceError::Other(e)),
                     Err(e) => Ok(DownloadStep::Failed(e.to_string())),
                 }
             };
@@ -1406,18 +1402,18 @@ mod tests {
         let p1 = "drivers/DP_APO_SDIO02_26123.7z";
         let i1 = "indexes/SDIO/DP_APO_SDIO02_26123.bin";
         let p2 = "drivers/DP_B_SDIO02_26123.7z";
-        let i2 = "indexes/SDIO/DP_B_SDIO02_26123.bin";
+        const I2: &str = "indexes/SDIO/DP_B_SDIO02_26123.bin";
         let p3 = "drivers/DP_C_SDIO02_26123.7z";
-        let i3 = "indexes/SDIO/DP_C_SDIO02_26123.bin";
+        const I3: &str = "indexes/SDIO/DP_C_SDIO02_26123.bin";
         let torrent = make_torrent(
             TORRENT_NAME,
             &[
                 (p1, &pack_bytes),
                 (i1, INDEX),
                 (p2, &pack_bytes),
-                (i2, INDEX),
+                (I2, INDEX),
                 (p3, &pack_bytes),
-                (i3, INDEX),
+                (I3, INDEX),
             ],
         );
 
@@ -1434,13 +1430,13 @@ mod tests {
                 headers: &[(&str, String)],
                 limit: u64,
             ) -> Result<http::Answer, SourceError> {
-                if url.ends_with(i2) {
+                if url.ends_with(I2) {
                     self.i2_calls.fetch_add(1, Ordering::SeqCst);
                     if self.fail_i2.load(Ordering::SeqCst) {
                         return Err(SourceError::Network("Peer disconnected".into()));
                     }
                 }
-                if url.ends_with(i3) {
+                if url.ends_with(I3) {
                     self.i3_calls.fetch_add(1, Ordering::SeqCst);
                     return Ok(http::Answer {
                         status: 404,
@@ -1460,7 +1456,7 @@ mod tests {
                     (p1.into(), pack_bytes.clone()),
                     (i1.into(), INDEX.to_vec()),
                     (p2.into(), pack_bytes.clone()),
-                    (i2.into(), INDEX.to_vec()),
+                    (I2.into(), INDEX.to_vec()),
                     (p3.into(), pack_bytes),
                 ]
                 .into(),
@@ -1500,7 +1496,13 @@ mod tests {
             .unwrap();
         assert!(!report.complete);
         assert_eq!(report.failed_packs, 1);
-        assert!(report.last_error.as_deref().unwrap().contains("Peer disconnected"));
+        assert!(
+            report
+                .last_error
+                .as_deref()
+                .unwrap()
+                .contains("Peer disconnected")
+        );
         assert_eq!(streamed.lock().unwrap().len(), 1);
         assert!(!progress_events.lock().unwrap().is_empty());
 

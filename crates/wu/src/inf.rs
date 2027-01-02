@@ -706,8 +706,8 @@ pub fn is_published_inf(name: &str) -> bool {
 /// driver).
 #[must_use]
 pub fn package_effect(inf: &Inf) -> detent_core::PackageEffect {
-    use std::collections::HashSet;
     use detent_core::PackageEffect;
+    use std::collections::HashSet;
 
     // Collect every Models section named by `[Manufacturer]`.
     let mut model_sections: Vec<String> = Vec::new();
@@ -1390,6 +1390,9 @@ D   = "GeForce"
         assert_eq!(package_effect(&mixed), PackageEffect::Unknown);
 
         // Empty/malformed INF: Unknown.
-        assert_eq!(package_effect(&Inf::parse("[Version]\n")), PackageEffect::Unknown);
+        assert_eq!(
+            package_effect(&Inf::parse("[Version]\n")),
+            PackageEffect::Unknown
+        );
     }
 }

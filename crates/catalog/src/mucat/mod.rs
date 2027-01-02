@@ -1191,10 +1191,16 @@ mod tests {
         assert_eq!(found.len(), 1, "{found:?}");
         let f = found[0].as_ref().unwrap_err();
         assert_eq!(f.kind, detent_core::source::FailureKind::Network);
+        // Concurrency is 2, and each non-download GET retries up to 3 times on
+        // transport errors, so stopping after the in-flight devices fails means
+        // at most 2 unique URLs and at most 6 total attempts (not 5 * 3 = 15).
+        let reqs = t.requests();
+        let unique_urls: HashSet<&str> = reqs.iter().map(|r| r.url.as_str()).collect();
         assert!(
-            t.requests().len() <= 2,
-            "stops asking: {}",
-            t.requests().len()
+            unique_urls.len() <= 2 && reqs.len() <= 6,
+            "stops asking: {} requests across {} urls",
+            reqs.len(),
+            unique_urls.len(),
         );
     }
 

@@ -287,7 +287,9 @@ impl BatchRunner for PreparingRunner {
                     continue;
                 }
                 let offer_key = match &o.candidate.source {
-                    CandidateSource::Upstream { offer_id, .. } => Some(offer_id.as_str().to_owned()),
+                    CandidateSource::Upstream { offer_id, .. } => {
+                        Some(offer_id.as_str().to_owned())
+                    }
                     _ => None,
                 };
                 if let Some(sha) = offer_key.as_deref().and_then(|k| prepared.get(k)).cloned() {
