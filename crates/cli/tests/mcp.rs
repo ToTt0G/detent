@@ -557,21 +557,38 @@ fn slow_source(finds: Vec<Candidate>) -> SlowParts {
 }
 
 /// A client that keeps every progress notification, and can open a gate once
-/// it has seen some.
+/// it has seen `n` notifications whose message starts with `prefix`.
 #[derive(Clone, Default)]
 struct Watcher {
     seen: Arc<Mutex<Vec<ProgressNotificationParam>>>,
-    open_after: Option<(usize, Arc<tokio::sync::Notify>)>,
+    open_after: Option<(usize, &'static str, Arc<tokio::sync::Notify>)>,
 }
 
 impl ClientHandler for Watcher {
     async fn on_progress(&self, p: ProgressNotificationParam, _: NotificationContext<RoleClient>) {
-        let mut seen = self.seen.lock().unwrap();
-        seen.push(p);
-        if let Some((n, gate)) = &self.open_after
-            && seen.len() == *n
-        {
-            gate.notify_one();
+        let wait_for_prefix = {
+            let mut seen = self.seen.lock().unwrap();
+            let hit = self
+                .open_after
+                .as_ref()
+                .map(|(_, prefix, _)| p.message.as_deref().is_some_and(|m| m.starts_with(prefix)));
+            seen.push(p);
+            if let Some((n, prefix, gate)) = &self.open_after
+                && hit == Some(true)
+                && seen
+                    .iter()
+                    .filter(|q| q.message.as_deref().is_some_and(|m| m.starts_with(prefix)))
+                    .count()
+                    == *n
+            {
+                gate.notify_one();
+            }
+            hit == Some(false)
+        };
+        // Under `start_paused = true`, virtual ticks otherwise spin in a tight
+        // loop before the real OS scan threads finish the instant sources.
+        if wait_for_prefix {
+            std::thread::yield_now();
         }
     }
 }
@@ -972,7 +989,7 @@ async fn a_silent_source_gets_heartbeats() {
     let mut pc = TestPc::new(Runner::Panics);
     pc.source = Some(source);
     let watcher = Watcher {
-        open_after: Some((40, gate)),
+        open_after: Some((40, "Searching NVIDIA (", gate)),
         ..Watcher::default()
     };
     let c = connect_to(Arc::new(pc), false, watcher.clone()).await;
